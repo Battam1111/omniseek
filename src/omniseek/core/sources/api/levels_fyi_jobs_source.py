@@ -118,8 +118,6 @@ async def _acall(tool: str, arguments: dict, _why: Optional[list] = None) -> Opt
 class LevelsFyiJobsAdapter(SourceBase):
     name = "levels_fyi_jobs"
     needs_credentials = False
-    explicit_only = ("levels.fyi 官方 MCP 匿名每分钟 20 次、同一出口共用;命名钻取 (omniseek_search 单源 raw) 才调,"
-                     "不进广搜")
     description = (
         "levels.fyi 求职板 (官方 MCP, 免登录): 按关键词 + 城市查在招岗位, 带岗位标明的 base / 总包区间 (USD), "
         "全球 7 万+ 岗位. 查询里写城市即按城市筛 (\"machine learning hong kong\" / \"research scientist "

@@ -33,9 +33,8 @@ links (LEAD_ORG / PI_PER / FUND hrefs) - resolving them would be N secondary fet
 this stays a SINGLE-GET adapter and extracts only what the project record itself carries (the lead
 organisation + award amount are present in participantValues when the projection includes them).
 
-rank stays default-False: the GtR ?q= endpoint returns its own relevance order. explicit_only: a
-named funding drill (point it at a UK ML/NLP topic), like the other funding sources, not broad
-fan-out fodder. Field paths verified live 2026-07-10 against the projects endpoint (totalSize 23156
+rank stays default-False: the GtR ?q= endpoint returns its own relevance order. In the broad
+sweep like the other funding sources. Field paths verified live 2026-07-10 against the projects endpoint (totalSize 23156
 for q='machine learning').
 """
 
@@ -54,7 +53,6 @@ ACCEPT_JSON = "application/vnd.rcuk.gtr.json-v7"  # without this header the API 
 PROJECT_URL = "https://gtr.ukri.org/projects?ref={ref}"
 _MIN_SIZE = 10   # the API rejects a page size below 10
 _MAX_SIZE = 100
-_CONTENT_CAP = 6000  # cap the inlined abstract(s) so one verbose project cannot dominate a payload
 
 
 class UKRIGtRAdapter(BaseScrapeAdapter):
@@ -72,8 +70,6 @@ class UKRIGtRAdapter(BaseScrapeAdapter):
     regions = ["uk"]
     modes = ["STRUCTURE"]
     url_host = "gtr.ukri.org"
-    explicit_only = ("ukri_gtr: a named UK research-council funding drill (by topic / funder), "
-                     "not broad-fan-out fodder")
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
         """Async ``_raw_fetch``: byte-faithful mirror (same URL, headers, params, timeout);
@@ -231,7 +227,7 @@ class UKRIGtRAdapter(BaseScrapeAdapter):
 
     def _content(self, proj: dict, title: str, funder: str, category: str,
                  subjects: list[str], lead_org: str | None) -> str:
-        """Human-readable body: a funding header line + the abstract(s), capped. Falls back to the
+        """Human-readable body: a funding header line + the abstract(s), whole. Falls back to the
         header alone (then the title) when the project has no abstract text."""
         head_bits = ["UKRI GtR 项目."]
         if funder:
@@ -250,7 +246,7 @@ class UKRIGtRAdapter(BaseScrapeAdapter):
         body = f"{head} {abstract}".strip() if abstract else head
         if body == head and not abstract:
             body = f"{head} {title}".strip()
-        return body[:_CONTENT_CAP]
+        return body
 
     @staticmethod
     def _tags(funder: str, category: str, status: str,

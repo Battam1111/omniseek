@@ -37,6 +37,14 @@ eye's egress, the options are an egress the WAF does not challenge, or levels.fy
 endpoint https://mcp.levels.fyi/ (listed in /llms.txt; no WAF, anonymous 20 calls per 60 s, but
 USD only and no title filter, so "ML engineer @ Singapore" becomes the software-engineer family).
 
+MCP FALLBACK (2026-12-02): when the WAF challenges a page (search or URL read), that endpoint answers
+instead, through levels_fyi_jobs' ``_acall``: a role page by ``get-salary-percentiles`` (the family's median
+of the last 12 months in that location), a company page by ``get-salaries-by-company-level`` (software
+engineers, or the family named in the page's path; median, p10, p90, base, stock, bonus per level, about 40
+companies without sign-in; a name that is no slug goes through ``search-companies``: meta is ``facebook``).
+Those documents carry metadata.via = "mcp" and say USD; the page stays first, because only it has local
+currency, title pages and ranges.
+
 URL read (2026-11-19): ``omniseek_read`` of a levels.fyi page (a city / role page such as
 /t/software-engineer/locations/greater-hong-kong-area, a company page, with or without a locale prefix
 like /zh-cn/) falling to the generic web read, which sends no navigation headers, gets the WAF's
@@ -288,6 +296,84 @@ def _parse_comp_meta(desc: str) -> dict:
     return out
 
 
+def _usd(v) -> str:
+    return f"USD {round(v):,}" if isinstance(v, (int, float)) else "?"
+
+
+async def _amcp_call(tool: str, arguments: dict) -> Optional[dict]:
+    """One call on levels.fyi's official MCP server; None on failure, noted with its reason."""
+    from omniseek.core.sources.api.levels_fyi_jobs_source import ENDPOINT, _acall   # that module imports this one
+    why: list = []
+    res = await _acall(tool, arguments, why)
+    if res is None:
+        diag.note("levels_fyi.mcp", method="POST", url=ENDPOINT,
+                  body=f"the official MCP did not answer either ({tool}): {(why or ['?'])[0][:200]}")
+    return res
+
+
+async def _amcp_role(cat: str, sub: Optional[str], loc: str, url: str, defaulted: bool = False) -> list[Document]:
+    """The job family's median total pay in one location, from the MCP ([] when it has none)."""
+    res = await _amcp_call("get-salary-percentiles", {"jobFamilySlug": cat, "locationSlugs": [loc]})
+    rows = [x for x in (res or {}).get("locations") or [] if isinstance(x, dict)]
+    med = rows[0].get("medianTotalCompensation") if rows else None
+    if not med:
+        if res is not None:
+            diag.note("levels_fyi.mcp", url=url, body=f"the official MCP has too few submissions for {cat} in {loc}")
+        return []
+    role_disp, loc_disp = cat.replace("-", " ").title(), loc.replace("-", " ").title()
+    lines = [f"{role_disp} @ {loc_disp}{'（查询未指定地点，按美国）' if defaulted else ''}",
+             f"中位总包（{res.get('window') or 'the last 12 months'}，全部级别合在一起）: {_usd(med)} / 年"]
+    if sub:
+        lines.append(f"官方接口只到职位族，这个数不单是 {sub.replace('-', ' ').title()}")
+    lines.append("网页被 levels.fyi 的防护拦着，本币与区间这一次没取到")
+    return [Document(
+        source="levels_fyi", source_id=f"{cat}/-/{loc}", url=url,
+        title=f"levels.fyi 薪酬 — {role_disp} @ {loc_disp}（USD，官方接口）",
+        content="\n".join(lines), author="levels.fyi",
+        signals=mk_signal("median_total_comp", med, kind="other", by="levels_fyi/mcp", unit="USD"),
+        tags=["compensation", "salary", f"role:{cat}", f"country:{loc}"],
+        metadata={"kind": "role", "via": "mcp", "category": cat, "subtitle": None, "asked_subtitle": sub,
+                  "country": loc, "location_defaulted": defaulted, "currency": "USD", "median": med,
+                  "window": res.get("window"), "raw": jsonsafe(rows[0])},
+    )]
+
+
+async def _amcp_company(slug: str, url: str, loc: str = "united-states",
+                        family: str = "software-engineer") -> list[Document]:
+    """A company's pay by level for one family and location, from the MCP ([] when it has none)."""
+    async def ask(s: str) -> list:
+        res = await _amcp_call("get-salaries-by-company-level",
+                               {"jobFamilySlug": family, "locationSlug": loc, "companySlugs": [s]})
+        return [x for c in (res or {}).get("companies") or [] if isinstance(c, dict)
+                for x in c.get("levels") or [] if isinstance(x, dict) and x.get("level")]
+
+    rows = await ask(slug)
+    if not rows:   # a name that is not the slug (meta is facebook)
+        found = await _amcp_call("search-companies", {"searchText": slug.replace("-", " "), "limit": 1})
+        hit = ((found or {}).get("_json") or (found or {}).get("companies") or [None])[0]
+        other = hit.get("slug") if isinstance(hit, dict) else None
+        if other and other != slug:
+            slug, rows = other, await ask(other)
+    if not rows:
+        return []
+    fam, loc_disp, name = family.replace("-", " ").title(), loc.replace("-", " ").title(), slug.replace("-", " ").title()
+    lines = [f"{name} 各级别总包（{fam} @ {loc_disp}，USD / 年）:"]
+    for x in rows:
+        alias = f"（{x['secondaryLevelName']}）" if x.get("secondaryLevelName") else ""
+        lines.append(f"  - {x['level']}{alias}: 中位 {_usd(x.get('medianTotalCompensation'))}, "
+                     f"p10 {_usd(x.get('p10TotalCompensation'))}, p90 {_usd(x.get('p90TotalCompensation'))}; "
+                     f"平均 base {_usd(x.get('averageBaseSalary'))}, 股票 {_usd(x.get('averageStockPerYear'))}, "
+                     f"奖金 {_usd(x.get('averageBonus'))}")
+    return [Document(
+        source="levels_fyi", source_id=f"{slug}/{family}/{loc}", url=url,
+        title=f"levels.fyi 薪酬 — {name} {fam} @ {loc_disp}（USD，官方接口）",
+        content="\n".join(lines), author="levels.fyi",
+        tags=["compensation", "salary", f"company:{slug}", f"country:{loc}"],
+        metadata={"kind": "company", "via": "mcp", "company": name, "slug": slug, "category": family,
+                  "country": loc, "currency": "USD", "raw": jsonsafe(rows)},
+    )]
+
+
 def _meta_description(html: str) -> Optional[str]:
     m = re.search(r'<meta\s+name="description"\s+content="([^"]*)"', html)
     if not m:
@@ -502,6 +588,7 @@ class LevelsFyiAdapter(SourceBase):
         "如 hong-kong-sar / greater-toronto-area; 认不出的地点照实报认不出, 不换成别国; 没写地点按美国并在标题注明); "
         "(2) 公司名 (\"bytedance\") "
         "→ 该公司各职位族/级别总包 (US/USD 基准). 用于谈 offer / 比较雇主薪酬参考. "
+        "网页被对方防护拦时改走官方 MCP (metadata.via = mcp: USD, 职位族中位 / 公司各级别, 公司名后写地点就按那里). "
         "omniseek_read 一个 levels.fyi 薪资页 (/t/... 城市或岗位页, /companies/.../salaries...) 取本币分位、各级别平均与页面 FAQ; "
         "在招岗位用 levels_fyi_jobs."
     )
@@ -571,11 +658,12 @@ class LevelsFyiAdapter(SourceBase):
             # subtitle / unknown country); the header or the 202 / 405 status says which one it is.
             waf = _waf_block(r)
             diag.note("levels_fyi", url=url, status=r.status_code,
-                      body=(f"AWS WAF {waf} on the role page: our egress is challenged" if waf else
+                      body=(f"AWS WAF {waf} on the role page: our egress is challenged; the official MCP is asked" if waf
+                            else
                             f"place not recognized: levels.fyi has no location page {loc!r} for "
                             f"{asked!r} in the query; no other location is substituted" if asked else
                             f"role page not found (cat={cat} sub={sub} loc={loc}); taxonomy miss"))
-            return []
+            return await _amcp_role(cat, sub, loc, url, defaulted=country is None) if waf else []
         info = _page_location(r.text) or {}
         if info.get("slug") and info["slug"] != loc:  # the page is about another place: its number is not ours
             diag.note("levels_fyi", url=url, status=200,
@@ -605,7 +693,11 @@ class LevelsFyiAdapter(SourceBase):
             follow_redirects carried on the client), returning the raw Response so the ``== 404`` branch
             keeps its exact legible diag.note before ``raise_for_status`` (a shared http.aget* leaf would
             raise on the 404 and lose that status-specific note)."""
-        slug = self._resolve_company(query)
+        slug = await self._acompany_slug(query)
+        if not slug:
+            diag.note("levels_fyi.no_match", body=("no tech role in the query and no company of that name on "
+                                                   "levels.fyi: no salary page was asked"))
+            return []
         key = cache.make_key("levels_fyi", "nextdata", slug)
         cached = await anyio.to_thread.run_sync(cache.get_docs, key, limiter=portal.IO_LANE)  # disk read OFF loop
         if cached is not None:
@@ -620,8 +712,8 @@ class LevelsFyiAdapter(SourceBase):
             waf = _waf_block(r)
             if waf:  # a 202 challenge is 2xx: without this it read as "200 but no company data"
                 diag.note("levels_fyi", url=url, status=r.status_code,
-                          body=f"AWS WAF {waf} on the company page: our egress is challenged")
-                return []
+                          body=f"AWS WAF {waf} on the company page: our egress is challenged; the official MCP is asked")
+                return await _amcp_company(slug, url, loc=_location(query) or "united-states")
             r.raise_for_status()
             pp = _next_data_pageprops(r.text)
         except Exception as exc:  # noqa: BLE001
@@ -645,6 +737,29 @@ class LevelsFyiAdapter(SourceBase):
                 if p in low:
                     q = re.sub(re.escape(p), "", q, flags=re.IGNORECASE).strip(" ,")
         return _slug(q or "google")
+
+    async def _acompany_slug(self, query: str) -> str:
+        """The slug of the company the query names ("" = it names none), by levels.fyi's own company search
+        (the official MCP, 0.3 s; kept a week, a miss a day). Before, every broad sweep asked the WAF-guarded
+        site for /companies/<the question>/salaries, and each such request brought the challenge closer for
+        the real ones (2026-12-02). The search not answering, a name of one or two words is taken as it is."""
+        slug = self._resolve_company(query)
+        if not slug or slug.count("-") > 3:
+            return ""
+        key = cache.make_key("levels_fyi", "company_slug", slug)
+        kept = await anyio.to_thread.run_sync(cache.get, key, limiter=portal.IO_LANE)
+        if isinstance(kept, str):
+            return kept
+        res = await _amcp_call("search-companies", {"searchText": slug.replace("-", " "), "limit": 3})
+        if res is None:
+            return slug if slug.count("-") <= 1 else ""
+        rows = [r for r in res.get("_json") or res.get("companies") or [] if isinstance(r, dict) and r.get("slug")]
+        hit = next((r["slug"] for r in rows if slug in (r["slug"], _slug(str(r.get("name") or "")))), None)
+        if hit is None and rows and "-" not in slug:
+            hit = slug   # a former name the site still answers under (facebook for Meta)
+        await anyio.to_thread.run_sync(functools.partial(cache.set, key, hit or "", ttl=7 * 86400 if hit else 86400),
+                                       limiter=portal.IO_LANE)
+        return hit or ""
 
     async def asearch(self, query: str, limit: int = 10) -> list[Document]:
         """Native-async ``search`` -> AsyncSearchCapable, so the omniseek_search fan-out awaits
@@ -696,10 +811,12 @@ class LevelsFyiAdapter(SourceBase):
         waf = _waf_block(r)
         if waf:
             diag.note("levels_fyi.fetch_url", url=url, status=r.status_code, headers=HEADERS,
-                      body=(f"blocked: AWS WAF {waf} on our egress, levels.fyi answered its bot check, not "
-                            "the page; omniseek_search sources=['levels_fyi'] with a role and place reads the "
-                            "same numbers when the WAF lets it through"))
-            return None
+                      body=(f"AWS WAF {waf} on our egress, levels.fyi answered its bot check, not the page; "
+                            "the official MCP is asked for the same numbers"))
+            docs = await self._amcp_page(m.group(2), url)
+            if docs and url != asked:
+                docs[0].metadata = {**(docs[0].metadata or {}), "requested_url": asked}
+            return docs[0] if docs else None
         if r.status_code == 404:
             diag.note("levels_fyi.fetch_url", url=url, status=404, final=True,
                       body="levels.fyi has no such page (HTTP 404)")
@@ -714,6 +831,19 @@ class LevelsFyiAdapter(SourceBase):
             diag.note("levels_fyi.fetch_url", url=url, status=200,
                       body="200 but no salary data in the page (__NEXT_DATA__ / FAQ changed?)")
         return doc
+
+    @staticmethod
+    async def _amcp_page(path: str, url: str) -> list[Document]:
+        """The MCP's numbers for one page path (t/<family>[/title/<sub>][/locations/<place>] or
+        companies/<slug>/salaries[/<family>[/locations/<place>]]); [] for any other path."""
+        place = re.search(r"/locations/([a-z0-9-]+)", path, re.I)
+        loc = place.group(1).lower() if place else "united-states"
+        role = re.match(r"t/([a-z0-9-]+)(?:/(?:title|focus)/([a-z0-9-]+))?", path, re.I)
+        if role:
+            return await _amcp_role(role.group(1).lower(), role.group(2), loc, url, defaulted=place is None)
+        co = re.match(r"companies/([^/]+)/salaries(?:/(?!locations/)([a-z0-9-]+))?", path, re.I)
+        return await _amcp_company(co.group(1).lower(), url, loc=loc,
+                                   family=(co.group(2) or "software-engineer").lower()) if co else []
 
     async def ahealth_check(self) -> tuple[bool, str]:
         # Probe BOTH paths: a role page (the fixed path) + the company page. A leg that fails leaves a
@@ -748,6 +878,9 @@ class LevelsFyiAdapter(SourceBase):
         if raised:
             return False, "; ".join(raised)
         walled = [leg for leg, v in res.items() if v[2] == "walled"]
+        if all(v[1] or v[2] == "walled" for v in res.values()) and await _amcp_role(
+                "software-engineer", None, "united-states", TITLE_URL.format(cat="software-engineer", loc="united-states")):
+            return True, f"OK through mcp.levels.fyi (USD); AWS WAF challenges our egress on the {'+'.join(walled)} page"
         why = (f"AWS WAF challenge on {'+'.join(walled)}; request headers no longer pass?"
                if walled else "page structure changed?")
         return False, (f"role_ok={res['role'][1]}({res['role'][0]}) comp_ok={res['company'][1]}"

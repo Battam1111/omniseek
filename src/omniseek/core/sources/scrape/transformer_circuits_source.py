@@ -49,6 +49,28 @@ _MONTH_NAME_MAP = {
 }
 
 
+def _article_href(href: str) -> Optional[str]:
+    """The site path of an article link (``/<year>/<slug>/...``), or None for any other link."""
+    href = (href or "").strip()
+    if href.startswith("http") and "transformer-circuits.pub" not in href:
+        return None
+    path = "/" + href.replace("https://transformer-circuits.pub", "").lstrip("/")
+    return path.split("#", 1)[0] if _ARTICLE_HREF_RE.match(path) else None
+
+
+def _own_block(a):
+    """The largest ancestor of ``a`` whose article links all point where ``a`` does."""
+    mine = _article_href(a.get("href", ""))
+    node = a
+    while node.parent is not None and node.parent.name not in ("body", "html", "[document]"):
+        others = {_article_href(x.get("href", "")) for x in node.parent.find_all("a", href=True)}
+        others.discard(None)
+        if others - {mine}:
+            break
+        node = node.parent
+    return node
+
+
 def _parse_date_from_url(href: str) -> Optional[datetime]:
     m = _DATE_FROM_URL_RE.search(href)
     if not m:
@@ -119,10 +141,9 @@ class TransformerCircuitsAdapter(SourceBase):
             if len(title) < 6:
                 continue
 
-            # Surrounding context
-            parent = a.find_parent(["p", "li", "div", "section"])
-            context = parent.get_text(" ", strip=True) if parent else title
-            context = re.sub(r"\s+", " ", context)[:600]
+            # The entry's own text: the largest block around the link that holds no other article
+            # link (the nearest p / li / div alone can be the whole index list).
+            context = re.sub(r"\s+", " ", _own_block(a).get_text(" ", strip=True)) or title
 
             date = _parse_date_from_url(href)
             entries.append({

@@ -30,7 +30,7 @@ LIMITS / RISK (flagged prominently):
     2026-07-10). So we hard-cap endTime at _MAX_YEAR (2021); post-2021 grants are NOT reachable here.
     Bump _MAX_YEAR when LetPub opens a newer year to the free tier (re-verify against the wall first).
 
-explicit_only: a named-query drill (like sshrc_awards / cninfo), kept out of the broad sweep.
+A keyword search in the broad sweep, like sshrc_awards / cninfo.
 Verified live 2026-07-10: keyword 自然语言处理 (1997-2021) -> 654 pages, rows parse clean.
 """
 
@@ -45,7 +45,7 @@ from typing import Optional
 import httpx
 from bs4 import BeautifulSoup
 
-from omniseek.core import http
+from omniseek.core import diag, http
 from omniseek.core.normalize import Document
 from omniseek.core.sources._base import aparse
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
@@ -178,7 +178,6 @@ class NSFCAwardsAdapter(BaseScrapeAdapter):
         "中国拿了基金、在哪家机构、多少钱：一手经费格局 (网搜给不出结构记录). 命名钻取 (omniseek_search 单源 raw). "
         "免登录切片仅到 2021 年 (第三方站, 布局/年限可能变动)."
     )
-    explicit_only = "NSFC 中国经费 (LetPub 第三方索引, 免登录切片 1997-2021); 命名钻取 (omniseek_search 单源 raw)"
     kind = "lookup"
     domains = ["funding"]
     regions = ["cn"]
@@ -219,6 +218,9 @@ class NSFCAwardsAdapter(BaseScrapeAdapter):
             return r.text
         except Exception as exc:  # noqa: BLE001 — failure -> None -> [] (the adapter contract)
             logger.warning("nsfc_awards: page %d fetch failed: %s", page, exc)
+            # its own client, so no shared leaf notes the failure: without this an empty answer reads as a miss
+            diag.note("nsfc_awards.fetch", url=url, method="POST", exc=exc,
+                      status=getattr(getattr(exc, "response", None), "status_code", None))
             return None
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[list[str]]:

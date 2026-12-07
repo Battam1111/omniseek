@@ -37,7 +37,6 @@ from urllib.parse import urlparse, parse_qs
 from youtube_transcript_api import (
     YouTubeTranscriptApi,
     TranscriptsDisabled,
-    NoTranscriptFound,
     VideoUnavailable,
 )
 
@@ -61,8 +60,8 @@ def _ytdlp():
     from omniseek.core import ytdlp
     return ytdlp
 
-# Top-N comments cap — keep comment extraction bounded (yt-dlp would otherwise
-# page the WHOLE thread, which on a popular video is thousands of round trips).
+# How many comments a read of one video shows (yt-dlp would otherwise page the WHOLE thread, which
+# on a popular video is thousands of round trips). search(<video ref>) takes the caller's limit.
 _MAX_COMMENTS = 50
 
 # yt-dlp options for search: lean, fast, no download
@@ -134,7 +133,7 @@ def _looks_like_video_ref(s: str) -> Optional[str]:
 
 
 def _fetch_comments(video_id: str, limit: int = _MAX_COMMENTS) -> list[dict]:
-    """Pull up to ``limit`` (capped at _MAX_COMMENTS) top comments for a video via
+    """Pull up to ``limit`` top comments for a video via
     yt-dlp. Returns the raw comment dicts (text / author / like_count / timestamp /
     parent / is_pinned / ...), top-level first. Empty list on any failure or when
     comments are disabled. 6h-cached (comment counts drift but slowly).
@@ -142,7 +141,7 @@ def _fetch_comments(video_id: str, limit: int = _MAX_COMMENTS) -> list[dict]:
     yt-dlp's ``getcomments`` returns ``info["comments"]`` — a flat list mixing
     top-level (parent == "root") and reply comments. We keep top-level first and
     promote any pinned comment to the front (highest-signal)."""
-    cap = max(1, min(limit, _MAX_COMMENTS))
+    cap = max(1, limit)
     key = cache.make_key("youtube", "comments", video_id, cap)
     cached = cache.get_once(key)
     if cached is not None:
@@ -237,66 +236,139 @@ def _ytdlp_age_note(stale_days: int = 60) -> str:
     return ""
 
 
-def _fetch_transcript(video_id: str, prefer_languages=("en", "zh-CN", "zh-Hans", "zh")) -> Optional[str]:
-    """Try to fetch a transcript in any of the preferred languages.
+# The caption order OmniSeek read before it chose by the video's own language; still the last resort when
+# that language is not known (or has no track) and none was asked for.
+_FALLBACK_LANGUAGES = ("en", "zh-CN", "zh-Hans", "zh")
 
-    Returns the transcript as a single newline-joined string, or None if
-    no transcript exists / video disabled subtitles / video unavailable.
+
+def _lang_base(code: str) -> str:
+    return (code or "").strip().lower().replace("_", "-").split("-")[0]
+
+
+def _pick(tracks: list, want: str):
+    """The first track in YouTube's order whose code is ``want`` exactly, else whose primary subtag
+    is (``zh`` takes ``zh-Hans``; ``zh-Hant`` takes ``zh``), else None."""
+    w = (want or "").strip().lower().replace("_", "-")
+    for t in tracks:
+        if t.language_code.lower() == w:
+            return t
+    for t in tracks:
+        if _lang_base(t.language_code) == _lang_base(w):
+            return t
+    return None
+
+
+def _title_language(text: str) -> Optional[str]:
+    """The language a title is written in, when its script names one: kana -> ja, hangul -> ko, Han
+    -> zh. A Latin or other script names no single language: None."""
+    han = kana = hangul = 0
+    for ch in text or "":
+        o = ord(ch)
+        if 0x3040 <= o <= 0x30FF:
+            kana += 1
+        elif 0xAC00 <= o <= 0xD7AF or 0x1100 <= o <= 0x11FF:
+            hangul += 1
+        elif 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF:
+            han += 1
+    if kana:
+        return "ja"
+    if hangul:
+        return "ko"
+    return "zh" if han else None
+
+
+def _choose_track(manual: list, generated: list, requested: str, original: Optional[str]):
+    """(track, chosen_by, note) from the caption tracks of one video.
+
+    Asked for a language: its manual track, else its auto-generated one. Otherwise, and when the asked
+    one is missing: the original language's manual track, else its auto-generated one; then the order
+    OmniSeek always used (_FALLBACK_LANGUAGES, manual before generated for each), then the first track."""
+    note = None
+    if requested:
+        t = _pick(manual, requested) or _pick(generated, requested)
+        if t is not None:
+            return t, "language", None
+        note = f"no caption track in {requested!r}; read the default track instead"
+    if original:
+        t = _pick(manual, original) or _pick(generated, original)
+        if t is not None:
+            return t, "original_language", note
+    for lang in _FALLBACK_LANGUAGES:
+        for pool in (manual, generated):
+            for t in pool:
+                if t.language_code == lang:
+                    return t, "fallback_order", note
+    for t in manual + generated:
+        return t, "first_listed", note
+    return None, None, note
+
+
+def _track_card(t) -> dict:
+    return {"language_code": t.language_code, "language": t.language, "is_generated": bool(t.is_generated)}
+
+
+def _fetch_transcript(video_id: str, requested: str = "", info: Optional[dict] = None) -> Optional[dict]:
+    """Fetch one caption track of a video: the one asked for (``requested``), else the video's
+    original language (see _choose_track).
+
+    Returns {text, track, tracks, original_language, original_language_from, note?}, or None when the
+    video has no transcript / disabled subtitles / is unavailable. The original language is, in order:
+    yt-dlp's ``language`` for the video, the language of YouTube's auto-generated track (it speech-
+    recognises the audio in the language spoken), the script of the title (``info``).
 
     Uses youtube-transcript-api 1.x API:
         api = YouTubeTranscriptApi()
-        api.list(video_id)  -> TranscriptList
-        api.fetch(video_id, languages=[...]) -> FetchedTranscript (iter of FetchedTranscriptSnippet)
+        api.list(video_id)  -> TranscriptList (manual tracks, then generated ones)
+        transcript.fetch()  -> FetchedTranscript (iter of FetchedTranscriptSnippet)
     """
-    key = cache.make_key("youtube", "transcript", video_id)
+    info = info or {}
+    hint, hint_from = (info.get("language") or None), "yt-dlp language"
+    if not hint and _title_language(info.get("title") or ""):
+        hint, hint_from = _title_language(info.get("title") or ""), "title script"
+    key = cache.make_key("youtube", "caption-track", video_id, requested or "", hint or "")
     cached = cache.get_once(key)
     if cached is not None:
         return cached or None  # cached '' means we already know there's no transcript
 
-    # First try preferred languages list directly (api.fetch handles fallback within the list)
     try:
-        fetched = _TRANSCRIPT_API.fetch(video_id, languages=list(prefer_languages))
+        tlist = list(_TRANSCRIPT_API.list(video_id))
     except (TranscriptsDisabled, VideoUnavailable):
         # AUTHORITATIVE no-transcript (captions genuinely disabled / video unavailable): a durable fact,
         # so keep the 24h '' sentinel past the empty-FLOOR (re-checking every 5min would only hammer the
         # transcript API for something that will not change).
         cache.set(key, "", ttl=86400, authoritative_empty=True)
         return None
-    except NoTranscriptFound:
-        # None of preferred languages found — try any available
-        try:
-            tlist = _TRANSCRIPT_API.list(video_id)
-            # Iterate to find first available, accept any language
-            chosen = None
-            for t in tlist:
-                chosen = t
-                break
-            if chosen is None:
-                # AUTHORITATIVE: listed transcripts successfully, there are none → durable fact, keep 24h.
-                cache.set(key, "", ttl=86400, authoritative_empty=True)
-                return None
-            fetched = chosen.fetch()
-        except Exception as exc:  # noqa: BLE001
-            # TRANSIENT: the list()/fetch() fallback RAISED (network / API error), NOT a proven
-            # no-transcript. Leave this to the cache.set empty-FLOOR: the '' self-heals in EMPTY_TTL_CAP
-            # instead of masking a transient failure as "no transcript" for 24h (the sibling of the
-            # enrich-null-cached-24h bug). Do NOT pass authoritative_empty here.
-            logger.debug("Transcript fallback failed for %s: %s", video_id, exc)
-            cache.set(key, "", ttl=86400)
-            return None
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Transcript fetch raised for %s: %s", video_id, exc)
+        # TRANSIENT (network / API error / blocked), NOT a proven no-transcript: no 24h sentinel.
+        logger.debug("Transcript list raised for %s: %s", video_id, exc)
         return None
-
-    # fetched is iterable of FetchedTranscriptSnippet(text=..., start=..., duration=...)
+    manual = [t for t in tlist if not t.is_generated]
+    generated = [t for t in tlist if t.is_generated]
+    original, original_from = hint, hint_from
+    if info.get("language") is None and generated:
+        # an auto-generated track is speech recognition of the audio: its language is the one spoken
+        original, original_from = generated[0].language_code, "auto-generated track"
+    chosen, chosen_by, note = _choose_track(manual, generated, requested, original)
+    if chosen is None:
+        # AUTHORITATIVE: listed transcripts successfully, there are none → durable fact, keep 24h.
+        cache.set(key, "", ttl=86400, authoritative_empty=True)
+        return None
     try:
+        fetched = chosen.fetch()
+        # fetched is iterable of FetchedTranscriptSnippet(text=..., start=..., duration=...)
         text = "\n".join(s.text.strip() for s in fetched if s.text and s.text.strip())
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Transcript snippet iteration failed for %s: %s", video_id, exc)
+        logger.debug("Transcript fetch raised for %s (%s): %s", video_id, chosen.language_code, exc)
         return None
-
-    cache.set(key, text, ttl=7 * 86400)  # transcripts rarely change; 7-day cache
-    return text or None
+    if not text:
+        return None
+    out = {"text": text, "track": {**_track_card(chosen), "chosen_by": chosen_by},
+           "tracks": [_track_card(t) for t in tlist],
+           "original_language": original, "original_language_from": original_from if original else None}
+    if note:
+        out["note"] = note
+    cache.set(key, out, ttl=7 * 86400)  # transcripts rarely change; 7-day cache
+    return out
 
 
 class YouTubeAdapter(SourceBase):
@@ -327,8 +399,9 @@ class YouTubeAdapter(SourceBase):
         if cached is not None:
             return [Document.model_validate(d) for d in cached]
 
-        # ytsearch<N>:<query> tells yt-dlp to do a YouTube search and return N results
-        search_url = f"ytsearch{min(limit, 25)}:{query}"
+        # ytsearch<N>:<query> tells yt-dlp to do a YouTube search and return N results; yt-dlp
+        # follows YouTube's continuation pages itself until it has N or the results run out.
+        search_url = f"ytsearch{max(1, int(limit))}:{query}"
         try:
             with _ytdlp().YoutubeDL(_YDL_SEARCH_OPTS) as ydl:
                 info = ydl.extract_info(search_url, download=False)
@@ -354,7 +427,7 @@ class YouTubeAdapter(SourceBase):
     def _comments_search(self, video_id: str, limit: int) -> list[Document]:
         """Return up to ``limit`` top comments for one video, each as a doc."""
         video_url = f"https://www.youtube.com/watch?v={video_id}"
-        comments = _fetch_comments(video_id, limit=min(max(limit, 1), _MAX_COMMENTS))
+        comments = _fetch_comments(video_id, limit=max(limit, 1))
         docs: list[Document] = []
         for c in comments[:limit]:
             try:
@@ -387,7 +460,8 @@ class YouTubeAdapter(SourceBase):
         except Exception as exc:  # noqa: BLE001
             logger.warning("YouTube metadata fetch failed for %s: %s", url, exc)
 
-        transcript = _fetch_transcript(video_id)
+        picked = _fetch_transcript(video_id, requested=fetcher.requested_language(), info=info)
+        transcript = picked["text"] if picked else None
 
         if info is None:
             if not transcript:
@@ -404,6 +478,12 @@ class YouTubeAdapter(SourceBase):
             doc.content = doc.content + "\n\n## Transcript\n\n" + transcript
             doc.metadata["has_transcript"] = True
             doc.metadata["transcript_chars"] = len(transcript)
+            doc.metadata["transcript_track"] = picked["track"]
+            doc.metadata["transcript_tracks"] = picked["tracks"]
+            doc.metadata["original_language"] = picked["original_language"]
+            doc.metadata["original_language_from"] = picked["original_language_from"]
+            if picked.get("note"):
+                doc.metadata["transcript_note"] = picked["note"]
         else:
             doc.metadata["has_transcript"] = False
 

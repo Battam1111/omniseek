@@ -31,7 +31,7 @@ from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
 
-_MAX_CHARS = 250_000  # extracted-text cap for a pathologically long PDF — keep the payload sane
+_MAX_CHARS = 1_000_000  # extracted-text cap for a pathologically long PDF, as web_fallback._MAX_CHARS
 
 # TEXT-LAYER QUALITY (2026-11-09). A PDF's text layer can be garbage while the page
 # reads fine: a custom-encoded font gives symbol soup (Kakade and Langford 2002, aoarl.pdf), a dvips

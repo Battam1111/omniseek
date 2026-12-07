@@ -31,7 +31,7 @@ from typing import Any, Optional
 
 from markdownify import markdownify as html_to_md
 
-from omniseek.core import http, relevance
+from omniseek.core import http, paging, relevance
 from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
@@ -52,12 +52,15 @@ class ZenodoAdapter(BaseScrapeAdapter):
     modes = ["STRUCTURE"]
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
-        # Async ``_raw_fetch``: byte-faithful mirror, only http.get_json → await http.aget_json.
-        return await http.aget_json(
-            API_URL,
-            params={"q": query, "size": min(max(limit, _CANDIDATE_POOL), _ZENODO_MAX_SIZE)},
-            timeout=15,
-        )
+        async def _page(index: int, n: int) -> Optional[list]:
+            data = await http.aget_json(API_URL, params={"q": query, "size": n, "page": index + 1},
+                                        timeout=http.patient(15))
+            return (data.get("hits") or {}).get("hits") or [] if isinstance(data, dict) else None
+
+        # One page (the candidate pool) unless more is asked for; then page on (paging.py).
+        hits = await paging.anumbered(_page, max(limit, _CANDIDATE_POOL), _ZENODO_MAX_SIZE, label="zenodo",
+                                      key=lambda r: r.get("id") if isinstance(r, dict) else None)
+        return None if hits is None else {"hits": {"hits": hits}}
 
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:
         if not isinstance(raw, dict):

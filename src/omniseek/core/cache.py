@@ -413,14 +413,16 @@ URL_READ_TTL = 3600
 _URL_READ_DEGRADED = ("body_needs_read", "fulltext_fallback", "owner_adapter_missed", "partial")
 
 
-def url_read_key(url: str) -> str:
+def url_read_key(url: str, variant: str = "") -> str:
     """Cache key of a URL read: scheme and host lowercased, the #fragment dropped, the query kept.
-    Two links that differ only in their fragment point at the same document, so they share one entry."""
+    Two links that differ only in their fragment point at the same document, so they share one entry.
+    ``variant`` names a read of another text of the same page (``lang=zh``: one YouTube caption track);
+    "" is the default read, keyed as it always was."""
     from urllib.parse import urlsplit, urlunsplit
 
     parts = urlsplit(str(url).strip())
     norm = urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, ""))
-    return make_key("url_read", norm)
+    return make_key("url_read", norm, variant) if variant else make_key("url_read", norm)
 
 
 def url_read_cacheable(doc) -> bool:
@@ -431,21 +433,21 @@ def url_read_cacheable(doc) -> bool:
     return not any(meta.get(flag) for flag in _URL_READ_DEGRADED)
 
 
-def get_url_read(url: str):
-    """``(Document, fetched_at)`` for a cached read of ``url``, else None."""
+def get_url_read(url: str, variant: str = ""):
+    """``(Document, fetched_at)`` for a cached read of ``url`` (and ``variant``), else None."""
     from omniseek.core.normalize import Document  # local import: avoid import cycle
 
-    value = get(url_read_key(url))
+    value = get(url_read_key(url, variant))
     if not isinstance(value, dict) or not isinstance(value.get("doc"), dict):
         return None
     return Document.model_validate(value["doc"]), value.get("fetched_at")
 
 
-def set_url_read(url: str, doc, fetched_at: str) -> bool:
+def set_url_read(url: str, doc, fetched_at: str, variant: str = "") -> bool:
     """Keep a successful read of ``url`` for URL_READ_TTL seconds. Returns False (nothing written)
     for a read that is not worth keeping (see url_read_cacheable)."""
     if not url_read_cacheable(doc):
         return False
-    set(url_read_key(url), {"doc": doc.model_dump(mode="json"), "fetched_at": fetched_at},
+    set(url_read_key(url, variant), {"doc": doc.model_dump(mode="json"), "fetched_at": fetched_at},
         ttl=URL_READ_TTL)
     return True

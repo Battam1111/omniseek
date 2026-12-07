@@ -46,7 +46,7 @@ from urllib.parse import urlparse
 import anyio
 import httpx
 
-from omniseek.core import cache, http, portal
+from omniseek.core import cache, http, paging, portal
 from omniseek.core.normalize import Document, jsonsafe, mk_signal
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
@@ -62,14 +62,17 @@ def _transcribe_hint() -> str:
 logger = logging.getLogger(__name__)
 
 SEARCH_API = "https://api.bilibili.com/x/web-interface/search/type"
+# The video search's largest page_size: 50 (probed 2026-12-01: 42 and 50 answered that many, 51, 60,
+# 80, 99 and 100 got code -400); `page` (1-based) pages on, up to numResults 1000.
+_PAGE_MAX = 50
 VIEW_API = "https://api.bilibili.com/x/web-interface/view"
 # Legacy keyless reply endpoint. type=1 = video reply, sort=2 = by likes. The newer
 # x/v2/reply/wbi/main 403s without a WBI signature + buvid activation, so we stay on
 # the legacy one (still public; reachable from the buvid-bootstrapped session).
 REPLY_API = "https://api.bilibili.com/x/v2/reply"
 DEFAULT_TIMEOUT = 15
-# Top-N comments cap — keep comment extraction bounded. The legacy reply endpoint's
-# first page already returns the highest-liked comments (sort=2), so one page is plenty.
+# One page is all the legacy reply endpoint gives without a login: the 3 highest-liked comments of a video
+# with 242,668, and an empty page 2 (2026-12-01).
 _MAX_COMMENTS = 30
 # B站 expects browser-ish UA + a referer
 HEADERS = {
@@ -250,32 +253,38 @@ class BilibiliAdapter(BaseScrapeAdapter):
         return docs
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[list]:
-        """Async ``_raw_fetch``: byte-faithful mirror of the anti-bot search call — the SAME params
-        (``search_type``/``keyword``/``page``/``page_size=min(limit, 42)``/``order=totalrank``), the
-        raise_for_status, the ``code != 0`` guard, and the failure/error -> None contract (so the base
-        caches a success list but not a miss). ONLY the ``_bili_request`` egress swaps to ``_abili_request``."""
-        try:
-            resp = await _abili_request(
-                SEARCH_API,
-                {
-                    "search_type": "video",
-                    "keyword": query,
-                    "page": 1,
-                    "page_size": min(limit, 42),
-                    "order": "totalrank",  # relevance + popularity hybrid
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Bilibili search failed: %s", exc)
-            return None
+        """The anti-bot search call (``_abili_request``), paged by ``page``: each page asks
+        ``page_size=min(limit, 50)``, ``order=totalrank``; raise_for_status, the ``code != 0`` guard,
+        and the failure/error -> None contract (so the base caches a success list but not a miss)."""
+        async def _page(index: int, n: int) -> paging.PageResult:
+            try:
+                resp = await _abili_request(
+                    SEARCH_API,
+                    {
+                        "search_type": "video",
+                        "keyword": query,
+                        "page": index + 1,
+                        "page_size": n,
+                        "order": "totalrank",  # relevance + popularity hybrid
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Bilibili search failed: %s", exc)
+                return None
 
-        if data.get("code") != 0:
-            logger.warning("Bilibili API error: %s", data.get("message"))
-            return None
+            if data.get("code") != 0:
+                logger.warning("Bilibili API error: %s", data.get("message"))
+                return None
 
-        return (data.get("data") or {}).get("result") or []
+            body = data.get("data") or {}
+            # numPages, not the page's length, says whether there is more: under load the search
+            # answers a shorter page (20 for page_size 50, seen 2026-12-01) in the middle of the results.
+            more = index + 1 < int(body.get("numPages") or 0)
+            return (body.get("result") or []), (index + 1 if more else None)
+        return await paging.apages(_page, limit, _PAGE_MAX, first=0, label="bilibili",
+                                     key=lambda v: v.get("bvid") or v.get("aid"))
 
     def _to_documents(self, raw, query: str, limit: int) -> list[Document]:
         """Result list → Documents (verbatim per-video map, slice to limit).

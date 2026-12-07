@@ -28,7 +28,7 @@ from typing import Optional
 
 from omniseek.core import _openalex as oa
 from omniseek.core import _s2
-from omniseek.core import _guard, cache, portal
+from omniseek.core import _guard, cache, paging, portal
 
 logger = logging.getLogger(__name__)
 
@@ -96,8 +96,11 @@ def _ids(data: Optional[dict]) -> list[str]:
 
 
 async def _aoa_cited_by(work_id: str, cap: int, sort: str = "cited_by_count:desc") -> list[str]:
-    return _ids(await _aget("/works", {"filter": f"cites:{work_id}", "sort": sort,
-                                "per-page": min(cap, 200), "select": "id"}))
+    async def _page(index: int, n: int) -> Optional[list]:
+        data = await _aget("/works", {"filter": f"cites:{work_id}", "sort": sort,
+                                      "per-page": n, "page": index + 1, "select": "id"})
+        return None if data is None else _ids(data)
+    return await paging.anumbered(_page, cap, oa.PAGE_MAX, label="cartographer cited-by", key=str) or []
 
 
 def _oa_venue(work: dict) -> Optional[dict]:

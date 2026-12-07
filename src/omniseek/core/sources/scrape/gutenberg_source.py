@@ -58,7 +58,7 @@ class GutenbergAdapter(BaseScrapeAdapter):
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
         """Async ``_raw_fetch``: byte-faithful mirror (same URL/params/timeout), only the
         shared-http egress swapped for its async twin (http.get_json -> await http.aget_json)."""
-        return await http.aget_json(API_URL, params={"search": query}, timeout=TIMEOUT)
+        return await http.aget_json(API_URL, params={"search": query}, timeout=http.patient(TIMEOUT))
 
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:
         results = raw.get("results") or []

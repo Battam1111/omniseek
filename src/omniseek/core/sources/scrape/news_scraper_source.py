@@ -7,18 +7,23 @@ URLs and extracts article links heuristically: anchors whose visible text is
 headline-length (20–200 chars, not boilerplate nav) and whose href path looks
 like an article, optionally narrowed by a per-site ``path_contains`` filter.
 
-STATIC-HTML sites only. JS-runtime SPAs (content loaded by a runtime API, absent
-from the initial HTML — e.g. NodeFlair/Apollo/ITIB/Amii/NTU/SenseTime) are NOT
-covered here; they need a headless browser or per-site API and are tracked
-separately. Adding a static site is a one-row JSON edit (like rss_bundles).
+A site whose list is filled by its page's own JSON call names that call instead
+(``"json": {"endpoint", "items", "title"?, "link"?, "text"?, "date"?, "tz"?}``: ``items`` the dotted path of
+the list, ``link`` a field or a "{field}" template, ``tz`` the hours ahead of UTC of a date written without
+one); its items carry the text and the date the call gives. A page that only bounces (a meta refresh) is
+followed once. ``"render": true`` loads a page in the shared CDP Chrome: no row needs it any more
+(2026-12-02: gter, HKSTP, NTU and ITIB moved to their JSON calls and to the page the refresh names).
+Adding a site is a one-row JSON edit (like rss_bundles).
 """
 
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse
@@ -27,7 +32,7 @@ import anyio
 from bs4 import BeautifulSoup
 
 from omniseek.core import cache, diag, http, portal, upstreams
-from omniseek.core.normalize import Document, jsonsafe, keyword_score_filter
+from omniseek.core.normalize import Document, html_fragment_text, jsonsafe, keyword_score_filter, to_utc
 from omniseek.core.sources._base import SourceBase, aparse
 from omniseek.core.web_fallback import _extract_text
 
@@ -74,17 +79,65 @@ def _get_failed(url: str, exc: BaseException) -> None:
     diag.note("news_scraper.fetch", url=url, status=st, exc=exc)
 
 
-async def _aget(url: str) -> Optional[str]:
+# A page that only bounces to the real list (itib.gov.hk/en/new/ -> content_<year>.html).
+_BOUNCE = re.compile(r"""http-equiv=["']?refresh["']?[^>]*?url\s*=\s*['"]*([^'">\s]+)""", re.I)
+
+
+async def _aget(url: str, bounce: bool = True) -> Optional[str]:
     """One static page. http.adirect: the declared gates of every hop (the robots.txt Crawl-delay and
     any upstream gate, the one redirect rule), the declared User-Agent, the readings; a no-op gate for
     an undeclared host. UpstreamBusy lands in the except below: not sent."""
     try:
         r = await http.adirect("GET", url, headers=_HEADERS, timeout=TIMEOUT, follow_redirects=True)
         if r.status_code == 200:
-            return r.text
+            to = _BOUNCE.search(r.text) if bounce and len(r.text) < 8000 else None
+            return await _aget(urljoin(url, to.group(1)), bounce=False) if to else r.text
     except Exception as exc:  # noqa: BLE001
         _get_failed(url, exc)
     return None
+
+
+def _json_items(s: dict, raw) -> list[dict]:
+    """The items of one ``json`` site's answer ([] when its shape is not the row's). Pure."""
+    spec, rows, out = s["json"], raw, []
+    for k in spec["items"].split("."):
+        rows = rows.get(k) if isinstance(rows, dict) else None
+    for r in rows if isinstance(rows, list) else []:
+        link = spec.get("link", "url")
+        try:
+            href = link.format_map(r) if "{" in link else r.get(link)
+        except (KeyError, AttributeError, TypeError):
+            continue
+        title = str(r.get(spec.get("title", "title")) or "").strip()
+        if title and href:
+            out.append({"title": title, "url": urljoin(s["url"], str(href)),
+                        "text": html_fragment_text(str(r.get(spec.get("text", "description")) or "")),
+                        "date": _date(str(r.get(spec.get("date", "date")) or ""), spec.get("tz"))})
+    return out
+
+
+def _date(text: str, tz: Optional[float] = None) -> Optional[str]:
+    """An ISO UTC date of a list's date field ("2026-12-01 17:20:44", "25 Nov 2026", "23 Nov 2026 - 25 Nov
+    2026": the first), else None. Pure."""
+    m = re.search(r"(\d{1,2}) ([A-Z][a-z]{2})[a-z]* (\d{4})", text)
+    try:
+        if m:
+            return datetime.strptime(" ".join(m.groups()), "%d %b %Y").replace(tzinfo=timezone.utc).isoformat()
+        m = re.match(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d)?$", text)
+        if m and tz is not None:
+            return datetime.fromisoformat(text).replace(tzinfo=timezone(timedelta(hours=tz))).astimezone(
+                timezone.utc).isoformat()
+    except ValueError:
+        return None
+    d = to_utc(text) if text else None
+    return d.isoformat() if d else None
+
+
+async def _ajson_items(s: dict) -> list[dict]:
+    raw = await http.aget_json(s["json"]["endpoint"], timeout=TIMEOUT,
+                               headers={"User-Agent": UA, "Accept": "application/json, */*",
+                                        "X-Requested-With": "XMLHttpRequest"})
+    return _json_items(s, raw)
 
 
 async def _arender(url: str) -> Optional[str]:
@@ -154,10 +207,12 @@ def _extract_links(html: str, base: str, path_contains: Optional[str]) -> list[d
 
 def _extract_pages(sites: list, pages: list) -> list[dict]:
     """Every page of a row, in site order (pure CPU: run through aparse, the process lane for a long
-    parse)."""
+    parse). A ``json`` site's entry is its items already."""
     items: list[dict] = []
     for s, html in zip(sites, pages):
-        if html:
+        if isinstance(html, list):
+            items.extend(html)
+        elif html:
             items.extend(_extract_links(html, s["url"], s.get("path_contains")))
     return items
 
@@ -175,7 +230,7 @@ class _ScrapeSite(SourceBase):
                  url_pattern: Optional[str] = None, explicit_only=False) -> None:
         self.name = name
         self.description = description
-        self.sites = sites  # list of {"url": str, "path_contains"?: str, "render"?: bool}
+        self.sites = sites  # list of {"url": str, "path_contains"?: str, "json"?: dict, "render"?: bool}
         self.cache_ttl = cache_ttl
         self.url_pattern = url_pattern
         self.explicit_only = explicit_only  # row-declared: True / reason string / absent
@@ -202,10 +257,10 @@ class _ScrapeSite(SourceBase):
         row's round trips (scrape_singapore: five pages, two redirects) each waited for a turn of a busy
         loop inside a broad search, and the row ran past its deadline where the threaded version did
         not."""
-        pages: list[Optional[str]] = [None] * len(self.sites)
+        pages: list = [None] * len(self.sites)
 
-        async def fetch(i: int, url: str) -> None:
-            pages[i] = await _aget(url)
+        async def fetch(i: int, s: dict) -> None:
+            pages[i] = await _ajson_items(s) if s.get("json") else await _aget(s["url"])
 
         async def render_all() -> None:
             for i, s in enumerate(self.sites):
@@ -215,16 +270,18 @@ class _ScrapeSite(SourceBase):
         async with anyio.create_task_group() as tg:
             for i, s in enumerate(self.sites):
                 if not s.get("render"):
-                    tg.start_soon(fetch, i, s["url"])
+                    tg.start_soon(fetch, i, s)
             if any(s.get("render") for s in self.sites):
                 tg.start_soon(render_all)
 
         # The HTML parse is pure CPU: through aparse, the process lane for a long parse.
         # One hop for all the row's pages: each hop waits its turn in the lane, and a broad search fills it.
-        return await aparse(sum(len(p) for p in pages if p), _extract_pages, self.sites, pages)
+        return await aparse(sum(len(p) for p in pages if isinstance(p, str)), _extract_pages, self.sites, pages)
 
     def _items_key(self) -> str:
-        return cache.make_key(self.name, "items", len(self.sites))
+        # what the row asks, so an edited row is not answered with the old row's items
+        return cache.make_key(self.name, "items", hashlib.sha1(
+            json.dumps(self.sites, sort_keys=True).encode()).hexdigest()[:12])
 
     async def _aitems(self) -> list[dict]:
         key = self._items_key()
@@ -251,7 +308,8 @@ class _ScrapeSite(SourceBase):
         docs = [
             Document(
                 source=self.name, source_id=it["url"], url=it["url"], title=it["title"],
-                content="",   # an index item has no body; the article is behind the url
+                content=it.get("text") or "",   # a page's index item has no body: the article is behind the url
+                date=to_utc(it["date"]) if it.get("date") else None,
                 tags=[self.name], metadata={"raw": jsonsafe(it)},
             )
             for it in items
@@ -281,8 +339,12 @@ class _ScrapeSite(SourceBase):
 
     async def ahealth_check(self) -> tuple[bool, str]:
         """A render site's page comes from the shared CDP Chrome (``_arender``), a static one through
-        ``_aget``; the parse through ``aparse``."""
+        ``_aget``, a ``json`` site's list from its call; the parse through ``aparse``."""
         for s in self.sites:
+            if s.get("json"):
+                if await _ajson_items(s):
+                    return True, f"OK (list API; {len(self.sites)} site(s), first yields items)"
+                continue
             html = await _arender(s["url"]) if s.get("render") else await _aget(s["url"])
             if html and await aparse(len(html), _extract_links, html, s["url"], s.get("path_contains")):
                 return True, f"OK (scrape; {len(self.sites)} site(s), first yields items)"

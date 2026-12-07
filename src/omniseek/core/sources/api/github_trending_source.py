@@ -33,13 +33,16 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urlparse
 
-from omniseek.core import _github
+from omniseek.core import _github, paging
 from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.api._base import BaseAPIAdapter
 
 logger = logging.getLogger(__name__)
 
 TIMEOUT = 15
+# GitHub search: per_page at most 100, `page` pages on, the first 1000 results reachable
+# (https://docs.github.com/en/rest/search/search#search-repositories, "per_page" and "About search").
+_PAGE_MAX = 100
 
 
 class GitHubTrendingAdapter(BaseAPIAdapter):
@@ -59,27 +62,31 @@ class GitHubTrendingAdapter(BaseAPIAdapter):
     async def _araw_fetch(self, query: str, limit: int) -> list:
         """Async ``_raw_fetch``: BYTE-FAITHFUL mirror — same 30-day pushed filter, same q/params,
         same None->[] contract; ONLY the shared _github egress is swapped (_github.get_json -> await
-        _github.aget_json, which shares the SAME breaker / rate pacer / token auth). Single get_json
-        call, so nothing else changes."""
+        _github.aget_json, which shares the SAME breaker / rate pacer / token auth), one call per page
+        (``paging.anumbered``: more than one only when ``limit`` exceeds 100)."""
         # Constrain to repos pushed in the last 30 days. This is the "trending"
         # signal — we want active not stale. The caller can refine via query.
         days_back = 30
         pushed_filter = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%d")
         q = f"{query} pushed:>{pushed_filter}"
 
-        data = await _github.aget_json(
-            "/search/repositories",
-            params={
-                "q": q,
-                "sort": "stars",
-                "order": "desc",
-                "per_page": min(limit, 30),
-            },
-            timeout=TIMEOUT,
-        )
-        if data is None:
-            return []
-        return data.get("items") or []
+        async def _page(index: int, n: int) -> Optional[list]:
+            data = await _github.aget_json(
+                "/search/repositories",
+                params={
+                    "q": q,
+                    "sort": "stars",
+                    "order": "desc",
+                    "per_page": n,
+                    "page": index + 1,
+                },
+                timeout=TIMEOUT,
+            )
+            if data is None:
+                return None
+            return data.get("items") or []
+        return (await paging.anumbered(_page, limit, _PAGE_MAX, label="github_trending",
+                                           key=lambda r: r.get("id"))) or []
 
     async def afetch_url(self, url: str) -> Optional[Document]:
         host = (urlparse(url).hostname or "").lower()

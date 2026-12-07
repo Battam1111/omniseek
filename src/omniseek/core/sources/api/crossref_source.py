@@ -34,8 +34,8 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
 
-from omniseek.core import auth, diag, http, upstreams
-from omniseek.core.normalize import Document, html_fragment_text, jsonsafe, mk_signal
+from omniseek.core import auth, diag, http, paging, upstreams
+from omniseek.core.normalize import Document, author_line, html_fragment_text, jsonsafe, mk_signal
 from omniseek.core.sources.api._base import BaseAPIAdapter
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,10 @@ CROSSREF_BASE = "https://api.crossref.org"
 TIMEOUT = 20
 # Polite-pool contact is the DEPLOYER's, host-injected via auth.contact_email(), never in-tree.
 USER_AGENT = f"omniseek/0.1 (mailto:{auth.contact_email()}; automated retrieval)"
+# Crossref's largest page: "The default number of rows returned is 20 and you can increase it up to
+# 1000" (https://www.crossref.org/documentation/retrieve-metadata/rest-api/tips-for-using-the-crossref-rest-api/);
+# pages go on by offset (the first 10,000 results; deeper reads would use cursor=*).
+PAGE_MAX = 1000
 
 
 class CrossrefAdapter(BaseAPIAdapter):
@@ -72,15 +76,21 @@ class CrossrefAdapter(BaseAPIAdapter):
         unparseable body, so the isinstance guard collapses that to [] exactly as the sync path's
         try/except does. The shared leaf emits its own ``http.get`` diag note on failure, so the bespoke
         ``crossref.search`` diag.note (kept verbatim on the sync path) is not re-issued here."""
-        data = await http.aget_json(
-            f"{CROSSREF_BASE}/works",
-            params={"query": query, "rows": min(limit, 25)},
-            headers={"User-Agent": USER_AGENT},
-            timeout=TIMEOUT,
-        )
-        if not isinstance(data, dict):
-            return []
-        return ((data.get("message") or {}).get("items")) or []
+        async def _page(index: int, n: int) -> Optional[list]:
+            params = {"query": query, "rows": n}
+            if index:
+                params["offset"] = index * n
+            data = await http.aget_json(
+                f"{CROSSREF_BASE}/works",
+                params=params,
+                headers={"User-Agent": USER_AGENT},
+                timeout=TIMEOUT,
+            )
+            if not isinstance(data, dict):
+                return None
+            return ((data.get("message") or {}).get("items")) or []
+        return (await paging.anumbered(_page, limit, PAGE_MAX, label="crossref",
+                                           key=lambda x: x.get("DOI"))) or []
 
     # --------------------------------------------------------------- fetch_url
     async def afetch_url(self, url: str) -> Optional[Document]:
@@ -155,9 +165,7 @@ class CrossrefAdapter(BaseAPIAdapter):
             full = f"{given} {family}".strip()
             if full:
                 author_names.append(full)
-        author_str = ", ".join(author_names[:5]) if author_names else None
-        if author_str and len(author_names) > 5:
-            author_str += f" et al. ({len(author_names)} authors)"
+        author_str = author_line(author_names)
 
         # Container (venue / journal)
         containers = item.get("container-title") or []
@@ -203,6 +211,13 @@ class CrossrefAdapter(BaseAPIAdapter):
                 "publisher": item.get("publisher"),
                 "cited_by_count": item.get("is-referenced-by-count"),
                 "references_count": item.get("references-count"),
+                # The citation fields a reference list needs, under Crossref's own names; "raw" below
+                # never reaches the agent (Document.to_tool_dict drops it), so anything a caller
+                # reads has to sit at this level. Absent in the record -> None, not guessed.
+                "volume": item.get("volume"),
+                "issue": item.get("issue"),
+                "page": item.get("page"),
+                "article_number": item.get("article-number"),
                 "raw": jsonsafe(item),  # Crossref work's original API dict
             },
         )

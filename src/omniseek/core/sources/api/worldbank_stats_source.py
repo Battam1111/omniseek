@@ -6,21 +6,34 @@ auth and no key. OmniSeek's macro-statistics STRUCTURE source: a structured
 point-lookup the open web can only narrate, not hand back as queryable data
 (one indicator's full year-by-year series for a country, as numbers).
 
-This is NOT a free-text search. It is a STRUCTURED point lookup, so the query is
-a small convention rather than a sentence:
+Two routes behind one query:
+
+(1) LOOKUP, the original structured point lookup. The query is a small convention:
 
     "<COUNTRY> <INDICATOR>"
 
 where COUNTRY is an ISO2 or ISO3 country code (CN, USA, CA, DEU, …) and
-INDICATOR is either a known keyword (unemployment, gdp, gdp per capita,
-population, inflation, enrollment, …) mapped to its World Bank code, or a raw
-World Bank indicator code (e.g. SL.UEM.TOTL.ZS) used verbatim. Examples:
+INDICATOR is either a raw World Bank indicator code (e.g. SL.UEM.TOTL.ZS, used
+verbatim) or a known keyword (unemployment, gdp, gdp per capita, population,
+inflation, enrollment, …) mapped to its World Bank code. Examples:
 
     "CN unemployment"           -> China, SL.UEM.TOTL.ZS
     "USA NY.GDP.MKTP.CD"        -> United States, raw GDP code
     "CA gdp per capita"         -> Canada, NY.GDP.PCAP.CD
 
-One document = one country × one indicator: the full year-by-year series, with
+(2) KEYWORD, any other query (or a lookup-shaped one that brought back no series):
+a keyword search of the World Bank's indicator catalog through the Data360 search API
+(POST https://data360api.worldbank.org/data360/searchv2, keyless; the v2 API has no
+indicator search: /v2/indicator ignores q, and /v2/sources/2/search/<word> searches
+footnotes, 13.8 s for one word, probed 2026-12-01). searchMode "all" keeps only
+indicators whose metadata holds every word, so a query about something else comes back
+empty rather than padded with near misses. One document = one INDICATOR (name, unit,
+definition, database, and how to name it for the numbers: a World Development
+Indicators hit maps to its v2 code for route 1, any other database to its Data360
+data URL); no country is guessed and no series is fetched. Largest page: top 1000
+(probed 2026-12-01: 1001 returns 1000), skip pages on.
+
+In route 1 one document = one country × one indicator: the full year-by-year series, with
 the latest year as the doc date and every {year: value} pair in metadata (so the
 agent gets the trend, not a single number). The latest non-null value is exposed
 as an engagement-class signal (the headline figure, with provenance).
@@ -45,10 +58,11 @@ value meaning a wrong code), a materially higher decode complexity. World Bank
 alone is the clean win here; Eurostat is a deliberate follow-up.
 
 A thin BaseAPIAdapter subclass: the cache / map / register ritual lives in the
-base. ``rank_locally`` stays default-True (harmless: at most one doc per call, so
-the BM25 funnel is a no-op pass-through that can never reorder a single result).
-explicit_only: a structured point lookup by (country, indicator), never broad
-fan-out fodder.
+base. ``rank_locally`` stays default-True: route 1 brings one doc (the BM25 funnel passes
+it through), route 2 brings indicators whose metadata holds every query word, which the
+funnel re-orders by name and definition.
+Part of the broad fan-out: route 2 answers a topic query with the indicators about that
+topic, or nothing.
 """
 
 from __future__ import annotations
@@ -57,14 +71,25 @@ import re
 from datetime import datetime
 from typing import Any, Optional
 
-from omniseek.core import http
-from omniseek.core.normalize import Document, jsonsafe, mk_signal
+from omniseek.core import http, paging
+from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.api._base import BaseAPIAdapter
 
 API_URL = "https://api.worldbank.org/v2/country/{country}/indicator/{indicator}"
 # The human-facing indicator page (canonical, clickable). locations= takes the
 # country code the user supplied (ISO2 or ISO3 both resolve on data.worldbank.org).
 PAGE_URL = "https://data.worldbank.org/indicator/{indicator}?locations={country}"
+
+SEARCH_URL = "https://data360api.worldbank.org/data360/searchv2"
+INDICATOR_PAGE_URL = "https://data360.worldbank.org/en/indicator/{idno}"
+DATA360_DATA_URL = ("https://data360api.worldbank.org/data360/data"
+                    "?DATABASE_ID={db}&INDICATOR={idno}&REF_AREA=<ISO3>")
+_SEARCH_PAGE_MAX = 1000  # Azure Search $top ceiling; 1001 answers 1000 (probed 2026-12-01)
+_WDI_PREFIX = "WB_WDI_"
+_SEARCH_SELECT = ("series_description/idno, series_description/name, series_description/database_id, "
+                  "series_description/database_name, series_description/measurement_unit, "
+                  "series_description/periodicity, series_description/definition_short, "
+                  "series_description/definition_long, series_description/date_last_update")
 
 # Default observation window: a wide span so the series shows the trend, while
 # per_page caps the rows actually returned. Both are query-able overrides later.
@@ -122,15 +147,15 @@ def _parse_query(query: str) -> Optional[tuple[str, str]]:
     if not country or not indicator_part:
         return None
 
+    # A raw code first: "NY.GDP.PCAP.CD" holds the phrase "gdp", which would otherwise win.
+    token = indicator_part.split()[0]
+    if _CODE_RE.match(token):
+        return country, token.upper()
+
     low = indicator_part.lower()
     for phrase in _MAP_PHRASES:
         if phrase in low:
             return country, _INDICATOR_MAP[phrase]
-
-    # No keyword hit: accept a raw code (single token shaped like SL.UEM.TOTL.ZS).
-    token = indicator_part.split()[0]
-    if _CODE_RE.match(token):
-        return country, token.upper()
     return None  # unrecognized indicator, no guess
 
 
@@ -140,19 +165,18 @@ class WorldBankStatsAdapter(BaseAPIAdapter):
     description = (
         "World Bank Indicators: cross-country economic / labor / education statistics "
         "(GDP, unemployment, population, enrollment, ...) as a year-by-year time series, "
-        "keyless. STRUCTURED point lookup, NOT free-text search: query is "
-        "'<COUNTRY> <INDICATOR>' where COUNTRY is an ISO2/ISO3 code (CN, USA, CA) and "
-        "INDICATOR is a keyword (unemployment / gdp / gdp per capita / population / "
-        "inflation / enrollment ...) or a raw WB code (SL.UEM.TOTL.ZS). One doc = one "
-        "country x one indicator, full series. Examples: 'CN unemployment', "
-        "'USA NY.GDP.MKTP.CD', 'CA gdp per capita'."
+        "keyless. Two routes: '<COUNTRY> <INDICATOR>' (COUNTRY an ISO2/ISO3 code: CN, USA, CA; "
+        "INDICATOR a keyword: unemployment / gdp / gdp per capita / population / inflation / "
+        "enrollment ..., or a raw WB code: SL.UEM.TOTL.ZS) returns one doc = one country x one "
+        "indicator, full series ('CN unemployment', 'USA NY.GDP.MKTP.CD'); any other query is a "
+        "keyword search of the WB indicator catalog (Data360 search, every word must match) "
+        "returning the INDICATORS themselves (name, unit, definition, how to name it for the "
+        "numbers), no country guessed. metadata.route says which ('lookup' / 'keyword')."
     )
     cache_ttl = 86400  # 24h: macro indicators update at most a few times a year
     kind = "lookup"
     domains = ["data"]
     modes = ["STRUCTURE"]
-    explicit_only = ("worldbank_stats: a structured point lookup by (country, indicator), "
-                     "named on demand, not broad-fan-out fodder")
     health_probe_url = (
         "https://api.worldbank.org/v2/country/USA/indicator/SP.POP.TOTL"
         "?format=json&per_page=1"
@@ -163,25 +187,97 @@ class WorldBankStatsAdapter(BaseAPIAdapter):
         timeout, same ``_rows`` decode, same None/[] contract). ONLY the shared-http egress is swapped
         for its async twin (``http.get_json`` -> ``await http.aget_json``)."""
         parsed = _parse_query(query)
-        if parsed is None:
+        if parsed is not None:
+            country, indicator = parsed
+            raw = await http.aget_json(
+                API_URL.format(country=country, indicator=indicator),
+                params={"format": "json", "date": _DATE_RANGE, "per_page": _PER_PAGE},
+                timeout=15,
+            )
+            rows = self._rows(raw)
+            if rows:
+                return [(country, indicator, rows)]
+        return await self._akeyword(query, limit)
+
+    async def _akeyword(self, query: str, limit: int) -> list:
+        """Route 2: Data360 keyword search over the indicator catalog -> [{"indicator": hit}, ...]."""
+        if not (query or "").strip():
             return []
-        country, indicator = parsed
-        raw = await http.aget_json(
-            API_URL.format(country=country, indicator=indicator),
-            params={"format": "json", "date": _DATE_RANGE, "per_page": _PER_PAGE},
-            timeout=15,
-        )
-        rows = self._rows(raw)
-        if not rows:
-            return []
-        return [(country, indicator, rows)]
+
+        async def _page(index: int, n: int) -> Optional[list]:
+            raw = await http.apost_json(SEARCH_URL, json={
+                "search": query, "searchMode": "all", "count": True, "top": n, "skip": index * n,
+                "filter": "type eq 'indicator'", "select": _SEARCH_SELECT}, timeout=15)
+            if not isinstance(raw, dict):
+                return None
+            vals = raw.get("value")
+            return [v for v in vals if isinstance(v, dict)] if isinstance(vals, list) else []
+
+        hits = await paging.anumbered(
+            _page, limit, _SEARCH_PAGE_MAX, label=self.name,
+            key=lambda v: (v.get("series_description") or {}).get("idno"))
+        return [{"indicator": h} for h in (hits or [])]
 
     def _to_document(self, raw) -> Optional[Document]:
-        """One aggregation unit (country, indicator, rows) -> one time-series doc."""
+        """Route 1: one aggregation unit (country, indicator, rows) -> one time-series doc.
+        Route 2: {"indicator": Data360 hit} -> one indicator doc."""
+        if isinstance(raw, dict) and "indicator" in raw:
+            return self._indicator_to_doc(raw["indicator"])
         if not isinstance(raw, tuple) or len(raw) != 3:
             return None
         country, indicator, rows = raw
         return self._series_to_doc(country, indicator, rows)
+
+    @staticmethod
+    def _indicator_to_doc(hit: Any) -> Optional[Document]:
+        """One Data360 search hit -> a doc about the indicator itself (no country, no numbers)."""
+        sd = (hit or {}).get("series_description") if isinstance(hit, dict) else None
+        if not isinstance(sd, dict):
+            return None
+        idno = (sd.get("idno") or "").strip()
+        name = (sd.get("name") or "").strip()
+        if not idno or not name:
+            return None
+        db = (sd.get("database_id") or "").strip()
+        unit = (sd.get("measurement_unit") or "").strip()
+        definition = (sd.get("definition_long") or sd.get("definition_short") or "").strip()
+        wdi_code = idno[len(_WDI_PREFIX):].replace("_", ".") if idno.startswith(_WDI_PREFIX) else ""
+        if wdi_code:
+            how = (f"Numbers: name worldbank_stats with '<COUNTRY> {wdi_code}' "
+                   f"(e.g. 'CN {wdi_code}'), one country per query.")
+        else:
+            how = ("Numbers: not in the v2 API this source reads; Data360 data API "
+                   + DATA360_DATA_URL.format(db=db, idno=idno) + " (REF_AREA = an ISO3 code).")
+        lines = [name, f"Indicator: {idno}" + (f"  ·  Database: {db}" if db else "")]
+        if unit:
+            lines.append(f"Unit: {unit}")
+        if sd.get("periodicity"):
+            lines.append(f"Periodicity: {sd['periodicity']}")
+        if definition:
+            lines += ["", definition]
+        lines += ["", how]
+        return Document(
+            source="worldbank_stats",
+            source_id=f"data360/{idno}",
+            url=INDICATOR_PAGE_URL.format(idno=idno),
+            title=name + (f" ({unit})" if unit and unit not in name else ""),
+            content="\n".join(lines),
+            date=to_utc(sd.get("date_last_update")) if sd.get("date_last_update") else None,
+            tags=[t for t in (db, wdi_code or idno) if t],
+            metadata={
+                "route": "keyword",
+                "indicator_id": idno,
+                "indicator_name": name,
+                "database_id": db,
+                "unit": unit,
+                "periodicity": sd.get("periodicity"),
+                "definition": definition,
+                "wdi_code": wdi_code or None,
+                "lookup_query": f"<COUNTRY> {wdi_code}" if wdi_code else None,
+                "data_url": None if wdi_code else DATA360_DATA_URL.format(db=db, idno=idno),
+                "search_score": hit.get("@search.score"),
+            },
+        )
 
     # ---------------------------------------------------------------- pure helpers
     @staticmethod
@@ -259,6 +355,7 @@ class WorldBankStatsAdapter(BaseAPIAdapter):
             ),
             tags=[t for t in (country_iso3 or country, indicator) if t],
             metadata={
+                "route": "lookup",
                 "country": country_name,
                 "country_code": country,
                 "country_iso3": country_iso3,

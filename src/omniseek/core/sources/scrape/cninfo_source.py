@@ -24,12 +24,16 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from omniseek.core import filters as _flt
+from omniseek.core import paging
 from omniseek.core.normalize import Document
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 logger = logging.getLogger(__name__)
 
 _QUERY = "http://www.cninfo.com.cn/new/hisAnnouncement/query"
+# CNINFO's full-text query answers 30 announcements a page whatever pageSize asks (probed
+# 2026-12-01: pageSize 30, 50, 100, 200 and 500 each gave 30); pageNum (1-based) and hasMore page on.
+_PAGE_MAX = 30
 _PDF_BASE = "https://static.cninfo.com.cn/"
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -84,7 +88,6 @@ class CninfoAdapter(BaseScrapeAdapter):
         "Google can't return this structured filing index. No login. Reach for 上市公司/A股 "
         "disclosures / 财报 / 年报 / 公告 / 招股书 on a company or topic."
     )
-    explicit_only = "Chinese A-share filings (CNINFO JSON API); name it for 财报/公告/disclosure search"
     kind = "lookup"
     domains = ["finance"]
     regions = ["cn"]
@@ -121,24 +124,30 @@ class CninfoAdapter(BaseScrapeAdapter):
     def _raw_fetch(self, query: str, limit: int):
         if not _DEPS_OK:
             return None
-        data = {"pageNum": "1", "pageSize": str(min(limit, 30)), "column": "szse",
-                "tabName": "fulltext", "plate": "", "stock": "", "searchkey": query,
-                "secid": "", "category": "", "trade": "",
-                "seDate": _flt.upstream().get("seDate", ""),
-                "sortName": "", "sortType": "", "isHLtitle": "true"}
         headers = {"user-agent": _UA, "x-requested-with": "XMLHttpRequest",
                    "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
                    "referer": "http://www.cninfo.com.cn/new/commonUrl?url=disclosure/list/notice",
                    "accept": "*/*"}
-        try:
-            r = _creq.post(_QUERY, data=data, headers=headers, impersonate="chrome", timeout=20)
-            if r.status_code != 200:  # an error answer is a failure, not an empty index (or a cached [])
-                logger.warning("cninfo: HTTP %s", r.status_code)
+        se_date = _flt.upstream().get("seDate", "")
+
+        def _page(index: int, n: int):
+            data = {"pageNum": str(index + 1), "pageSize": str(n), "column": "szse",
+                    "tabName": "fulltext", "plate": "", "stock": "", "searchkey": query,
+                    "secid": "", "category": "", "trade": "",
+                    "seDate": se_date,
+                    "sortName": "", "sortType": "", "isHLtitle": "true"}
+            try:
+                r = _creq.post(_QUERY, data=data, headers=headers, impersonate="chrome", timeout=20)
+                if r.status_code != 200:  # an error answer is a failure, not an empty index (or a cached [])
+                    logger.warning("cninfo: HTTP %s", r.status_code)
+                    return None
+                j = r.json() or {}
+                return (j.get("announcements") or []), (index + 1 if j.get("hasMore") else None)
+            except Exception as exc:  # noqa: BLE001 — failure → None → [] (adapter contract)
+                logger.warning("cninfo fetch failed: %s", exc)
                 return None
-            return (r.json() or {}).get("announcements") or []
-        except Exception as exc:  # noqa: BLE001 — failure → None → [] (adapter contract)
-            logger.warning("cninfo fetch failed: %s", exc)
-            return None
+        return paging.pages(_page, limit, _PAGE_MAX, first=0, label="cninfo",
+                            key=lambda a: a.get("announcementId"))
 
     def _to_documents(self, raw, query, limit) -> list[Document]:
         return [d for a in raw[:limit] if (d := _ann_to_doc(a))]

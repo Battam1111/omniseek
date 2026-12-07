@@ -43,9 +43,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from omniseek.core import _probe, auth, diag, http, upstreams
+from omniseek.core import _probe, auth, backup_route, diag, http, paging, upstreams
 from omniseek.core._guard import GateBusy, deadline_refusal
-from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
+from omniseek.core.normalize import Document, author_line, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.api._base import BaseAPIAdapter
 from omniseek import where
 
@@ -54,10 +54,9 @@ logger = logging.getLogger(__name__)
 CORE_SEARCH = "https://api.core.ac.uk/v3/search/works/"  # trailing slash matters
 CORE_WORK = "https://api.core.ac.uk/v3/works"            # /{coreId} by-id lookup
 TIMEOUT = 30
-# Full body can be large; cap the inline preview so a single result does not blow
-# the tool payload. The TRUE length is stamped in metadata so the agent knows to
-# omniseek_read the PDF (downloadUrl) for the whole document.
-_BODY_PREVIEW_CAP = 12000
+# CORE's largest page for /v3/search/*: "maximum size is 100 outputs per request"
+# (https://api.core.ac.uk/docs/v3, the search operation's `limit` parameter); `offset` pages on.
+_PAGE_MAX = 100
 
 # Drop a credential template on first import (free registered key, see module docstring).
 auth.register_template(
@@ -109,12 +108,12 @@ def _acore_client() -> httpx.AsyncClient:
     if _acore_client_obj is None:
         with _acore_client_lock:
             if _acore_client_obj is None:
-                _acore_client_obj = httpx.AsyncClient(
+                _acore_client_obj = backup_route.install(httpx.AsyncClient(   # the airport-down backup route
                     timeout=TIMEOUT,
                     limits=httpx.Limits(max_keepalive_connections=4, max_connections=8,
                                         keepalive_expiry=30.0),
                     event_hooks=http.ahop_hooks(),   # the redirect rule + declared UA, every hop
-                )
+                ))
     return _acore_client_obj
 
 
@@ -168,22 +167,26 @@ class CoreAdapter(BaseAPIAdapter):
         if not key:
             logger.warning(f"core: no api_key configured ({where.show(where.credentials())}/core.json)")
             return []
-        try:
-            resp = await _acore_get(
-                CORE_SEARCH,
-                params={"q": query, "limit": min(limit, 25), "offset": 0,
-                        "sort": "relevance"},
-                headers=self._headers(key),
-                timeout=TIMEOUT,
-                follow_redirects=True,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        except Exception as exc:  # noqa: BLE001; failure -> empty is the adapter contract
-            logger.warning("CORE search failed: %s", exc)
-            return []
-        results = data.get("results") if isinstance(data, dict) else None
-        return results or []
+
+        async def _page(index: int, n: int) -> Optional[list]:
+            try:
+                resp = await _acore_get(
+                    CORE_SEARCH,
+                    params={"q": query, "limit": n, "offset": index * n,
+                            "sort": "relevance"},
+                    headers=self._headers(key),
+                    timeout=TIMEOUT,
+                    follow_redirects=True,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:  # noqa: BLE001; failure -> empty is the adapter contract
+                logger.warning("CORE search failed: %s", exc)
+                return None
+            results = data.get("results") if isinstance(data, dict) else None
+            return results or []
+        return (await paging.anumbered(_page, limit, _PAGE_MAX, label="core",
+                                           key=lambda w: w.get("id"))) or []
 
     def _to_document(self, raw) -> Optional[Document]:
         return self._work_to_document(raw)
@@ -262,9 +265,7 @@ class CoreAdapter(BaseAPIAdapter):
         for a in (work.get("authors") or []):
             if isinstance(a, dict) and a.get("name"):
                 author_names.append(str(a["name"]).strip())
-        author_str = ", ".join(author_names[:5]) if author_names else None
-        if author_str and len(author_names) > 5:
-            author_str += f" et al. ({len(author_names)} authors)"
+        author_str = author_line(author_names)
 
         # Date: publishedDate (ISO) else depositedDate else yearPublished.
         date = None
@@ -279,17 +280,13 @@ class CoreAdapter(BaseAPIAdapter):
             except (ValueError, TypeError):
                 date = None
 
-        # THE DIFFERENTIATOR: the extracted full-text body. Preview-capped for the
-        # tool payload; the TRUE length is stamped so the agent knows there is more
-        # (omniseek_read the PDF for the whole document). Abstract is the fallback.
+        # THE DIFFERENTIATOR: the extracted full-text body, whole (the tool layer pages and
+        # summarises it). Abstract is the fallback.
         full_text = (work.get("fullText") or "").strip()
         abstract = (work.get("abstract") or "").strip()
         full_text_chars = len(full_text)
         if full_text:
-            content = full_text[:_BODY_PREVIEW_CAP]
-            if full_text_chars > _BODY_PREVIEW_CAP:
-                content += (f"\n\n[... full text continues: {full_text_chars} chars total; "
-                            f"open the PDF (metadata.download_url) for the whole document ...]")
+            content = full_text
         elif abstract:
             content = abstract
         else:

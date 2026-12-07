@@ -59,6 +59,10 @@ logger = logging.getLogger(__name__)
 API_BASE = "https://api.podcastindex.org/api/1.0"
 SEARCH_URL = f"{API_BASE}/search/byterm"
 EPISODES_URL = f"{API_BASE}/episodes/byfeedid"
+# Every `max` of the Podcast Index API is 1 to 1000 (the spec's shared parameter,
+# https://github.com/Podcastindex-org/docs-api/blob/master/api_src/components/parameters/max.yaml);
+# search/byterm and episodes/byfeedid have no offset, so one call is all there is.
+_MAX = 1000
 PODCAST_PAGE = "https://podcastindex.org/podcast"  # human page: /podcast/<feedId>
 TIMEOUT = 15
 
@@ -97,14 +101,6 @@ class PodcastIndexAdapter(BaseScrapeAdapter):
     cache_ttl = 900
     kind = "lookup"
     domains = ["podcast"]
-    explicit_only = (
-        "podcast_index: named drill only. MEASURED 2026-07-25 over 1986 recorded searches: timed out "
-        "774 times (39% of all searches) and reached the ranked top-k ZERO times, sole-contributed "
-        "ZERO times. It is not broken (a named drill returns real results), it is simply slower than "
-        "the broad deadline while its domain (podcast directory; apple_podcasts / xiaoyuzhou / "
-        "chinese_podcasts already cover the modality) sits outside the queries this eye actually "
-        "serves. Kept fully reachable by name, and excluded_relevant still recommends it when a query "
-        "genuinely matches. Standing curation call 2026-07-25.")
     modes = ["STRUCTURE", "TRANSCRIBE"]
 
     # ── credentials ─────────────────────────────────────────────────────────
@@ -137,7 +133,7 @@ class PodcastIndexAdapter(BaseScrapeAdapter):
         key, secret = creds
         return await http.aget_json(
             SEARCH_URL,
-            params={"q": query, "max": max(1, min(limit, 1000))},
+            params={"q": query, "max": max(1, min(limit, _MAX))},
             headers=_auth_headers(key, secret),
             timeout=TIMEOUT,
         )
@@ -267,7 +263,7 @@ class PodcastIndexAdapter(BaseScrapeAdapter):
         key, secret = creds
         raw = await http.aget_json(
             EPISODES_URL,
-            params={"id": feed_id, "max": max(1, min(limit, 50))},
+            params={"id": feed_id, "max": max(1, min(limit, _MAX))},
             headers=_auth_headers(key, secret),
             timeout=TIMEOUT,
         )

@@ -99,9 +99,12 @@ _CONTACT_DEFAULT = "omniseek@example.com"
 
 
 def contact_email() -> str:
-    """The contact email OmniSeek puts in its outbound User-Agents. Host-injected, never committed."""
+    """The contact email OmniSeek puts in its outbound User-Agents. Host-injected, never committed; the
+    deployment profile's contact_email is the last word before the placeholder."""
+    from omniseek.core import profile
     creds = load("contact") or {}
-    return creds.get("email") or os.environ.get("OMNISEEK_CONTACT_EMAIL") or _CONTACT_DEFAULT
+    return (creds.get("email") or os.environ.get("OMNISEEK_CONTACT_EMAIL") or profile.contact_email_fallback()
+            or _CONTACT_DEFAULT)
 
 
 def register_template(source: str, template: dict) -> None:

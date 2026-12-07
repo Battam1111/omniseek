@@ -25,9 +25,11 @@ from urllib.parse import urlparse
 
 
 from omniseek.core import _openalex as oa
-from omniseek.core import cache
-from omniseek.core.normalize import Document, mk_signal
+from omniseek.core import cache, paging
+from omniseek.core.normalize import Document, author_line, mk_signal
 from omniseek.core.sources._base import SourceBase
+
+_PAGE_MAX = oa.PAGE_MAX
 
 logger = logging.getLogger(__name__)
 
@@ -155,8 +157,8 @@ class OpenAlexAdapter(SourceBase):
           • the disk cache read/write → ``anyio.to_thread.run_sync`` (get_docs / set_docs do file IO);
           • the single OpenAlex egress ``oa.get_json`` → ``await oa.aget_json`` (the byte-faithful async
             twin sharing the SAME breaker / rate pacer / concurrency cap / 2-lane budget — same path + params).
-        There is NO per-item fan-out here (openalex is ONE ``/works`` call), so no asyncio.gather is
-        needed. The pure-CPU parse/map (``_work_to_document`` → ``oa.parse_work``) stays ON the loop,
+        The ``/works`` pages run one after another (``paging.anumbered``: one call up to 100 items, more
+        pages only when ``limit`` asks for more). The pure-CPU parse/map (``_work_to_document`` → ``oa.parse_work``) stays ON the loop,
         byte-identical to ``search``. SAME cache KEY as ``search`` (async and sync share the cache).
 
         SUBCLASS GUARD (the load-bearing rule, same shape as ``RSSAdapterBase.asearch``): ``openalex_cn``
@@ -178,24 +180,29 @@ class OpenAlexAdapter(SourceBase):
         key = cache.make_key("openalex", "search", search_text, filter_str or "", limit)
 
         async def _aget() -> Optional[list[Document]]:
-            params: dict = {
-                "per-page": min(limit, 25),
-                "sort": "relevance_score:desc",
-            }
-            # Only send `search` when there's actual free text — a filter-only query is valid on its own,
-            # and an empty `search=` would needlessly skew relevance ranking.
-            if search_text:
-                params["search"] = search_text
-            if filter_str:
-                params["filter"] = filter_str
+            async def _page(index: int, n: int) -> Optional[list]:
+                params: dict = {
+                    "per-page": n,
+                    "page": index + 1,
+                    "sort": "relevance_score:desc",
+                }
+                # Only send `search` when there's actual free text — a filter-only query is valid on its own,
+                # and an empty `search=` would needlessly skew relevance ranking.
+                if search_text:
+                    params["search"] = search_text
+                if filter_str:
+                    params["filter"] = filter_str
+                try:
+                    data = await oa.aget_json("/works", params)  # native-async egress twin (same path + params)
+                except Exception as exc:  # noqa: BLE001 — incl. the shared circuit breaker
+                    logger.warning("OpenAlex search failed: %s", exc)
+                    return None  # a failure: not cached
+                return data.get("results") or []
 
-            try:
-                data = await oa.aget_json("/works", params)  # native-async egress twin (same path + params)
-            except Exception as exc:  # noqa: BLE001 — incl. the shared circuit breaker
-                logger.warning("OpenAlex search failed: %s", exc)
-                return None  # a failure: not cached
-
-            results = data.get("results") or []
+            results = await paging.anumbered(_page, limit, _PAGE_MAX, label="openalex",
+                                               key=lambda w: w.get("id"))
+            if results is None:
+                return None
             docs: list[Document] = []
             for work in results[:limit]:
                 try:
@@ -236,9 +243,7 @@ class OpenAlexAdapter(SourceBase):
         url = p["url"] or f"https://openalex.org/{p['work_id'] or '?'}"
 
         author_names = p["authors"]
-        author_str = ", ".join(author_names[:5]) if author_names else None
-        if author_str and len(author_names) > 5:
-            author_str += f" et al. ({len(author_names)} authors)"
+        author_str = author_line(author_names)
 
         # Concepts (top-level topics) — an openalex-specific extra
         concepts = []

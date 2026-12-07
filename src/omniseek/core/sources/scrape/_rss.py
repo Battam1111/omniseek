@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import re
 import time
@@ -88,6 +89,43 @@ def _dead_hosts(dead: list, captures: list) -> str:
     return ", ".join(f"{h}: HTTP {status[h]}" if h in status else h for h in hosts)
 
 
+class _WpFeed(dict):
+    """A WordPress REST post listing in the shape the bundle reads a parsed feed in (see ``_wp_feed``)."""
+
+    def __init__(self, entries: list):
+        super().__init__(version="wp-json")
+        self.entries = entries
+
+
+def _wp_feed(content) -> Optional[_WpFeed]:
+    """The posts of a WordPress REST listing (``/wp-json/wp/v2/posts?...``) as a feed, or None when the body is
+    something else. For a site that refuses its pages and its RSS to our egress and still answers this public
+    listing (vectorinstitute.ai, 2026-12-02: 403 on / and /feed/, 200 here, its robots.txt disallows nothing)."""
+    head = content[:32] if isinstance(content, str) else bytes(content[:32]).decode("utf-8", "ignore")
+    if not head.lstrip().startswith("["):
+        return None
+    try:
+        posts = json.loads(content)
+    except ValueError:
+        return None
+    entries = []
+    for p in posts:
+        rendered = {k: (p.get(k) or {}).get("rendered") for k in ("guid", "title", "excerpt", "content")
+                    if isinstance(p.get(k), dict)} if isinstance(p, dict) else {}
+        if not rendered.get("title") or not p.get("link"):
+            continue
+        entry = {"id": rendered.get("guid") or p["link"], "link": p["link"],
+                 "title": html_fragment_text(rendered["title"]), "summary": rendered.get("excerpt") or ""}
+        if rendered.get("content"):
+            entry["content"] = [{"value": rendered["content"]}]
+        try:
+            entry["published_parsed"] = time.strptime(str(p.get("date_gmt") or "")[:19], "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            pass
+        entries.append(entry)
+    return _WpFeed(entries) if entries or not posts else None
+
+
 def _parse_quiet(content, url: str, status: Optional[int] = None):
     """Parse feed bytes; REFUSE a body that is not a feed at all (challenge/error page with 200):
     (parsed or None, the event to report or None).
@@ -100,6 +138,9 @@ def _parse_quiet(content, url: str, status: Optional[int] = None):
     untouched however messy (bozo tolerated). A worker of the process lane runs this; the event goes
     back to be reported (``_report``) in the caller's process, where the log and an armed diag
     capture are."""
+    wp = _wp_feed(content)
+    if wp is not None:
+        return wp, None
     try:
         parsed = feedparser.parse(content)
     except Exception as exc:  # noqa: BLE001

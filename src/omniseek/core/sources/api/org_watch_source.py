@@ -7,7 +7,8 @@ OpenAlex *institution* entity, and a free-text name search across arxiv/s2 is
 swamped by off-target hits, so per-lab affiliation isolation is the only precise,
 monitorable way to track "what is lab X publishing now". (Their papers ALSO reach
 broad search via arxiv/s2; the unique value here is the isolated, named, watchable
-per-lab stream, hence explicit_only.)
+per-lab stream. Each row also joins the broad sweep: the fetch is the org's latest works,
+cached 6 h, and the query only filters them locally, so a broad sweep costs a cache read.)
 
 Mechanism (verified 2026-06-09 on Sea AI Lab): for each affiliation string,
 works?filter=raw_affiliation_strings.search:"<S>" (phrase search), then keep only
@@ -35,7 +36,7 @@ import anyio
 
 from omniseek.core import _openalex as oa
 from omniseek.core import cache, portal
-from omniseek.core.normalize import Document, keyword_score_filter, mk_signal
+from omniseek.core.normalize import Document, author_line, keyword_score_filter, mk_signal
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -86,8 +87,6 @@ class _OrgWatchAdapter(SourceBase):
     kind = "stream"
     domains = ["papers"]
     backend = "openalex"  # 39 org slices share ONE OpenAlex corpus + API budget + breaker
-    explicit_only = ("org_watch: per-org OpenAlex paper stream, named + watchtower only "
-                     "(its papers already reach broad search via arxiv/s2)")
 
     def __init__(self, name: str, affiliations: list[str], description: str,
                  regions: Optional[list[str]] = None) -> None:
@@ -210,16 +209,16 @@ class _OrgWatchAdapter(SourceBase):
         if p["venue"]:
             parts.append(f"Venue: {p['venue']}")
         if p["authors"]:
-            parts.append("Authors: " + ", ".join(p["authors"][:8]))
+            parts.append(f"Authors: {author_line(p['authors'])}")
         if p["abstract"]:
-            parts.append("\n" + p["abstract"][:3000])
+            parts.append("\n" + p["abstract"])
         return Document(
             source=self.name,
             source_id=p["work_id"] or p["url"],
             url=p["url"],
             title=p["title"],
             content="\n".join(parts) if p["abstract"] else "",   # venue / authors alone are metadata
-            author=", ".join(p["authors"][:4]) or None,
+            author=author_line(p["authors"]),
             date=p["date"],
             signals=mk_signal("citations", p["cited_by"],
                               kind="citation", by="org_watch/cited_by"),

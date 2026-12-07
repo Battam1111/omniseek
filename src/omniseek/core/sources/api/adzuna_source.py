@@ -25,12 +25,16 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from omniseek.core import auth, http
+from omniseek.core import auth, http, paging
 from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 from omniseek import where
 
-API_URL = "https://api.adzuna.com/v1/api/jobs/{country}/search/1"
+API_URL = "https://api.adzuna.com/v1/api/jobs/{country}/search/{page}"
+# Adzuna's page: results_per_page at most 50, the page number (1-based) in the path
+# (https://developer.adzuna.com/docs/search, "results_per_page"; the search endpoint
+# /jobs/{country}/search/{page}).
+_PAGE_MAX = 50
 _COUNTRIES = {"gb", "us", "ca", "au", "sg", "de", "fr", "in", "it", "nl",
               "es", "pl", "nz", "br", "mx", "at", "za"}
 _DEFAULT_COUNTRY = "ca"  # the deployer's default job market (configurable)
@@ -73,18 +77,25 @@ class AdzunaAdapter(BaseScrapeAdapter):
         return _DEFAULT_COUNTRY, (query or "").strip()
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
-        """Async ``_raw_fetch``: byte-faithful mirror (same URL / params / timeout / None
-        contract); only the shared-http egress swaps get_json -> await aget_json."""
+        """The keyed job search, paged by the page number in the path; ``{"results": [...]}`` or None."""
         app_id, app_key = self._creds()
         if not app_id or not app_key:
             return None  # no key -> [] (the contract); the template names where to put it
         country, what = self._split_country(query)
-        return await http.aget_json(
-            API_URL.format(country=country),
-            params={"app_id": app_id, "app_key": app_key, "what": what,
-                    "results_per_page": max(1, min(int(limit), 50))},
-            timeout=20,
-        )
+
+        async def _page(index: int, n: int) -> Optional[list]:
+            raw = await http.aget_json(
+                API_URL.format(country=country, page=index + 1),
+                params={"app_id": app_id, "app_key": app_key, "what": what,
+                        "results_per_page": n},
+                timeout=20,
+            )
+            if not isinstance(raw, dict):
+                return None
+            return raw.get("results") or []
+        results = await paging.anumbered(_page, limit, _PAGE_MAX, label=self.name,
+                                         key=lambda j: j.get("id"))
+        return None if results is None else {"results": results}
 
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:
         if not isinstance(raw, dict):
@@ -155,7 +166,7 @@ class AdzunaAdapter(BaseScrapeAdapter):
         if not app_id or not app_key:
             return False, f"no app_id/app_key (set {where.show(where.credentials())}/adzuna.json)"
         try:
-            raw = await http.aget_json(API_URL.format(country=_DEFAULT_COUNTRY),
+            raw = await http.aget_json(API_URL.format(country=_DEFAULT_COUNTRY, page=1),
                                 params={"app_id": app_id, "app_key": app_key,
                                         "what": "engineer", "results_per_page": 1}, timeout=15)
         except Exception as exc:  # noqa: BLE001

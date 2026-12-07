@@ -265,6 +265,23 @@ def _next_slot(sched: Schedule, now: float, last_run: Optional[float] = None) ->
     return min(future) if future else None
 
 
+# ── the one makeup run after a failed scheduled run (PURE) ────────────────────────────────────────
+# A job registered with retry_after_s that failed or overran on its scheduled slot runs once more
+# retry_after_s after that run, instead of waiting a whole period (aiid-snapshot: a week). Only once:
+# the makeup run is marked "retry" in its state, and a failed makeup run waits for the next slot.
+
+def _retry_at(retry_after_s: Optional[int], rec: Optional[dict]) -> Optional[float]:
+    """The epoch the makeup run is due, or None when none is owed: no retry_after_s, no recorded
+    outcome (state written before outcomes were kept), the last run ended ok, or it already was the
+    makeup run. ``rec`` is the job's entry in scheduler-state.json. PURE."""
+    if not retry_after_s or not isinstance(rec, dict):
+        return None
+    last = rec.get("last_run")
+    if not isinstance(last, (int, float)) or rec.get("last_outcome") in (None, "ok") or rec.get("retry"):
+        return None
+    return float(last) + float(retry_after_s)
+
+
 # ── the registry (the register_mints DNA: a dict populated by register_job at import) ──────────────
 # Per-job wall-clock budget ceiling. The wedge watchdog declares the scheduler WEDGED when the
 # heartbeat goes stale past its threshold (2x the 900s tick = 1800s); the tick publishes the
@@ -284,6 +301,7 @@ class JobRow:
     budget_s: int = 600      # wall-clock cap per run; a job past it is skipped, never waited on
     description: str = ""     # one-line human label for the fleet-status view (observability, no logic)
     process_entrypoint: Optional[tuple[str, str]] = None
+    retry_after_s: Optional[int] = None   # one makeup run this long after a failed scheduled run (_retry_at)
     needs: None = None       # reserved (spec: needs: none) -- no dependency edges in phase 9
 
 
@@ -292,7 +310,8 @@ _REGISTRY: "dict[str, JobRow]" = {}
 
 def register_job(name: str, schedule: str, fn: Callable[[], object], enabled: bool = True,
                  budget_s: int = 600, description: str = "",
-                 process_entrypoint: Optional[tuple[str, str]] = None) -> JobRow:
+                 process_entrypoint: Optional[tuple[str, str]] = None,
+                 retry_after_s: Optional[int] = None) -> JobRow:
     """Register one job row. Parses ``schedule`` NOW so an unknown/malformed spec raises ValueError
     AT REGISTRATION (import time), never a silent default. A duplicate ``name`` also raises (two
     rows fighting over one last-run key is a bug), as does a budget outside (0, _MAX_JOB_BUDGET_S]
@@ -304,13 +323,16 @@ def register_job(name: str, schedule: str, fn: Callable[[], object], enabled: bo
         raise ValueError(f"duplicate job name {name!r}")
     if not (0 < int(budget_s) <= _MAX_JOB_BUDGET_S):
         raise ValueError(f"job {name!r} budget_s={budget_s} outside (0, {_MAX_JOB_BUDGET_S}]")
+    if retry_after_s is not None and int(retry_after_s) <= 0:
+        raise ValueError(f"job {name!r} retry_after_s={retry_after_s} must be positive")
     if process_entrypoint is not None:
         if (not isinstance(process_entrypoint, tuple) or len(process_entrypoint) != 2
                 or not all(isinstance(part, str) and part for part in process_entrypoint)):
             raise ValueError(f"job {name!r} process_entrypoint must be (module, callable)")
     sched = parse_schedule(schedule)   # raises ValueError on garbage -> loud at registration
     row = JobRow(name=name, schedule=sched, fn=fn, enabled=enabled, budget_s=int(budget_s),
-                 description=description, process_entrypoint=process_entrypoint)
+                 description=description, process_entrypoint=process_entrypoint,
+                 retry_after_s=int(retry_after_s) if retry_after_s is not None else None)
     _REGISTRY[name] = row
     return row
 
@@ -350,8 +372,12 @@ _STATE_LOCK = threading.Lock()
 
 
 def _load_state() -> dict:
-    """{name: {"last_run": epoch, "last_bark": epoch}}. Missing/corrupt -> {} (a lost last-run map at
-    worst re-runs due jobs once; never a crash)."""
+    """{name: {"last_run", "last_bark", "last_outcome", "last_said", "fail_streak", "retry"}}: last_run is
+    the tick's epoch of the latest run, last_outcome how it ended (ok | timeout | failed) and last_said the
+    sentence the log line says about it (e.g. "exceeded its 900s budget", "FAILED in 0.6s: <the error>"),
+    fail_streak how many runs in a row did not end ok, retry whether that run was the makeup run (_retry_at),
+    last_bark the last Bark (24h cooldown). Missing/corrupt -> {} (a lost last-run map at worst re-runs
+    due jobs once; never a crash)."""
     if not STATE_PATH.exists():
         return {}
     try:
@@ -396,17 +422,35 @@ def _begin_heartbeat_tick() -> None:
         log.warning("scheduler heartbeat tick publication failed (%s)", exc)
 
 
+def _due_kind(row: JobRow, now: float, rec: Optional[dict]) -> Optional[str]:
+    """"slot" when ``row`` is due by its schedule, "retry" when only its makeup run is due, else None."""
+    last = (rec or {}).get("last_run")
+    last_f = float(last) if isinstance(last, (int, float)) else None
+    if is_due(row.schedule, now, last_f):
+        return "slot"
+    at = _retry_at(row.retry_after_s, rec)
+    return "retry" if at is not None and now >= at else None
+
+
+def _next_run(row: JobRow, now: float, rec: Optional[dict]) -> Optional[float]:
+    """The next time ``row`` runs: its next slot, or its makeup run when that comes first."""
+    last = (rec or {}).get("last_run")
+    nxt = _next_slot(row.schedule, now, float(last) if isinstance(last, (int, float)) else None)
+    at = _retry_at(row.retry_after_s, rec)
+    if at is not None:
+        nxt = max(at, now) if nxt is None else min(nxt, max(at, now))
+    return nxt
+
+
 def due_jobs(now: float, state: dict, overrides: Optional[dict] = None) -> list[JobRow]:
     """PURE-ish (reads the registry + the passed state/overrides): the ENABLED jobs whose schedule
-    is due at ``now``. Deterministic order = registration order (dict insertion order), so the
-    serial run order is stable + testable."""
+    is due at ``now``, or whose makeup run is (_due_kind). Deterministic order = registration order
+    (dict insertion order), so the serial run order is stable + testable."""
     out: list[JobRow] = []
     for row in _REGISTRY.values():
         if not job_enabled(row, overrides):
             continue
-        last = (state.get(row.name) or {}).get("last_run")
-        last_f = float(last) if isinstance(last, (int, float)) else None
-        if is_due(row.schedule, now, last_f):
+        if _due_kind(row, now, state.get(row.name)):
             out.append(row)
     return out
 
@@ -431,14 +475,16 @@ def fleet_status(now: Optional[float] = None) -> list[dict]:
     out: list[dict] = []
     for name, row in _REGISTRY.items():
         en = job_enabled(row, overrides)
-        last = (state.get(name) or {}).get("last_run")
+        rec = state.get(name) or {}
+        last = rec.get("last_run")
         last_f = float(last) if isinstance(last, (int, float)) else None
-        nxt = _next_slot(row.schedule, now, last_f) if en else None
+        nxt = _next_run(row, now, rec) if en else None
         out.append({
             "name": name,
             "schedule": row.schedule.raw,
             "enabled": en,
             "last_run": _iso(last_f),
+            "last_outcome": rec.get("last_outcome"),
             "next_run": _iso(nxt),
             "budget_s": row.budget_s,
             "desc": row.description,
@@ -458,20 +504,41 @@ def seconds_to_next_run(now: Optional[float] = None, cap_s: float = TICK_SECONDS
     for name, row in _REGISTRY.items():
         if not job_enabled(row, overrides):
             continue
-        last = (state.get(name) or {}).get("last_run")
-        nxt = _next_slot(row.schedule, now, float(last) if isinstance(last, (int, float)) else None)
+        nxt = _next_run(row, now, state.get(name))
         if nxt is not None:
             nexts.append(nxt)
     wait = (min(nexts) - now) if nexts else cap_s
     return min(cap_s, max(LOOP_MIN_SLEEP_S, wait))
 
 
+def _said(outcome: str, row: JobRow, elapsed: float, exc: object) -> str:
+    """The one sentence a run's outcome is recorded with: the words of its log line, masked like every
+    log record (omniseek.redact) and capped at SAID_MAX characters."""
+    if outcome == "ok":
+        s = f"ok in {elapsed:.1f}s"
+    elif outcome == "timeout":
+        s = f"exceeded its {row.budget_s}s budget"
+    else:
+        s = f"FAILED in {elapsed:.1f}s: {exc!r}"
+    try:
+        from omniseek import redact
+        s = redact.redact(s)
+    except Exception:  # noqa: BLE001 -- an unmasked record is still better than none
+        pass
+    return s[:SAID_MAX]
+
+
+SAID_MAX = 300   # the state file keeps the head of the sentence; the whole error is in OmniSeek-http log
+
+
 def run_due_jobs(now: Optional[float] = None) -> dict:
     """The tick BODY (call it directly in tests; the loop calls it every TICK_SECONDS): publish the
     structured heartbeat, then run every due enabled job SERIALLY. Each job runs in its own
     try/except with a per-job elapsed log line; a failing job NEVER stops the rest and Barks on
-    exception (24h cooldown per job, cooldown state in scheduler-state.json). Records each run's
-    last_run only on the jobs that RAN (attempted). Returns {"checked", "ran", "failed"}."""
+    exception (24h cooldown per job, cooldown state in scheduler-state.json). Records every run of
+    the jobs that RAN (attempted) in scheduler-state.json: last_run, and how it ended (last_outcome
+    ok | timeout | failed, last_said the log line's sentence, fail_streak, retry), every run, so a
+    failure inside the Bark cooldown is on record too. Returns {"checked", "ran", "failed"}."""
     now = time.time() if now is None else now
     _begin_heartbeat_tick()
     with _STATE_LOCK:
@@ -481,6 +548,7 @@ def run_due_jobs(now: Optional[float] = None) -> dict:
     ran: list[str] = []
     failed: list[str] = []
     for row in due:
+        kind = _due_kind(row, now, state.get(row.name))
         # Heartbeat BEFORE every job: the dead-man staleness is bounded by ONE job's budget, never
         # the serial sum of a whole tick (else a legitimately long tick reads as a wedged scheduler
         # and the wedge watchdog restarts the organ mid-run).
@@ -492,7 +560,10 @@ def run_due_jobs(now: Optional[float] = None) -> dict:
         # last_run advances on EVERY outcome: a job that raises or overruns each run must not
         # re-fire on every 900s tick (spam + starvation); its own schedule governs the retry, and
         # the Bark (cooldown-gated) surfaces the breakage.
-        state.setdefault(row.name, {})["last_run"] = now
+        rec = state.setdefault(row.name, {})
+        rec.update(last_run=now, last_outcome=outcome, last_said=_said(outcome, row, elapsed, exc),
+                   fail_streak=0 if outcome == "ok" else int(rec.get("fail_streak") or 0) + 1,
+                   retry=kind == "retry")
         if outcome == "ok":
             ran.append(row.name)
             log.info("job %s ok in %.1fs", row.name, elapsed)
@@ -546,6 +617,36 @@ def _terminate_process_group(process: subprocess.Popen) -> None:
         log.error("isolated job process %s did not exit after SIGKILL", process.pid)
 
 
+class IsolatedJobError(RuntimeError):
+    """An isolated job's non-zero exit. Its repr is the child's own one-line account of the exception
+    (job_runner writes it to the SAID_FD_ENV pipe), so the FAILED log line and the recorded last_said
+    carry the real error instead of only the exit status."""
+
+    def __init__(self, msg: str, said: str = "") -> None:
+        super().__init__(msg)
+        self.said = said
+
+    def __repr__(self) -> str:
+        return self.said or super().__repr__()
+
+
+SAID_FD_ENV = "OMNISEEK_JOB_SAID_FD"   # must match omniseek.core.job_runner
+
+
+def _read_said(fd: Optional[int]) -> str:
+    """Whatever the child wrote to the pipe, without ever blocking (a grandchild that inherited the
+    write end could keep it open), then close it."""
+    if fd is None:
+        return ""
+    try:
+        os.set_blocking(fd, False)
+        return os.read(fd, 4096).decode("utf-8", "replace").strip()
+    except OSError:   # BlockingIOError included: nothing was written
+        return ""
+    finally:
+        os.close(fd)
+
+
 def _run_isolated_with_budget(row: JobRow) -> "tuple[str, object]":
     """Run a process-isolated job with a killable wall-clock budget."""
     if row.process_entrypoint is None:
@@ -558,24 +659,37 @@ def _run_isolated_with_budget(row: JobRow) -> "tuple[str, object]":
         module,
         callable_name,
     ]
+    read_fd = write_fd = None
+    env = None
+    if os.name != "nt":
+        read_fd, write_fd = os.pipe()
+        env = dict(os.environ, **{SAID_FD_ENV: str(write_fd)})
     try:
         process = subprocess.Popen(
             command,
             cwd=os.getcwd(),
             stdin=subprocess.DEVNULL,
             start_new_session=(os.name != "nt"),
+            env=env,
+            pass_fds=(write_fd,) if write_fd is not None else (),
         )
     except OSError as exc:
+        _read_said(read_fd)
         return "failed", exc
+    finally:
+        if write_fd is not None:
+            os.close(write_fd)
     try:
         returncode = process.wait(timeout=row.budget_s)
     except subprocess.TimeoutExpired:
         _terminate_process_group(process)
+        _read_said(read_fd)
         return "timeout", None
+    said = _read_said(read_fd)
     if returncode == 0:
         return "ok", None
-    return "failed", RuntimeError(
-        f"isolated job {row.name!r} exited with status {returncode}"
+    return "failed", IsolatedJobError(
+        f"isolated job {row.name!r} exited with status {returncode}", said
     )
 
 
@@ -840,13 +954,15 @@ def register_shipped_jobs() -> None:
                  description="每 10min 停掉空闲的 CDP 浏览器(下次调用 1s 内自动拉起),并删 Chrome 留下的签名克隆",
                  process_entrypoint=("omniseek.core.infra_jobs", "run_cdp_reaper"))
     register_job("log-rotation", "daily@04:50", infra_jobs.run_log_rotation,
-                 description="每日转日志（整份压缩留 7 天，含登录判定记录）、删过期的缓存文件")
+                 description="每日转日志（整份压缩留 30 天，含登录判定记录）、删过期的缓存文件")
     # The NSERC cache prime (monthly) and the weekly reading list (weekly, with its briefing agent)
     # were withdrawn on 2026-10-20 with the NSERC source.
     # The AI Incident Database snapshot. The upstream publishes one a
     # week on Mondays; the last 60 came out between 10:00 and 12:xx UTC, so 21:30 local (the host machine runs
     # on Beijing time, = 13:30 UTC) is the first slot after all of them. Process-isolated: it holds a
     # ~120 MB download and a full bzip2 pass. Budget: measured ~30-100 s under load on 2026-10-20.
-    register_job("aiid-snapshot", "weekly@mon-21:30", infra_jobs.run_aiid_snapshot, budget_s=900,
+    # retry_after_s: a failed or overrun check runs once more the next day at the same time instead of
+    # a week later (the operator 2026-11-29, after the 11-23 download crawled into the budget).
+    register_job("aiid-snapshot", "weekly@mon-21:30", infra_jobs.run_aiid_snapshot, budget_s=1500,
                  description="每周一查 AI 事故库（AIID）快照页，有新的才下、核完整、建本地索引并换上（ai_incidents 源）",
-                 process_entrypoint=("omniseek.core.infra_jobs", "run_aiid_snapshot"))
+                 process_entrypoint=("omniseek.core.infra_jobs", "run_aiid_snapshot"), retry_after_s=86400)

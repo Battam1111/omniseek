@@ -71,7 +71,7 @@ class FellowshipsAdapter(RSSAdapterBase):
     cache_ttl = 21600  # 6h
     feeds = [
         # 专用 fellowship/机构 feed（高信噪比）
-        "https://vectorinstitute.ai/feed/",
+        "https://vectorinstitute.ai/wp-json/wp/v2/posts?per_page=30&_fields=id,guid,date_gmt,link,title,excerpt",
         "https://cifar.ca/feed/",
         "https://ivado.ca/en/feed/",
         "https://aisingapore.org/feed/",

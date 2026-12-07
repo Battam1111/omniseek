@@ -138,7 +138,9 @@ class DBLPAuthorAdapter(BaseScrapeAdapter):
 
     @staticmethod
     def _limit(limit: int) -> int:
-        return max(1, min(int(limit), 30))
+        # One SPARQL query whose LIMIT is the caller's: the endpoint has no page to step through and
+        # publishes no row cap (https://sparql.dblp.org), so the whole answer comes in one request.
+        return max(1, int(limit))
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
         """Async ``_raw_fetch``: same words, same query, same reader; only the egress is async."""

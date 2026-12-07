@@ -131,8 +131,7 @@ CDP_LANE_EVERY_S = 24 * 3600            # the CDP lane's cadence: once a day
 # xiaohongshu lives on the ISOLATED 9223 Chrome (小号); the rest on the shared 9222.
 # xianyu (2026-10-24): its check is a real search on a 小号 with a daily cap, so it rides the
 # daily serial lane, not the 6-hourly one (four checks a day would be four account touches).
-_CDP_SOURCES = {"xiaohongshu", "xiaomuchong", "zhihu", "zhihu_users", "yipinsanfendi", "scrape_js_sites",
-                "xianyu"}
+_CDP_SOURCES = {"xiaohongshu", "zhihu", "zhihu_users", "yipinsanfendi", "xianyu"}
 # CDP-Chrome instances to liveness-check directly (label -> CDP URL). None = default 9222.
 _CDP_INSTANCES = {"9222-shared": None, "9223-xhs": "http://127.0.0.1:9223"}
 # SEALED sources (switched off on purpose) are not a list kept here: each run reads them off the
@@ -456,7 +455,7 @@ def run_source_health(scope: Optional[str] = None) -> dict:
     heal_failed = _heal_cdp_chrome() if full else []  # CDP heal rides the CDP lane only (needs a browser)
 
     names = sorted(fetcher.all_adapter_names())
-    # RETIRED sources are PROBED too, and only watched for coming back: a curator
+    # RETIRED sources are PROBED too (daily lane), and only watched for coming back: a curator
     # retire (reversible overlay, reason begins "retired...") parks a source as intentionally dead, so
     # its failing probe is the expected state and gets no fail streak, alert or status row (handled
     # after the probes). Its answering probe is the rollback signal its retire note asks for. Skipping
@@ -474,7 +473,10 @@ def run_source_health(scope: Optional[str] = None) -> dict:
         a = fetcher.get_adapter(n)
         return bool(fetcher.sealed_reason(a)) if a is not None else False
     sealed = {n for n in names if _is_sealed(n)}
-    noncdp = [n for n in names if n not in _CDP_SOURCES and n not in sealed]
+    # A retired non-CDP source is probed on the daily lane only (full), not every 6h: once a day keeps
+    # its alive-again signal, and the 6-hourly probes of a dead host only kept opening its host breaker
+    # (sg_immigration's iasg.com.sg).
+    noncdp = [n for n in names if n not in _CDP_SOURCES and n not in sealed and (full or n not in retired)]
     cdp = [n for n in names if n in _CDP_SOURCES and n not in sealed] if full else []  # CDP ones, retired or not: full lane only
 
     # name -> the failure records its probe noted (_probe_tapped): the addresses a source failed on,
@@ -636,14 +638,30 @@ def run_source_health(scope: Optional[str] = None) -> dict:
                               else (prev_refused - set(probed)) | refused_now)
 
     # A retired source that answers again is the ROLLBACK signal its retire note asks for, and it is
-    # the only reason to keep probing one at all. Alert on the transition once, the same shape as
-    # 源降级: silence when it goes back to failing, so a flapping upstream cannot nag.
+    # the only reason to keep probing one at all. Answering on two probes running (as many as it takes
+    # to call one down) drops its overlay row right here: lemire_blog and wikicfp_nlp were answering
+    # while the retire waited for somebody to take it off (12-02). A retire declared in the source's
+    # own row is an edit in the repo, so that one is only reported, once, on the transition.
+    def _declared(n: str) -> bool:
+        v = getattr(fetcher.get_adapter(n), "explicit_only", False)
+        return isinstance(v, str) and v.lower().startswith("retired")
+
     alive_now = {n for n in retired if results[n][0] is True}
     prev_alive = set(state.get("retired_alive", []))
-    newly_alive = sorted(alive_now - prev_alive)
+    back = sorted(n for n in alive_now & prev_alive if not _declared(n))
+    if back:
+        from omniseek.core.curator import apply_live
+        for n in back:
+            apply_live.unretire_live(n)
+        alive_now -= set(back)
+        _alert(f"已退役源回来了 · {len(back)}",
+               "连着两次体检都取得到，程序已撤退役、放回广搜:\n"
+               + "\n".join(f"- {n}: {results[n][1][:56]}" for n in back))
+        pushed += 1
+    newly_alive = sorted(n for n in alive_now - prev_alive if _declared(n))
     if newly_alive:
         _alert(f"已退役源复活 · {len(newly_alive)}",
-               "退役后重新可用,可考虑回滚退役:\n"
+               "退役写在源自己那一行里，又取得到了，要在仓里改那一行:\n"
                + "\n".join(f"- {n}: {results[n][1][:56]}" for n in newly_alive))
         pushed += 1
     state["retired_alive"] = sorted(alive_now if full
@@ -696,13 +714,29 @@ def run_source_health(scope: Optional[str] = None) -> dict:
         unv.pop(r, None)
         alerts.pop(f"down:{r}", None)
     _save_state(_HEALTH_STATE, state)
+    swept: dict = {}
     if broke:
         try:
             left = HEALTH_BUDGET_S - (time.time() - started)
-            exit_node.sweep(broke, time.monotonic() + left, why=f"源体检[{scope}]")
+            swept = exit_node.sweep(broke, time.monotonic() + left, why=f"源体检[{scope}]")
         except Exception as exc:  # noqa: BLE001 -- the sweep never breaks the health run
             log.warning("source-health[%s]: exit-node sweep failed: %s", scope, exc)
             _alert("出口节点 · 测切出错", f"源体检后测、切出口节点出错（{type(exc).__name__}: {str(exc)[:120]}），没切。")
+    # A selector left on a last-resort node goes back to the pool once a pool node passes the references
+    # (exit_node.return_from_last). Not right after a sweep that switched: its pick was tested just now.
+    if swept.get("outcome") != "switched":
+        try:
+            left = HEALTH_BUDGET_S - (time.time() - started)
+            exit_node.return_from_last(time.monotonic() + left, why=f"源体检[{scope}]")
+        except Exception as exc:  # noqa: BLE001 -- the check never breaks the health run
+            log.warning("source-health[%s]: exit-node return check failed: %s", scope, exc)
+    # While the airport is up, walk the last resort and the way back without moving the selector
+    # (exit_node.standby_drill; 12-03 nothing had walked either before the line went down).
+    try:
+        left = HEALTH_BUDGET_S - (time.time() - started)
+        exit_node.standby_drill(time.monotonic() + left, why=f"源体检[{scope}]")
+    except Exception as exc:  # noqa: BLE001 -- the drill never breaks the health run
+        log.warning("source-health[%s]: exit-node standby drill failed: %s", scope, exc)
 
     # Counted apart, never summed into "healthy": only a VERIFIED True is green, and an unverified or
     # unmeasured None is neither green nor a failure.
@@ -969,7 +1003,7 @@ def _warm_forum_one(source_name: str, label: str, query: str) -> dict:
 # CDP_IDLE_TIMEOUT_S, derived 2026-11-18 from the reaper's own log (every tick logs each
 # up browser's idle minutes, so every use separated by more than one 10-minute tick is recovered to the
 # minute: 130 ticks, 01:34 to 23:06 of 11-18) and the on-demand start lines:
-#  - 9222 (shared browser: zhihu / douban / 一亩三分地 logins, and the JS renders of scrape_js_sites and
+#  - 9222 (shared browser: zhihu / douban / 一亩三分地 logins, and (until 2026-12-02) the JS renders of
 #    news_scraper) is used every prewarm cycle (prewarm.WARM_INTERVAL_S, 30 min: the uses fall at :02 to
 #    :07 and :32 to :38) plus calls in between: 61 uses, 60 gaps, the longest 37 min (16 gaps of 30 to
 #    37 min). Never idle longer than one prewarm cycle plus its drift.
@@ -1239,10 +1273,17 @@ def run_session_warmer() -> dict:
         if (login_log.claim_push(r["source"]) if login_log.account_of(r.get("source", ""))
                 else _should_alert(f"session_degraded:{r['label']}", alerts, _WARMER_COOLDOWN_S)):
             seen = "暖号搜索见到登录墙" if r.get("kind") == "login_wall" else "暖号验证失败"
-            _alert(f"{r['label']} session 退化",
-                  f"{seen}:{r['reason']}。登录态可能已失效,需 VNC 进主机重新扫码登录该账号"
-                  f"({r['label']} 的 Chrome 窗口)。", group="OmniSeek-Health",
-                  questions=[f"请 VNC 进主机，在 {r['label']} 的 Chrome 窗口重新扫码登录该账号"])
+            from omniseek.core import login_qr
+            if r.get("source") in login_qr.SOURCES:  # a QR login comes back from the operator's phone, no VNC
+                _alert(f"{r['label']} session 退化",
+                       f"{seen}:{r['reason']}。登录态可能已失效，可以扫码重登：在窗口里要一张 {r['label']} 的登录码"
+                       f"（login_qr），用手机 App 扫。", group="OmniSeek-Health",
+                       questions=[f"请在窗口里要一张 {r['label']} 的登录码，用手机 App 扫"])
+            else:
+                _alert(f"{r['label']} session 退化",
+                      f"{seen}:{r['reason']}。登录态可能已失效,需 VNC 进主机重新扫码登录该账号"
+                      f"({r['label']} 的 Chrome 窗口)。", group="OmniSeek-Health",
+                      questions=[f"请 VNC 进主机，在 {r['label']} 的 Chrome 窗口重新扫码登录该账号"])
 
     state["_alerts"] = alerts
     state["_blank_streak"] = streaks
@@ -1278,13 +1319,13 @@ def run_session_warmer() -> dict:
 # is rotated when it passes _LOG_MAX_BYTES or when its last rotation is LOG_KEEP_DAYS old, so a
 # quiet log is expired too, and every line stays on disk at least LOG_KEEP_DAYS (at most about twice
 # that). The same pass rotates the login-verdict record in <state> (omniseek.core.login_log).
-# LOG_KEEP_DAYS = 7 is PROVISIONAL: a logout is found by the warmer within 6 h or by the watchdog at
-# its daily 03:47 run, its cause is usually looked into within a day or two, plus room for a weekend.
-# Calibration: at the next two root-cause hunts, write down how far back the logs had to be read;
-# keep 7 if both fit well inside it, else set it to the longer of the two plus a weekend.
+# LOG_KEEP_DAYS = 30 is PROVISIONAL: the 12-01 count of what OmniSeek's own limits blocked had to read
+# the logs back a full week, which 7 just covered, and nothing older could be read. 30 keeps a month.
+# Calibration: at each root-cause hunt or limits count, write down how far back the logs had to be
+# read; keep 30 while that fits well inside it.
 # The <name>.1 files of the old rule are generations too: deleted once they are LOG_KEEP_DAYS old.
 _LOG_MAX_BYTES = 30 * 1024 * 1024   # rotate any eye log over 30MB at the daily pass
-LOG_KEEP_DAYS = 7
+LOG_KEEP_DAYS = 30
 
 
 def _log_generations(lg: Path) -> list:
@@ -1359,11 +1400,14 @@ def run_log_rotation() -> dict:
 # public snapshot. This job checks the snapshot page once a week and, only when a newer snapshot is
 # listed, downloads it, checks it is whole, builds the index and switches to it (all in
 # sources/api/ai_incidents_source.refresh, which also removes the downloaded archive and the older
-# snapshot). A failed check keeps the snapshot in use; the source's health_check reports it stale
-# once it is more than 14 days old, and source-health carries that to the usual alert.
+# snapshot). A failed check keeps the snapshot in use and makes this job fail (so the scheduler records
+# it and runs it once more the next day, its retry_after_s in jobs.py); the source's health_check reports
+# the snapshot stale once it is more than 14 days old, and source-health carries that to the usual alert.
 def run_aiid_snapshot() -> dict:
     from omniseek.core.sources.api import ai_incidents_source as aiid
     summary = aiid.refresh()
     log.info("aiid-snapshot: %s", {k: summary.get(k) for k in
                                    ("outcome", "latest_listed", "in_use", "incidents", "timings_s", "error")})
+    if summary.get("outcome") == "failed":
+        raise RuntimeError(f"AIID snapshot check failed: {summary.get('error')}")
     return summary

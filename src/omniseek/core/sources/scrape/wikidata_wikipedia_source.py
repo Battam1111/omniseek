@@ -40,7 +40,7 @@ import logging
 from typing import Any, Optional
 from urllib.parse import quote
 
-from omniseek.core import http, upstreams
+from omniseek.core import http, paging, upstreams
 from omniseek.core.normalize import Document, jsonsafe, mk_signal
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
@@ -402,10 +402,21 @@ def _qid_numeric(qid: str) -> Optional[int]:
 # person's ORCID / Google Scholar / DBLP / Semantic Scholar / GitHub / LinkedIn /
 # X profile and official site, or the org's stock ticker / subsidiaries /
 # industries. This is the edge the general wikidata_wikipedia lookup does not
-# give: the identifier CROSSWALK, not the prose. It is explicit_only (target it
-# by name, sources=['wikidata_identity']) so it stays off the broad-sweep hot
-# path, and it self-selects: it emits a doc ONLY when the resolved entity
-# actually carries at least one such identifier.
+# give: the identifier CROSSWALK, not the prose. It self-selects: it emits a doc
+# ONLY for an entity that actually carries at least one such identifier.
+#
+# Two routes behind one query:
+#   NAME: wbsearchentities finds an entity whose label or alias IS the query
+#     (case-insensitive) and carries identifiers; the first such hit is the one doc.
+#   KEYWORD: anything else. Wikidata's full-text search (action=query&list=search,
+#     CirrusSearch over labels, aliases, descriptions in every language; srlimit
+#     at most 500, sroffset pages on, probed 2026-12-01) names the entities about
+#     the words; their claims, labels and descriptions come in one wbgetentities
+#     call per 50, and every one carrying identifiers becomes a doc. A topic query
+#     thus returns the people, organisations and products about it (and their
+#     profiles), or nothing. metadata.route says which ("name" / "keyword").
+# Part of the broad fan-out: four calls a query at most for a broad limit, all
+# through the Wikimedia gate (upstreams.json "wikimedia").
 # ===========================================================================
 
 # (property, cluster-key, formatter-URL with {v}). All string-valued (external-id
@@ -434,6 +445,8 @@ P_TICKER = "P249"           # qualifier on P414 = ticker symbol (string)
 P_INSTANCE_OF = "P31"
 Q_HUMAN = "Q5"
 IDENTITY_ITEM_CAP = 8       # cap QID-list props (subsidiaries can run long)
+_SEARCH_PAGE_MAX = 500      # list=search srlimit ceiling for a non-bot client (the API's own warning, 2026-12-01)
+_ENTITIES_PER_CALL = 50     # wbgetentities ids ceiling for a non-bot client
 
 # Display labels for the human-readable content block.
 _ID_LABELS = {
@@ -460,14 +473,14 @@ _ID_DISPLAY_ORDER = (
 class WikidataIdentityAdapter(BaseScrapeAdapter):
     name = "wikidata_identity"
     needs_credentials = False
-    explicit_only = (
-        "identity crosswalk: target directly by name (sources=['wikidata_identity'])"
-    )
     description = (
         "Wikidata identity crosswalk: resolve a person or organisation NAME to its "
         "cross-platform identifier cluster (ORCID, Google Scholar, DBLP, Semantic Scholar, "
         "GitHub, LinkedIn, X, official site; org stock ticker / subsidiaries / industries), "
-        "so an agent can jump straight to the canonical profiles (keyless Wikibase API)"
+        "so an agent can jump straight to the canonical profiles (keyless Wikibase API). "
+        "A query that is not an exact Wikidata name is a full-text search: the entities "
+        "about the words that carry such identifiers, one doc each. metadata.route says "
+        "which ('name' / 'keyword')."
     )
     cache_ttl = 900
     kind = "lookup"
@@ -502,12 +515,16 @@ class WikidataIdentityAdapter(BaseScrapeAdapter):
 
     # ----------------------------------------------------------- documents hook
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:
+        if isinstance(raw, dict) and isinstance(raw.get("keyword"), list):
+            docs = [self._identity_to_doc(r, route="keyword") for r in raw["keyword"][:limit]
+                    if isinstance(r, dict) and r.get("qid")]
+            return [d for d in docs if d is not None]
         if not isinstance(raw, dict) or not raw.get("qid"):
             return []
         doc = self._identity_to_doc(raw)
         return [doc] if doc is not None else []
 
-    def _identity_to_doc(self, raw: dict) -> Optional[Document]:
+    def _identity_to_doc(self, raw: dict, route: str = "name") -> Optional[Document]:
         qid = raw["qid"]
         label = raw.get("label") or qid
         description = raw.get("description") or ""
@@ -550,6 +567,7 @@ class WikidataIdentityAdapter(BaseScrapeAdapter):
             tags=["wikidata", "identity"],
             metadata={
                 "kind": "identity",
+                "route": route,
                 "qid": qid,
                 "is_human": bool(raw.get("is_human")),
                 "description": description or None,
@@ -572,10 +590,15 @@ class WikidataIdentityAdapter(BaseScrapeAdapter):
     # `await http.aget_json` (byte-faithful params / order / the SAME top-5-hit scan for the
     # first identity-bearing entity), and leaves the SAME sync `_to_documents` to the base's `_asearch_via`.
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
-        """Async `_raw_fetch`: SAME top-5 scan + first-identity-bearing-hit selection,
-        SAME assemble+resolve, SAME None-when-none contract. Only the egress swaps to async; the
-        pure-CPU `_extract_cluster` + `_has_instance` are reused unchanged."""
-        for hit in await self._asearch_entities(query, 5):
+        """NAME route when wbsearchentities has a hit whose label or alias IS the query and carries
+        identifiers: the first such hit, as one record. Otherwise (a topic, or a name whose entity
+        carries no identifier, such as the concept "large language model") the KEYWORD route:
+        {"keyword": [record, ...]} for the full-text hits that carry identifiers."""
+        q = " ".join((query or "").split()).casefold()
+        hits = await self._asearch_entities(query, 5)
+        exact = [h for h in hits
+                 if " ".join(str((h.get("match") or {}).get("text") or "").split()).casefold() == q]
+        for hit in exact:
             qid = hit.get("id")
             if not qid:
                 continue
@@ -593,7 +616,66 @@ class WikidataIdentityAdapter(BaseScrapeAdapter):
                 "is_human": _has_instance(claims, Q_HUMAN),
                 **cluster,
             }
-        return None
+        return {"keyword": await self._akeyword(query, limit)}
+
+    async def _akeyword(self, query: str, limit: int) -> list[dict]:
+        """KEYWORD route: full-text search -> entities (claims + labels + descriptions, 50 a call)
+        -> the identity-bearing ones, in search order, with their item labels resolved in one batch."""
+        if not (query or "").strip():
+            return []
+
+        async def _page(index: int, n: int) -> Optional[list]:
+            resp = await _wm_aget_json(
+                WIKIDATA_API,
+                params={"action": "query", "list": "search", "srsearch": query, "srnamespace": 0,
+                        "srlimit": n, "sroffset": index * n, "srprop": "", "format": "json"},
+                timeout=TIMEOUT,
+            )
+            if not isinstance(resp, dict):
+                return None
+            return [h.get("title") for h in ((resp.get("query") or {}).get("search") or [])
+                    if isinstance(h, dict) and _qid_numeric(h.get("title")) is not None]
+
+        qids = await paging.anumbered(_page, limit, _SEARCH_PAGE_MAX, label=self.name, key=lambda x: x) or []
+        out: list[dict] = []
+        for i in range(0, len(qids), _ENTITIES_PER_CALL):
+            chunk = qids[i:i + _ENTITIES_PER_CALL]
+            resp = await _wm_aget_json(
+                WIKIDATA_API,
+                params={"action": "wbgetentities", "ids": "|".join(chunk), "languages": "en|zh",
+                        "format": "json", "props": "claims|labels|descriptions"},
+                timeout=TIMEOUT,
+            )
+            ents = (resp.get("entities") or {}) if isinstance(resp, dict) else {}
+            for qid in chunk:
+                ent = ents.get(qid) or {}
+                claims = ent.get("claims") if isinstance(ent.get("claims"), dict) else {}
+                cluster = self._extract_cluster(claims)
+                if not (cluster["external_ids"] or cluster["tickers"] or cluster["items"]):
+                    continue
+                out.append({"qid": qid, "label": _lang_value(ent.get("labels")) or qid,
+                            "description": _lang_value(ent.get("descriptions")),
+                            "is_human": _has_instance(claims, Q_HUMAN), **cluster})
+        await self._aresolve_many(out)
+        return out
+
+    async def _aresolve_many(self, records: list[dict]) -> None:
+        """`_aresolve_item_labels` for many clusters: every item / exchange QID in one call per 50."""
+        ids: set[str] = set()
+        for r in records:
+            for qids in r["items"].values():
+                ids.update(qids)
+            ids.update(t["exchange_qid"] for t in r["tickers"] if t.get("exchange_qid"))
+        ordered = sorted(ids)
+        labels: dict[str, str] = {}
+        for i in range(0, len(ordered), _ENTITIES_PER_CALL):
+            labels.update(await _aresolve_labels_batch(ordered[i:i + _ENTITIES_PER_CALL]))
+        for r in records:
+            r["items"] = {key: [{"qid": q, "label": labels.get(q, q)} for q in qids]
+                          for key, qids in r["items"].items()}
+            for t in r["tickers"]:
+                eq = t.get("exchange_qid")
+                t["exchange"] = labels.get(eq, eq) if eq else None
 
     async def _asearch_entities(self, query: str, n: int) -> list[dict]:
         """Async `_search_entities`."""
@@ -656,6 +738,17 @@ class WikidataIdentityAdapter(BaseScrapeAdapter):
         if not isinstance(resp, dict) or "search" not in resp:
             return False, "unexpected wbsearchentities shape"
         return True, "OK"
+
+
+def _lang_value(block: Any) -> str:
+    """English, else Chinese, value out of a wbgetentities labels / descriptions block."""
+    if not isinstance(block, dict):
+        return ""
+    for lang in ("en", "zh"):
+        v = (block.get(lang) or {}).get("value")
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
 
 
 def _first_string_value(statements: Optional[list]) -> Optional[str]:

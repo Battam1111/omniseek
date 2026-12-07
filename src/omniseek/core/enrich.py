@@ -23,7 +23,7 @@ import logging
 import re
 import urllib.parse
 
-import feedparser
+import anyio
 
 from omniseek.core import auth, cache, http, portal
 from omniseek.core.recall import graph
@@ -52,7 +52,7 @@ graph.register_mints("enrich", kinds=GRAPH_MINTS["kinds"],
 _MAIL = auth.contact_email()
 _UA = f"omniseek/0.1 (mailto:{_MAIL}; paper enrichment)"
 _TIMEOUT = 20
-_MAX_IDS = 50
+_MAX_IDS = 200   # one arXiv request and one S2 batch (at most 500 ids) for all of them; the rest is answered as not asked
 
 # Cache TTLs. A COMPLETE observation (every backend answered) is durable for a day; a DEGRADED one (a
 # backend was UNREACHABLE, so a None means "not fetched", NOT "genuinely absent") caches only briefly,
@@ -62,9 +62,6 @@ _MAX_IDS = 50
 _TTL_OK = 24 * 3600
 _TTL_DEGRADED = 120
 
-# arXiv Atom API (the SAME endpoint arxiv_source uses): one id_list lookup yields both the
-# published-journal DOI (arxiv_doi) and the withdrawal marker (arxiv_comment / title / abstract).
-_ARXIV_API = "https://export.arxiv.org/api/query"
 # arXiv has no machine retraction feed; an author withdrawal is announced in prose, by convention
 # the word "withdrawn" in the comment / title / abstract (e.g. "This paper has been withdrawn by
 # the author"). Word-boundary anchored so it never trips on "withdrawnness"-style substrings.
@@ -171,22 +168,28 @@ async def _aintegrity(doi: str) -> dict:
         return {"retracted": None, "notices": [], "citation_count": None}
 
 
-async def _aarxiv_integrity(ax: str) -> dict:
-    """arXiv integrity from ONE Atom lookup: a withdrawal marker (author-announced in prose) and,
-    when the preprint carries a published-journal DOI, that DOI routed through the SAME Crossref /
-    Retraction-Watch path the DOI branch uses. arXiv has no machine retraction feed, so a withdrawal
-    is detected from the comment / title / abstract. ``ax`` is already regex-constrained by
-    _arxiv_id() (\\d{4}\\.\\d{4,5}), so the id_list value is injection-safe; degrades to the
-    honest "not checked" record on any failure (network / parse / Crossref down)."""
-    try:
-        xml = await http.aget_text(_ARXIV_API, headers={"User-Agent": _UA}, timeout=_TIMEOUT,
-                                   params={"id_list": ax, "max_results": 1})
-        if not xml:
-            return {"retracted": None, "notices": [], "note": "arxiv: not checked"}
-        entries = feedparser.parse(xml).entries
-        if not entries:
-            return {"retracted": None, "notices": [], "note": "arxiv: not checked"}
-        e = entries[0]
+async def _aarxiv_integrity(axs: list[str]) -> dict[str, dict]:
+    """arXiv integrity of several papers, one OAI-PMH record each (arxiv_source.arecord, through the
+    arXiv gate; the legacy API's batched id_list lookup has answered 403 since 2026-12-02): a withdrawal
+    marker (author-announced in prose) and, when a preprint carries a published-journal DOI, that DOI
+    routed through the SAME Crossref / Retraction-Watch path the DOI branch uses. arXiv has no machine
+    retraction feed, so a withdrawal is detected from the comment / title / abstract. Each id is already
+    regex-constrained by _arxiv_id() (\\d{4}\\.\\d{4,5}); a paper the lookup did not answer is the
+    honest "not checked" record (network / parse failure too)."""
+    from omniseek.core.sources.api import arxiv_source
+
+    out = {ax: {"retracted": None, "notices": [], "note": "arxiv: not checked"} for ax in axs}
+    entries = []
+    for ax in axs:
+        try:
+            e = await arxiv_source.arecord(ax)
+        except Exception as exc:  # noqa: BLE001 — failure → honest "not checked", never raise
+            logger.warning("arxiv integrity %s: %s", ax, exc)
+            continue
+        if e is not None:
+            entries.append(e)
+
+    async def one(ax: str, e) -> None:
         # Withdrawal is announced in prose (comment is the canonical home; title/abstract as backup).
         blob = " ".join(filter(None, (e.get("arxiv_comment"), e.get("title"), e.get("summary"))))
         # The prose withdrawal marker is a FACT surfaced as a NOTICE for the agent to judge, NOT a
@@ -199,16 +202,21 @@ async def _aarxiv_integrity(ax: str) -> dict:
         journal_doi = _doi(e.get("arxiv_doi") or "")
         if journal_doi:
             di = await _aintegrity(journal_doi)
-            notices = sorted(set(notices) | set(di.get("notices") or []))
-            return {"retracted": di.get("retracted"), "notices": notices,
-                    "note": f"arxiv: marker noted + journal-doi {journal_doi} checked",
-                    "journal_doi": journal_doi}
-        return {"retracted": None, "notices": notices,
-                "note": "arxiv: withdrawal marker noted (arxiv-only; no authoritative retraction feed)"
-                        if notices else "arxiv: checked (arxiv-only; no journal DOI, no marker)"}
-    except Exception as exc:  # noqa: BLE001 — failure → honest "not checked", never raise
-        logger.warning("arxiv integrity %s: %s", ax, exc)
-        return {"retracted": None, "notices": [], "note": "arxiv: not checked"}
+            out[ax] = {"retracted": di.get("retracted"),
+                       "notices": sorted(set(notices) | set(di.get("notices") or [])),
+                       "note": f"arxiv: marker noted + journal-doi {journal_doi} checked",
+                       "journal_doi": journal_doi}
+        else:
+            out[ax] = {"retracted": None, "notices": notices,
+                       "note": "arxiv: withdrawal marker noted (arxiv-only; no authoritative retraction feed)"
+                               if notices else "arxiv: checked (arxiv-only; no journal DOI, no marker)"}
+
+    async with anyio.create_task_group() as tg:
+        for e in entries:
+            ax = _arxiv_id(e.get("id") or "")
+            if ax in out:
+                tg.start_soon(one, ax, e)
+    return out
 
 
 def _work_node_id(rec: dict) -> str | None:
@@ -272,6 +280,18 @@ def _graph_tap(rec: dict) -> None:
         logger.debug("enrich graph tap swallowed: %s", exc)
 
 
+async def _acounts(axs: list[str]) -> dict[str, int]:
+    """Citation counts of arXiv papers from ONE S2 batch call (through _s2's breaker and rate gate). An id S2
+    does not know, or every id when S2 did not answer, is absent: its count is "not fetched"."""
+    from omniseek.core import _s2
+    out: dict[str, int] = {}
+    for p in await _s2.aget_papers(axs, fields=["externalIds", "citationCount"]) or []:
+        ax = (getattr(p, "externalIds", None) or {}).get("ArXiv")
+        if ax and getattr(p, "citationCount", None) is not None:
+            out[str(ax)] = p.citationCount
+    return out
+
+
 async def aenrich(ids: list[str]) -> list[dict]:
     """For each DOI / arXiv id: open-access PDF + integrity + citation count. Keyless.
 
@@ -280,56 +300,100 @@ async def aenrich(ids: list[str]) -> list[dict]:
     A COMPLETE record caches _TTL_OK (24h); a DEGRADED record (a needed backend was unreachable, so a
     None is "not fetched") caches _TTL_DEGRADED so a transient failure self-heals instead of persisting
     a false null for a day (the 2026-07-10 citation-count bug: a transient S2 None cached 24h).
-    The lookups are awaited on the loop; the cache read and write go to the IO lane."""
-    out: list[dict] = []
-    for raw in (ids or [])[:_MAX_IDS]:
-        key = cache.make_key("enrich", _canonical_key(raw))
-        ok, cached = await portal.run_io(cache.get, key)  # past its budget: a miss
+    The lookups are awaited on the loop; the cache read and write go to the IO lane.
+
+    All papers of a call are looked up together: one S2 batch and one arXiv lookup for every arXiv id, the
+    DOIs side by side under their hosts' gates. One after another (S2's 1 s slot and retries, then arXiv's 3 s
+    crawl delay, per paper) a list of eight ran past the entry's 180 s and came back with nothing
+    (2026-12-01: 7 of 21 calls failed, the median took 52 s)."""
+    raws = list(ids or [])
+    keys = [_canonical_key(r) for r in raws]
+    recs: dict[str, dict] = {}        # canonical key -> record
+    fresh: dict[str, bool] = {}       # the ones looked up in this call -> degraded
+    todo: list[str] = []
+
+    async def from_cache(key: str) -> None:
+        ok, cached = await portal.run_io(cache.get, cache.make_key("enrich", key))  # past its budget: a miss
         if ok and cached is not None:
-            rec = {**cached, "id": raw}  # share the resolved facts; echo the caller's own id form
-            out.append(rec)
-            _graph_tap(rec)   # a cache hit is still a successful enrich → honest re-observation
-            continue
-        ax = _arxiv_id(raw)
-        if ax:
-            # ONE bounded, cached S2 call for the arXiv citation count (the arXiv branch makes no
-            # other external call). _s2.aget_paper normalizes the bare id to ArXiv:<id> and carries
-            # the breaker + semaphore; it degrades to None, so the count is None when S2 is unreachable.
-            from omniseek.core import _s2
-            p = await _s2.aget_paper(ax, fields=["citationCount"])
-            # Withdrawal marker (author-announced on arXiv) + the journal DOI, if any, routed through
-            # the SAME Crossref / Retraction-Watch path the DOI branch uses.
-            integ = await _aarxiv_integrity(ax)
-            rec = {"id": raw, "kind": "arxiv", "doi": f"10.48550/arXiv.{ax}",
-                   # .pdf suffix so omniseek_read_document/_fmt_of routes it to the PDF reader (a bare
-                   # /pdf/<id> has no extension → was rejected as "unsupported"). arXiv serves both.
-                   "is_oa": True, "pdf_url": f"https://arxiv.org/pdf/{ax}.pdf",
-                   "oa_url": f"https://arxiv.org/abs/{ax}", "oa_status": "green", "oa_by": "arxiv",
-                   "citation_count": getattr(p, "citationCount", None) if p else None,
-                   "integrity": integ}
-            # DEGRADED iff a backend we NEEDED could not answer: S2 returned no record (p is None -> the
-            # count is "not fetched", not a real absent 0), or the arXiv Atom integrity check could not
-            # run ("not checked"). retracted=None is NORMAL for an arXiv-only paper (no journal DOI), so
-            # it is NOT a degrade signal here; the note carries the honest checked/not-checked fact.
-            degraded = (p is None) or ("not checked" in (integ.get("note") or ""))
+            recs[key] = cached
         else:
-            doi = _doi(raw)
-            if not doi:
-                rec = {"id": raw, "error": "not a DOI or arXiv id"}
-                degraded = False  # a malformed id is a stable, deterministic fact — cache normally
-            else:
-                integrity = await _aintegrity(doi)
-                oa = await _aunpaywall(doi)
-                # Surface the count Crossref returned inside _aintegrity at the record top level.
-                rec = {"id": raw, "kind": "doi", "doi": doi,
-                       **oa, "citation_count": integrity.get("citation_count"),
-                       "integrity": integrity}
-                # DEGRADED iff a backend was unreachable: a LIVE Crossref message ALWAYS yields
-                # retracted as a bool, so retracted=None means the Crossref call errored; is_oa=None
-                # means the Unpaywall call errored. Either -> cache briefly so it self-heals.
-                degraded = (integrity.get("retracted") is None) or (oa.get("is_oa") is None)
+            todo.append(key)
+
+    asked = list(dict.fromkeys(keys))[:_MAX_IDS]
+    async with anyio.create_task_group() as tg:
+        for key in asked:
+            tg.start_soon(from_cache, key)
+
+    async def arxiv_papers(axs: list[str]) -> None:
+        got: dict = {}
+
+        async def counts() -> None:
+            got["counts"] = await _acounts(axs)
+
+        async def integrity() -> None:
+            got["integrity"] = await _aarxiv_integrity(axs)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(counts)
+            tg.start_soon(integrity)
+        for ax in axs:
+            integ = got["integrity"][ax]
+            recs[f"arxiv:{ax}"] = {
+                "id": ax, "kind": "arxiv", "doi": f"10.48550/arXiv.{ax}",
+                # .pdf suffix so omniseek_read_document/_fmt_of routes it to the PDF reader (a bare
+                # /pdf/<id> has no extension → was rejected as "unsupported"). arXiv serves both.
+                "is_oa": True, "pdf_url": f"https://arxiv.org/pdf/{ax}.pdf",
+                "oa_url": f"https://arxiv.org/abs/{ax}", "oa_status": "green", "oa_by": "arxiv",
+                "citation_count": got["counts"].get(ax),
+                "integrity": integ}
+            # DEGRADED iff a backend we NEEDED could not answer: S2 returned no record (the count is "not
+            # fetched", not a real absent 0), or the arXiv Atom integrity check could not run ("not
+            # checked"). retracted=None is NORMAL for an arXiv-only paper (no journal DOI), so it is NOT a
+            # degrade signal here; the note carries the honest checked/not-checked fact.
+            fresh[f"arxiv:{ax}"] = ax not in got["counts"] or "not checked" in (integ.get("note") or "")
+
+    async def doi_paper(key: str, raw: str) -> None:
+        doi, got = _doi(raw), {}
+
+        async def integrity() -> None:
+            got["integrity"] = await _aintegrity(doi)
+
+        async def oa() -> None:
+            got["oa"] = await _aunpaywall(doi)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(integrity)
+            tg.start_soon(oa)
+        # Surface the count Crossref returned inside _aintegrity at the record top level.
+        recs[key] = {"id": raw, "kind": "doi", "doi": doi, **got["oa"],
+                     "citation_count": got["integrity"].get("citation_count"), "integrity": got["integrity"]}
+        # DEGRADED iff a backend was unreachable: a LIVE Crossref message ALWAYS yields
+        # retracted as a bool, so retracted=None means the Crossref call errored; is_oa=None
+        # means the Unpaywall call errored. Either -> cache briefly so it self-heals.
+        fresh[key] = got["integrity"].get("retracted") is None or got["oa"].get("is_oa") is None
+
+    first = {}
+    for key, r in zip(keys, raws):
+        first.setdefault(key, r)
+    axs = [k.split(":", 1)[1] for k in todo if k.startswith("arxiv:")]
+    async with anyio.create_task_group() as tg:
+        if axs:
+            tg.start_soon(arxiv_papers, axs)
+        for key in todo:
+            if key.startswith("doi:"):
+                tg.start_soon(doi_paper, key, first[key])
+            elif not key.startswith("arxiv:"):
+                recs[key] = {"id": first[key], "error": "not a DOI or arXiv id"}
+                fresh[key] = False  # a malformed id is a stable, deterministic fact — cache normally
+    for key, degraded in fresh.items():
         await portal.run_io(  # past its budget the write lands on its own
-            functools.partial(cache.set, key, rec, ttl=_TTL_DEGRADED if degraded else _TTL_OK))
+            functools.partial(cache.set, cache.make_key("enrich", key), recs[key],
+                              ttl=_TTL_DEGRADED if degraded else _TTL_OK))
+    out: list[dict] = []
+    for key, r in zip(keys, raws):
+        rec = recs.get(key)
+        rec = {**rec, "id": r} if rec is not None else {   # share the resolved facts; echo the caller's own id form
+            "id": r, "error": f"not asked: at most {_MAX_IDS} papers a call, ask for the rest in another one"}
         out.append(rec)
         _graph_tap(rec)          # mint the work node's integrity/OA facts (fail-open, enqueue-only)
     return out

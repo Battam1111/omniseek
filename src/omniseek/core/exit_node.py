@@ -28,10 +28,12 @@ or by hand (``python -m omniseek.core.exit_node <source> ...`` from the release 
      to read it as a wall and no node could ever pass): every fetch answering (``_ok``) means it was a blip:
      logged, no sweep, no notice (a notice per blip of a flapping feed would only be noise).
   3. Each node of the selector that is in egress2's own pool (the members of its region groups: the
-     template's filters already leave out Hong Kong, the free and download-only nodes and the notice
-     entries) and whose name carries no billing rate above 1 (``_rate``), best first by egress2's own
-     health readings. The rate matters because the selector stays where it is put: every request this
-     machine sends through the proxy app goes out on the pick until the next sweep, so a 2x node doubles
+     template's filters already leave out Hong Kong and the notice entries) and whose name carries no
+     billing rate above 1 (``_rate``), best first by egress2's own health readings; then, after all of
+     them, the members of egress2's last-resort group (state.json ``last_group``: the free and
+     download-only nodes, 12-03 the only ones that answered while the whole IEPL line was down). The rate matters because the selector stays where it is put: every request this
+     machine sends through the proxy app goes out on the pick until the next sweep (or, on a last-resort
+     node, until the return check below), so a 2x node doubles
      what all of it costs (11-04 23:02 live: the first passing node was the Taiwan Z01 x2 node; egress2's
      own fallback can hold a 2x node only while every cheaper region is down and leaves it by itself).
      For each: switch the test group to it, fetch those addresses and the four references (REFERENCES). The first
@@ -43,8 +45,12 @@ or by hand (``python -m omniseek.core.exit_node <source> ...`` from the release 
      (sent without the body its source sent, which is never recorded), 400, 411, 415 or 422: the server
      read the request and turned down its content. Each means the node reaches the site. A node is started
      only while its worst case and what must follow still fit before the deadline (see ``sweep``).
+     A host that failed on every node read, the one in use included (``_down_everywhere``: the site
+     turns everybody away, as export.arxiv.org's API did from 2026-12-02), cannot be fixed by a switch:
+     when no node passes everything, such hosts are left out and the first node passing the rest wins;
+     the notice names them.
   4. A winner: switch the selector to it (only the selection; no rule, no config file), fetch the
-     addresses again on the default route; every fetch answering keeps it, anything else switches back. No winner: no
+     addresses again on the default route (less the hosts left out in 3); every fetch answering keeps it, anything else switches back. No winner: no
      switch. Every sweep ends with one notice through the push outlet saying what it did and why.
   5. A switch that did not help (rolled back: the hosts still fail on the default route, so the proxy
      app's rules send them to another group, not the selector) is remembered in <state>/exit-node-futile.json:
@@ -53,6 +59,30 @@ or by hand (``python -m omniseek.core.exit_node <source> ...`` from the release 
      failing hosts are all in one such batch, less than FUTILE_TTL_S old, fetches them once on the default
      route: if none answers it tests and switches nothing and says why (at most one notice per batch a
      day); a host of a batch answering on the default route, in that round or any other, drops the batch.
+
+Leaving the last resort (``return_from_last``, after every source-health run whose sweep did not just
+switch): a sweep moves the selector only when sources break, so a pick on a last-resort node stayed
+there after the outage it was made for (12-03: switched to the Japan download-only x0.01 node while
+the IEPL line was down 15:50 to 17:41, still on it at 20:36; GitHub TLS handshakes through it took 0.3
+to 3.1 s and timed out twice, against 0.2 to 0.4 s on Japan Z01 IEPL). When the selector is on a member
+of ``last_group`` that is in no region group, the check tests the pool nodes of step 3 (same order, same
+rate cap) on the four REFERENCES through the test port, switches the selector to the first passing one
+and verifies it as step 4 does, with the REFERENCES on the default route (failing switches back). A
+switch, a switch back or a failed switch sends one notice; nothing to do, or no pool node passing yet,
+sends none (the next health run tries again). Each check records in <state>/exit-node-return.json whether
+egress2's own fallback was on the airport at the time (``main_up``): a check finding no pool node while it
+was is a selector that cannot come back, and the scheduled standby check alerts on it.
+
+The standby drill (``standby_drill``, after every source-health run while the airport is up): the same
+selection with every pool node treated as failing for that one call (``_candidates(..., down=pool)``)
+must pick a last-resort node that answers through the test port, and the return check, as if the selector
+were on that pick and without switching anything (``_return_locked(..., on=pick, commit=False)``), must
+pick a pool node to come back to. The proxy app's selector never moves; only egress2's test group does.
+The result goes to <state>/exit-node-standby.json for the scheduled checks. After it, in the same file
+(``backup_route``), OmniSeek's airport-down backup route is walked the same way (eye.backup_route.drill:
+the airport taken as down for one judgment, one GET through the relay exit, the judgment back on the
+airport). By hand: ``python -m omniseek.core.exit_node --standby``
+(same interpreter and directory as a hand sweep, above).
 """
 
 from __future__ import annotations
@@ -323,6 +353,29 @@ def _all_ok(reading: dict) -> bool:
     return bool(reading) and all(_ok(v) for v in reading.values())
 
 
+def _without(reading: dict, hosts: set) -> dict:
+    """``reading`` less the fetches of ``hosts``."""
+    return {u: v for u, v in reading.items() if urlparse(u).hostname not in hosts}
+
+
+def _down_everywhere(urls: list[str], pre: Optional[dict], readings: dict) -> set:
+    """The hosts of the failing sources that failed on every node read (the node in use too, when it was
+    read): the site turns everybody away, so no switch helps them, and they must not hold back the
+    switch the other hosts need. 2026-12-02: export.arxiv.org/api answered 403 on all nine nodes (and to
+    every outside vantage point), so no node could pass "every fetch answers" and lemire.me, refused
+    only by the node in use and fine on seven others, stayed down. At least two nodes must have been
+    read, else one bad node would look like the whole world."""
+    rounds = [r for r in ([pre] if pre else []) + list(readings.values()) if "_switch" not in r]
+    if len(rounds) < 2:
+        return set()
+    out = set()
+    for h in {urlparse(u).hostname for u in urls} - {None}:
+        seen = [[v for u, v in r.items() if urlparse(u).hostname == h] for r in rounds]
+        if all(vals and not any(_ok(v) for v in vals) for vals in seen):
+            out.add(h)
+    return out
+
+
 def _total_s(reading: dict) -> float:
     return sum(v[1] for v in reading.values())
 
@@ -384,7 +437,67 @@ def _egress2_probe() -> tuple[Optional[dict], str]:
     pool = [f"{st['group']}-{r}" for r in (st.get("regions") or []) if r not in skipped] if st.get("group") else []
     if not (isinstance(port, int) and group and sock and pool):
         return None, "egress2 的 state.json 里没有测试口 probe、probe_group、control_sock 或地区组 group、regions"
-    return {"port": port, "group": group, "sock": sock, "pool": pool}, ""
+    return {"port": port, "group": group, "sock": sock, "pool": pool, "last": st.get("last_group"),
+            "auto": st.get("group"), "relay": (st.get("relay_sg") or {}).get("name")}, ""
+
+
+def _main_up(egress: "_Mihomo", eg2: dict) -> Optional[bool]:
+    """Whether egress2's own fallback group (``auto``) is on the airport right now: its ``now`` is neither
+    the relay backup exit nor the last-resort group (the same reading eye.backup_route takes as "the
+    whole airport is down"). None when it cannot be read."""
+    if not eg2.get("auto"):
+        return None
+    try:
+        now = egress.group(eg2["auto"]).get("now")
+    except Exception:  # noqa: BLE001
+        return None
+    return bool(now) and now not in (eg2.get("relay"), eg2.get("last"))
+
+
+def _pool_and_last(eg2: dict, known: dict) -> tuple[set, set]:
+    """(the members of egress2's region groups, the members of its last-resort group that are in none of
+    them), from egress2's own proxies ``known``."""
+    pool = {n for g in eg2["pool"] for n in ((known.get(g) or {}).get("all") or [])}
+    last = set((known.get(eg2.get("last")) or {}).get("all") or []) - pool if eg2.get("last") else set()
+    return pool, last
+
+
+def _pick(sel: dict, have: set, members: set, original: Optional[str], known: dict) -> list[str]:
+    """The selector's nodes that egress2's test group can reach and ``members`` holds, other than
+    ``original``, billing rate not above 1, in egress2's order (``_order``)."""
+    return _order([m for m in (sel.get("all") or [])
+                   if m in have and m in members and m != original and _rate(m) <= 1], known)
+
+
+def _candidates(sel: dict, have: set, pool: set, last: set, original: Optional[str], known: dict,
+                down: frozenset = frozenset()) -> list[str]:
+    """A sweep's order: the pool nodes (``_pick``), then the last-resort ones (12-03: while the whole IEPL
+    line was down only they answered). ``down`` holds nodes this one call treats as failing without
+    testing them; a sweep passes none. The standby drill passes the pool, so the order it gets is the
+    one a sweep would walk with every pool node broken (``standby_drill``)."""
+    return [n for n in _pick(sel, have, pool, original, known) + _pick(sel, have, last, original, known)
+            if n not in down]
+
+
+def _try_nodes(egress: "_Mihomo", eg2: dict, candidates: list[str], urls: list[str], proxy: str, L: float,
+               reqs: Optional[dict], deadline: float, tail: float) -> tuple[dict, list[str]]:
+    """Switch egress2's test group to each of ``candidates`` in turn and fetch ``urls`` through the test
+    port, until one answers every fetch (the first passing node wins, the rest are not needed) or the
+    next node (2L) and the ``tail`` would no longer fit before ``deadline``. ({node: reading}, the nodes
+    left untested)."""
+    readings: dict = {}
+    for i, node in enumerate(candidates):
+        if time.monotonic() + 2 * L + tail > deadline:
+            return readings, candidates[i:]
+        try:
+            egress.select(eg2["group"], node)
+        except Exception as exc:  # noqa: BLE001
+            readings[node] = {"_switch": (None, 0.0, type(exc).__name__)}
+            continue
+        readings[node] = _fetch_round(urls, proxy, L, reqs)
+        if _all_ok(readings[node]):
+            break
+    return readings, []
 
 
 def _lock():
@@ -519,27 +632,29 @@ def _sweep_locked(failed: dict, deadline: float, why: str, L: float, tail: float
         else:
             pre_line = (f"当前节点 {original} 不在 egress2 的订阅里，没先测" if original not in have
                         else "时间预算不够先测当前节点")
-        pool = {n for g in eg2["pool"] for n in ((known.get(g) or {}).get("all") or [])}
-        candidates = _order([m for m in (sel.get("all") or [])
-                             if m in have and m in pool and m != original and _rate(m) <= 1], known)
+        pool, last = _pool_and_last(eg2, known)
+        # egress2 的最后一档（免费、下载专用节点）排在全部地区组的节点之后才试：12-03 IEPL 线路整条断时只有它们通
+        candidates = _candidates(sel, have, pool, last, original, known)
         res["pool"] = len(candidates)
-        readings: dict = {}
-        untested: list[str] = []
-        for i, node in enumerate(candidates):
-            if time.monotonic() + 2 * L + tail > deadline:
-                untested = candidates[i:]
-                break
-            try:
-                egress.select(eg2["group"], node)
-            except Exception as exc:  # noqa: BLE001
-                readings[node] = {"_switch": (None, 0.0, type(exc).__name__)}
-                continue
-            readings[node] = _fetch_round(urls + [r for r in REFERENCES if r not in urls], proxy, L, reqs)
-            if _all_ok(readings[node]):
-                break  # the first passing node in egress2's order wins; the rest are not needed
+        readings, untested = _try_nodes(egress, eg2, candidates, urls + [r for r in REFERENCES if r not in urls],
+                                        proxy, L, reqs, deadline, tail)
         res["readings"] = {n: {u: list(v) for u, v in r.items()} for n, r in readings.items()}
         res["untested"] = untested
         passing = [n for n, r in readings.items() if _all_ok(r)]
+        everywhere: set = set()
+        if not passing:
+            everywhere = _down_everywhere(urls, res.get("pre"), readings)
+            if everywhere and everywhere != set(by_host):
+                passing = [n for n, r in readings.items() if _all_ok(_without(r, everywhere))]
+            else:
+                everywhere = set()
+        res["down_everywhere"] = sorted(everywhere)
+        if everywhere:
+            fixable = [u for u in urls if urlparse(u).hostname not in everywhere]
+            down_line = (f"\n这几个站在测过的每个节点上都不通（站点那头，切节点帮不上），不算进挑节点："
+                         + "；".join(f"{h}（{', '.join(by_host.get(h, []))}）" for h in sorted(everywhere)))
+        else:
+            fixable, down_line = urls, ""
         summary = _summary(readings, passing)
         left = f"；预算内没测到 {len(untested)} 个：{', '.join(untested)}" if untested else ""
         if not passing:
@@ -557,17 +672,17 @@ def _sweep_locked(failed: dict, deadline: float, why: str, L: float, tail: float
         except Exception as exc:  # noqa: BLE001
             res["outcome"] = "switch-failed"
             _notify("出口节点 · 没切成", f"{head}：按 egress2 的读数排第一个全通的是 {best}，经代理软件的控制口切「{where.PROXY_SELECTOR}」没成"
-                    f"（{exc}），仍是 {original}。\n{summary}")
+                    f"（{exc}），仍是 {original}。{down_line}\n{summary}")
             return res
-        after = _fetch_round(urls, None, L, reqs)
+        after = _fetch_round(fixable, None, L, reqs)
         res["after"] = {u: list(v) for u, v in after.items()}
         _futile_forget(futile, after)
         if _all_ok(after):
             res["outcome"] = "switched"
             log.warning("exit-node: switched %s from %s to %s for %s", where.PROXY_SELECTOR, original, best,
-                        ", ".join(sorted({s for v in by_host.values() for s in v})))
+                        ", ".join(sorted({s for h, v in by_host.items() if h not in everywhere for s in v})))
             _notify("出口节点 · 已切", f"「{where.PROXY_SELECTOR}」由 {original} 切到 {best}，{head}，"
-                    f"站：{hosts_line}。{pre_line}；切完在默认路由上重取都通。\n{summary}{left}")
+                    f"站：{hosts_line}。{pre_line}；切完在默认路由上重取都通。{down_line}\n{summary}{left}")
             return res
         try:
             app.select(where.PROXY_SELECTOR, original)
@@ -581,6 +696,272 @@ def _sweep_locked(failed: dict, deadline: float, why: str, L: float, tail: float
                     ", ".join(by_host), best, _bad(after), back)
         _notify("出口节点 · 切了没用，已切回", f"{head}：切到 {best}（经测试口全通）后在默认路由上重取仍不通：{_bad(after)}"
                 f"（这些站可能按代理软件的规则走了别的组），{back}。这批站记下了，{FUTILE_TTL_S // 86400} 天内同一批再坏不再测切。\n{summary}")
+        return res
+    finally:
+        for m in (app, egress):
+            if m is not None:
+                m.close()
+
+
+def return_from_last(deadline: float, *, why: str) -> dict:
+    """When the proxy app's selector is on a node of egress2's last-resort group (state.json
+    ``last_group`` less the region groups' members: the free and download-only nodes), test the pool
+    nodes (``_pick``: in the selector and egress2's test group, billing rate not above 1, egress2's
+    order) on the four REFERENCES through the test port and switch the selector to the first passing
+    one, checked as step 4 of ``sweep``: the REFERENCES fetched again on the default route, anything
+    failing switches back to the node it was on. A switch, a switch back or a switch that failed sends
+    one notice; a check with nothing to do or no passing node sends none (it runs every health run).
+    Same lock and same time rule as ``sweep`` (a node is started only while 2L + 4L still fit before
+    ``deadline``).
+
+    Returns a summary dict (also written to <state>/exit-node-return.json) whose ``outcome`` is one of:
+    not-live, busy, no-probe, control-down, not-last, no-node, switched, rolled-back, switch-failed."""
+    not_live = where.not_live_reason()
+    if not_live:
+        return {"outcome": "not-live", "why": why, "reason": not_live}
+    L = _limit_s()
+    fh = _lock()
+    if fh is None:
+        log.warning("exit-node: a sweep is running; the return check (%s) skipped", why)
+        return {"outcome": "busy", "why": why}
+    try:
+        res = _return_locked(deadline, why, L, 4 * L)
+    finally:
+        fh.close()
+    try:
+        (where.state() / "exit-node-return.json").write_text(json.dumps(res, ensure_ascii=False, indent=1),
+                                                             encoding="utf-8")
+    except OSError as exc:
+        log.warning("exit-node: return summary not written (%s)", exc)
+    return res
+
+
+def _return_locked(deadline: float, why: str, L: float, tail: float, on: Optional[str] = None,
+                   commit: bool = True) -> dict:
+    """The return check under the lock. Two knobs for one call only, both off for ``return_from_last``:
+    ``on`` reads the selector as if it were on that node (the standby drill passes the last-resort node it
+    just picked); ``commit=False`` stops before anything moves: the pick is only reported (outcome
+    ``would-switch``), the selector is not switched, no notice is sent. ``main_up`` records whether
+    egress2's own fallback group was on the airport at the time (``_main_up``): a check that found no
+    node while the airport was up is the one that cannot return."""
+    res: dict = {"why": why, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    eg2, reason = _egress2_probe()
+    if eg2 is None or not eg2.get("last"):
+        res["outcome"] = "no-probe"
+        res["reason"] = reason or "egress2 的 state.json 里没有最后一档 last_group"
+        return res
+    app = egress = None
+    try:
+        try:
+            app = _Mihomo(str(where.proxy_control()), L)
+            egress = _Mihomo(eg2["sock"], L)
+            sel = app.group(where.PROXY_SELECTOR)
+            have = set(egress.group(eg2["group"]).get("all") or [])
+            known = egress.proxies()
+        except Exception as exc:  # noqa: BLE001
+            res["outcome"] = "control-down"
+            res["reason"] = type(exc).__name__
+            log.warning("exit-node: return check could not read the control sockets (%s)", type(exc).__name__)
+            return res
+        res["main_up"] = _main_up(egress, eg2)
+        original = on or sel.get("now")
+        res["original"] = original
+        if on:
+            res["assumed"] = True
+        pool, last = _pool_and_last(eg2, known)
+        if original not in last:
+            res["outcome"] = "not-last"
+            return res
+        candidates = _pick(sel, have, pool, original, known)
+        res["pool"] = len(candidates)
+        refs = list(REFERENCES)
+        readings, untested = _try_nodes(egress, eg2, candidates, refs, f"http://127.0.0.1:{eg2['port']}",
+                                        L, None, deadline, tail)
+        res["readings"] = {n: {u: list(v) for u, v in r.items()} for n, r in readings.items()}
+        res["untested"] = untested
+        passing = [n for n, r in readings.items() if _all_ok(r)]
+        # a reference that failed on every node read is the site's own outage, as in the sweep: it must not
+        # keep the selector on the last resort (12-06 16:10, zenodo.org timed out on all ten pool nodes and
+        # the standby drill found no way back)
+        everywhere: set = set()
+        if not passing:
+            everywhere = _down_everywhere(refs, None, readings)
+            if everywhere and everywhere != {urlparse(u).hostname for u in refs}:
+                passing = [n for n, r in readings.items() if _all_ok(_without(r, everywhere))]
+            else:
+                everywhere = set()
+        res["down_everywhere"] = sorted(everywhere)
+        if not passing:
+            res["outcome"] = "no-node"
+            if commit:
+                log.warning("exit-node: %s is on the last-resort node %s; none of %d pool nodes tested (of %d) "
+                            "answers the references yet", where.PROXY_SELECTOR, original, len(readings), len(candidates))
+            return res
+        best = passing[0]
+        res["chosen"] = best
+        if not commit:
+            res["outcome"] = "would-switch"
+            return res
+        summary = _summary(readings, passing)
+        if everywhere:
+            summary += "\n这几个参考站在测过的每个节点上都不通（站点那头），不算进挑节点：" + "、".join(sorted(everywhere))
+        head = f"「{where.PROXY_SELECTOR}」停在最后一档（免费、下载专用节点）的 {original}，{why}后核对"
+        try:
+            app.select(where.PROXY_SELECTOR, best)
+        except Exception as exc:  # noqa: BLE001
+            res["outcome"] = "switch-failed"
+            _notify("出口节点 · 没换回", f"{head}：egress2 节点池里按它的次序第一个过参考地址的是 {best}，"
+                    f"经代理软件的控制口切没成（{exc}），仍是 {original}。\n{summary}")
+            return res
+        after = _fetch_round(refs, None, L)
+        res["after"] = {u: list(v) for u, v in after.items()}
+        if _all_ok(_without(after, everywhere)):
+            res["outcome"] = "switched"
+            log.warning("exit-node: switched %s back from the last-resort node %s to %s",
+                        where.PROXY_SELECTOR, original, best)
+            _notify("出口节点 · 已换回", f"{head}，节点池里的 {best} 经测试口参考地址全通，已切过去；"
+                    f"切完在默认路由上重取参考地址都通。\n{summary}")
+            return res
+        try:
+            app.select(where.PROXY_SELECTOR, original)
+            back = f"已切回 {original}"
+        except Exception as exc:  # noqa: BLE001
+            back = f"切回 {original} 没成（{exc}），现在仍是 {best}"
+        res["outcome"] = "rolled-back"
+        log.warning("exit-node: return to %s failed on the default route (%s); %s", best, _bad(after), back)
+        _notify("出口节点 · 换回没用，已切回", f"{head}：切到 {best}（经测试口参考地址全通）后在默认路由上重取仍不通："
+                f"{_bad(after)}，{back}。下一轮体检再试。\n{summary}")
+        return res
+    finally:
+        for m in (app, egress):
+            if m is not None:
+                m.close()
+
+
+# The standby drill (``standby_drill``). One small address: the drill checks that the selection finds the
+# last resort and comes back, not whether sites answer (that is the references' job in a real sweep);
+# GitHub's zen answers one line, and it is the address egress2's own health checks use.
+DRILL_URL = "https://api.github.com/zen"
+DRILL_FILE = "exit-node-standby.json"
+
+
+def _measured(url: str, proxy: str, L: float) -> dict:
+    """One GET through ``proxy`` with OmniSeek's User-Agent, read to the end: status, the bytes of the
+    request and of the answer as sent on the wire before TLS (request line and headers; status line,
+    headers and body), seconds."""
+    t0 = time.monotonic()
+    try:
+        with httpx.Client(proxy=proxy, trust_env=False, timeout=L,
+                          limits=httpx.Limits(max_keepalive_connections=0)) as c:
+            r = c.get(url, headers={"User-Agent": _user_agent(url)})
+            body = len(r.content)
+            head = sum(len(k) + len(v) + 4 for k, v in r.headers.raw) + len(r.reason_phrase or "") + 15
+            sent = sum(len(k) + len(v) + 4 for k, v in r.request.headers.raw) + len(url) + 16
+            return {"status": r.status_code, "bytes_out": sent, "bytes_in": head + body,
+                    "secs": round(time.monotonic() - t0, 3)}
+    except Exception as exc:  # noqa: BLE001 -- a failure is a reading
+        return {"status": None, "error": type(exc).__name__, "secs": round(time.monotonic() - t0, 3)}
+
+
+def standby_drill(deadline: float, *, why: str) -> dict:
+    """While the airport is up, walk the selection a sweep would make with the whole pool broken, and
+    the way back, without moving the proxy app's selector (2026-12-03: the pick on a last-resort node
+    stayed there after the outage, 0ada15f0c; nothing walked that path while the line was up).
+
+      1. The sweep's order with every pool node treated as failing for this call only
+         (``_candidates(..., down=pool)``): the last-resort nodes in the selector, billing rate not above
+         1, egress2's order. ``_try_nodes`` switches egress2's test group to each and fetches DRILL_URL
+         through the test port; the first answering is the pick. One more GET through it, read to the
+         end, gives the bytes and seconds (``_measured``).
+      2. The way back: the return check as if the selector were on that pick, not committed
+         (``_return_locked(..., on=pick, commit=False)``): the pool node it would switch to.
+    Nothing but egress2's test group moves (no traffic but ours goes through it). Runs only when the
+    selector is on a pool node and egress2's fallback is on the airport; under the sweep lock.
+
+    Returns a summary dict (also written to <state>/exit-node-standby.json, which the scheduled standby check
+    reads) whose ``outcome`` is one of: not-live, busy, no-probe, control-down,
+    on-last, main-down, no-time, no-standby, walk-failed, no-return, passed. Unless not-live or busy, it
+    also carries ``backup_route``: OmniSeek's airport-down backup route walked after it
+    (eye.backup_route.drill, its own ``outcome``)."""
+    not_live = where.not_live_reason()
+    if not_live:
+        return {"outcome": "not-live", "why": why, "reason": not_live}
+    L = _limit_s()
+    fh = _lock()
+    if fh is None:
+        log.warning("exit-node: a sweep is running; the standby drill (%s) skipped", why)
+        return {"outcome": "busy", "why": why}
+    try:
+        res = _drill_locked(deadline, why, L)
+    finally:
+        fh.close()
+    # OmniSeek's airport-down backup route (eye.backup_route.drill): its own judgment and walk, nothing shared moves
+    try:
+        from omniseek.core import backup_route
+        res["backup_route"] = backup_route.drill(L, deadline)
+    except Exception as exc:  # noqa: BLE001 -- a drill that cannot start is a reading
+        res["backup_route"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "outcome": "error",
+                               "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
+    try:
+        (where.state() / DRILL_FILE).write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError as exc:
+        log.warning("exit-node: standby drill summary not written (%s)", exc)
+    return res
+
+
+def _drill_locked(deadline: float, why: str, L: float) -> dict:
+    res: dict = {"why": why, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "url": DRILL_URL}
+    eg2, reason = _egress2_probe()
+    if eg2 is None or not eg2.get("last"):
+        res["outcome"] = "no-probe"
+        res["reason"] = reason or "egress2 的 state.json 里没有最后一档 last_group"
+        return res
+    app = egress = None
+    try:
+        try:
+            app = _Mihomo(str(where.proxy_control()), L)
+            egress = _Mihomo(eg2["sock"], L)
+            sel = app.group(where.PROXY_SELECTOR)
+            have = set(egress.group(eg2["group"]).get("all") or [])
+            known = egress.proxies()
+        except Exception as exc:  # noqa: BLE001
+            res["outcome"] = "control-down"
+            res["reason"] = type(exc).__name__
+            return res
+        original = sel.get("now")
+        res["original"] = original
+        pool, last = _pool_and_last(eg2, known)
+        if original in last:
+            res["outcome"] = "on-last"
+            return res
+        res["main_up"] = _main_up(egress, eg2)
+        if not res["main_up"]:
+            res["outcome"] = "main-down"
+            return res
+        candidates = _candidates(sel, have, pool, last, None, known, down=frozenset(pool))
+        res["candidates"] = candidates
+        proxy = f"http://127.0.0.1:{eg2['port']}"
+        readings, untested = _try_nodes(egress, eg2, candidates, [DRILL_URL], proxy, L, None, deadline, 3 * L)
+        res["readings"] = {n: {u: list(v) for u, v in r.items()} for n, r in readings.items()}
+        res["untested"] = untested
+        passing = [n for n, r in readings.items() if _all_ok(r)]
+        if not passing:
+            res["outcome"] = "no-time" if untested and not readings else "no-standby"
+            return res
+        pick = passing[0]
+        res["pick"] = pick
+        res["walk"] = _measured(DRILL_URL, proxy, L)
+        if res["walk"].get("status") is None:
+            res["outcome"] = "walk-failed"
+            return res
+        back = _return_locked(deadline, why, L, 0.0, on=pick, commit=False)
+        res["back"] = {k: back.get(k) for k in ("outcome", "chosen", "pool", "untested", "reason", "down_everywhere")}
+        if back.get("outcome") == "would-switch":
+            res["outcome"] = "passed"
+        elif back.get("outcome") == "no-node" and back.get("untested") and not back.get("readings"):
+            res["outcome"] = "no-time"
+        else:
+            res["outcome"] = "no-return"
         return res
     finally:
         for m in (app, egress):
@@ -697,8 +1078,14 @@ def sweep_for(names: list[str], deadline: Optional[float] = None) -> dict:
 
 def main(argv: Optional[list] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["--standby"]:
+        # the standby drill by hand (it also writes <state>/exit-node-standby.json, which the scheduled checks read)
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        res = standby_drill(time.monotonic() + 15 * _limit_s(), why="手跑")
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        return 0 if res.get("outcome") == "passed" and (res.get("backup_route") or {}).get("outcome") == "passed" else 1
     if not args or any(a.startswith("-") for a in args):
-        print("usage: python -m omniseek.core.exit_node <source> [<source> ...]", file=sys.stderr)
+        print("usage: python -m omniseek.core.exit_node <source> [<source> ...] | --standby", file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     from omniseek.core import portal

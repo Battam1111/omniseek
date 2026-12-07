@@ -55,10 +55,6 @@ class GitHubStarredAdapter(BaseAPIAdapter):
         "(repo, description, language, stars, starred_at). Personal feed for a digest shadow run."
     )
     needs_credentials = True
-    explicit_only = (
-        "one user's personal star list for a digest shadow run: named drill or its sensor only, "
-        "never the broad sweep"
-    )
     kind = "stream"
     domains = ["bookmarks", "code"]
     regions: list = []

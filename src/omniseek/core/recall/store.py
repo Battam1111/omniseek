@@ -334,6 +334,26 @@ def as_of() -> Optional[float]:
         return None
 
 
+def doc_counts(words: list) -> dict:
+    """{word: how many indexed documents hold it} (FTS5's own vocabulary, about 10 ms for eight words on
+    166k documents). A hyphenated word counts as its rarest part, a word no document holds 0. {} on a
+    disabled index or any failure: the caller then knows nothing about how common the words are."""
+    con = _read_con()
+    if con is None:
+        return {}
+    try:
+        con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.fts_words USING fts5vocab('main', 'fts', 'row')")
+        out = {}
+        for w in words:
+            rows = [con.execute("SELECT doc FROM temp.fts_words WHERE term = ?", (t,)).fetchone()
+                    for t in relevance.tokenize(w)]
+            out[w] = min((int(r[0]) if r else 0 for r in rows), default=0)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("recall doc_counts failed: %s", exc)
+        return {}
+
+
 def doc_count() -> int:
     con = _read_con()
     if con is None:

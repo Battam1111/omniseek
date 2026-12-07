@@ -25,12 +25,16 @@ BM25 top of the whole match set. The first version took the most recent matches 
 older paper (a 2017 title against 2026 to 2027 matches for a common word pair) never reached the pool.
 
 A SENTENCE IS RELAXED, NOT SENT WHOLE (2026-10-18): every word must be in the title, so a
-sentence of six content words matched nothing and the source looked broken. When the full match is
-short, one more request asks the endpoint how many titles each word matches on its own
-(``word_counts_query``) and the shared plan in ``_relax`` drops the least distinctive word, one at a
-time, re-searching until the match is long enough. Each result carries the word set its title matched
-(``metadata.matched_words``). A legal empty answer leaves a ``dblp.no_match`` diagnostic naming every
-word set tried, so it is not read as a broken parser.
+sentence of six content words matched nothing and the source looked broken. ONE REQUEST A SENTENCE
+(2026-12-02; each request waits out the 10 s Crawl-delay, the first version took up to six): the full
+title search and every relaxed word set of the shared plan (``_relax``) are sub-selects of one SPARQL
+query (``levels_query``; 0.9 to 1.9 s measured). The full match is the answer when it is long enough,
+else the titles of every set together, ranked by the same BM25. Each result carries the words of the
+sentence its title holds (``metadata.matched_words``). A Chinese, Japanese or Korean word is not sent
+(``_relax.answerable_terms``). A legal empty answer leaves a ``dblp.no_match`` diagnostic naming every
+word set tried, so it is not read as a broken parser. A search whose request the gate never sent (no
+start before the caller's deadline: at one request per 10 s a batch of N searches needs about 10 x N s)
+comes back empty and reads as held (``时限不够``), not as a failed upstream.
 
 The helpers here (query builders, the SPARQL JSON reader, the gated GET and the health probe) are
 shared with ``dblp_author_source``: one upstream, one egress path. Every request goes through the
@@ -51,7 +55,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from omniseek.core import diag, http, upstreams
-from omniseek.core.normalize import Document, jsonsafe, keyword_score_filter
+from omniseek.core.normalize import Document, author_line, jsonsafe, keyword_score_filter
 from omniseek.core.sources.api import _relax
 from omniseek.core.sources.api._base import BaseAPIAdapter
 
@@ -67,6 +71,12 @@ REC_PREFIX = "https://dblp.org/rec/"
 _MATCHED_KEY = "_matched_words"
 # The candidate pool one title search ranks locally (the text index itself does not rank).
 POOL = 100
+# The same for a relaxed word set, which rides in the same request as the full sentence: enough titles
+# to rank, fewer rows to carry (provisional).
+RELAX_POOL = 30
+# The relaxed sets asked (``_relax.plan_sets``): the endpoint answers a GET of about 12 KB with HTTP 414
+# (checked 2026-10-18), so no set of more than five words (a title rarely holds six words of a sentence).
+RELAX = {"pairs_among": 5, "longest": 5}
 # More words only narrow an AND match further; past this the query is long and the pool tiny.
 MAX_WORDS = _relax.MAX_WORDS
 
@@ -170,50 +180,50 @@ def term_words(terms: list[str]) -> list[str]:
     return words
 
 
+def title_holds(title: Optional[str], term: str) -> bool:
+    """Whether a title holds a term as the text index matches it (``index_word``)."""
+    words = _WORD_RE.findall((title or "").lower())
+    return all(any(w.startswith(p) if len(p) >= PREFIX_MIN else w == p for w in words) for p in term.split("-"))
+
+
 def contains_lines(var: str, words: list[str], indent: str = "  ") -> str:
     """The QLever text-index pattern: ``?var``'s text record must contain every word."""
     lines = [f"?t ql:contains-entity ?{var} ."] + [f'?t ql:contains-word "{w}" .' for w in words]
     return "".join(f"{indent}{line}\n" for line in lines)
 
 
-def publ_search_query(words: list[str], pool: int = POOL) -> str:
-    """Title search: the ``pool`` shortest titles that contain every word (newest first on a tie;
-    the module docstring says why shortest), with year, venue, DOI, kind and ordered author names."""
-    return (PREFIX + _PUB_SELECT
-            + "  {\n    SELECT ?pub ?title ?y ?len WHERE {\n"
-            + contains_lines("title", words, indent="      ")
-            + "      ?pub dblp:title ?title .\n"
-            + "      BIND(STRLEN(?title) AS ?len)\n"
-            + "      OPTIONAL { ?pub dblp:yearOfPublication ?y }\n"
-            + f"    }} ORDER BY ASC(?len) DESC(?y) LIMIT {int(pool)}\n  }}\n"
-            + _PUB_FIELDS
-            + "} GROUP BY ?pub ?title ORDER BY DESC(?year)")
+def _shortest_select(words: list[str], pool: int, level: int) -> str:
+    """The sub-select of one title search: the ``pool`` shortest titles holding every word (newest
+    first on a tie; the module docstring says why shortest), tagged ``?lv``."""
+    return ("{ SELECT ?pub ?title ?y ?len ?lv WHERE {\n"
+            + contains_lines("title", words, indent="")
+            + "?pub dblp:title ?title .\n"
+            + "BIND(STRLEN(?title) AS ?len)\n"
+            + "OPTIONAL { ?pub dblp:yearOfPublication ?y }\n"
+            + f"BIND({int(level)} AS ?lv)\n"
+            + f"}} ORDER BY ASC(?len) DESC(?y) LIMIT {int(pool)} }}\n")
 
 
-def word_counts_query(terms: list[str]) -> str:
-    """How many titles each term matches on its own (every part of a hyphenated term), in one request
-    (one UNION branch per term). A term matching nothing has no row in the answer. At most
-    ``MAX_WORDS`` branches; the endpoint answers a GET of ~12 KB with HTTP 414 (56 branches, checked
-    2026-10-18), and 8 branches took 0.1 to 1.7 s."""
-    branches = "\n  UNION ".join(
-        "{ ?t ql:contains-entity ?title . "
-        + "".join(f'?t ql:contains-word "{index_word(w)}" . ' for w in t.split("-"))
-        + f'BIND("{t}" AS ?w) }}'
-        for t in terms)
-    return (PREFIX + "SELECT ?w (COUNT(DISTINCT ?title) AS ?n) WHERE {\n  " + branches
-            + "\n} GROUP BY ?w")
+def levels_query(word_sets: list[list[str]], pools: list[int]) -> str:
+    """Several title searches in one request: one sub-select per word set (its shortest titles, as many
+    as ``pools`` says, ``?lv`` its index), the fields joined once outside, grouped per set."""
+    subs = "UNION\n".join(_shortest_select(ws, n, i) for i, (ws, n) in enumerate(zip(word_sets, pools)))
+    return (PREFIX + _PUB_SELECT.replace("SELECT ?pub", "SELECT ?lv ?pub", 1) + subs + _PUB_FIELDS
+            + "} GROUP BY ?lv ?pub ?title ORDER BY DESC(?year)")
 
 
-def read_word_counts(rows: Optional[list[dict]]) -> Optional[dict]:
-    """``word_counts_query`` rows -> ``{word: count}``; None when the request failed."""
+def split_levels(rows: Optional[list[dict]], n: int) -> Optional[list[list[dict]]]:
+    """``levels_query`` rows -> one row list per word set (``?lv`` dropped); None when the request failed."""
     if rows is None:
         return None
-    out: dict = {}
+    out: list[list[dict]] = [[] for _ in range(n)]
     for row in rows:
         try:
-            out[row["w"]] = int(row["n"])
+            lv = int(row.pop("lv"))
         except (KeyError, TypeError, ValueError):
             continue
+        if 0 <= lv < n:
+            out[lv].append(row)
     return out
 
 
@@ -367,35 +377,43 @@ class DBLPAdapter(BaseAPIAdapter):
     url_host = "dblp.org"
 
     async def _araw_fetch(self, query: str, limit: int) -> list:
-        """Async ``_raw_fetch``: same words, same plan, same queries, same reader, same
-        ranking; only the egress is ``http.aget``."""
+        """One request: the full sentence and its relaxed word sets (module docstring), the rows
+        ranked by title. Raises when the request failed."""
         terms = query_terms(query)
-        if not terms:
+        asked = _relax.answerable_terms(terms)
+        if not asked:
+            if terms:
+                diag.note("dblp.no_match", url=SPARQL_URL, body=(
+                    f"没有发：{_relax.tried_text([terms])} 里能配上英文题名的词不足两个（中日韩文字的词配不上）"))
             return []
-
-        async def counts(ts):
-            return read_word_counts(await asparql_select(word_counts_query(ts)))
-        outcome = await _relax.arun(
-            terms, lambda ts: asparql_select(publ_search_query(term_words(ts))), counts,
-            want=min(_relax.MIN_HITS, limit))
-        return self._finish(outcome, query)
-
-    def _finish(self, outcome: "_relax.Outcome", query: str) -> list:
-        """Raise on a failed first search; note a legal empty answer with the word sets tried; tag
-        each row with the word set its title matched, then rank."""
-        if outcome.failed:
+        plan = await _relax.aplan(asked, **RELAX)
+        sets = [asked] + plan.sets
+        pools = [max(POOL, limit)] + [max(RELAX_POOL, limit)] * len(plan.sets)
+        with diag.tap() as heard:
+            rows = await asparql_select(levels_query([term_words(s) for s in sets], pools))
+        got = split_levels(rows, len(sets))
+        if got is None:
+            if heard and all(str(r.get("body") or "").startswith(http.GATE_NOT_SENT) for r in heard):
+                # Nothing was sent: the dblp gate (one request per 10 s) had no start before the
+                # caller's deadline. The gate's refusal is already captured, so the search reads as
+                # held (时限不够), not as a failed upstream; [] is never cached by the base.
+                return []
             raise RuntimeError("dblp SPARQL search failed (see the dblp.sparql / http.get diag note)")
-        if outcome.stopped:
-            diag.note("dblp.relax_stopped", url=SPARQL_URL,
-                      body=f"{outcome.stopped}; word sets tried: {_relax.tried_text(outcome)}")
-        if not outcome.rows:
+        if len(got[0]) >= min(_relax.MIN_HITS, limit):
+            got = got[:1]
+        rows: list[dict] = []
+        seen: set = set()
+        for level in got:
+            for row in level:
+                if row.get("pub") not in seen:
+                    seen.add(row.get("pub"))
+                    row[_MATCHED_KEY] = [t for t in asked if title_holds(row.get("title"), t)]
+                    rows.append(row)
+        if not rows:
             diag.note("dblp.no_match", url=SPARQL_URL,
-                      body=f"上游回 0 条（试过的词组：{_relax.tried_text(outcome)}）: the endpoint "
+                      body=f"上游回 0 条（试过的词组：{_relax.tried_text(sets)}）: the endpoint "
                            "answered SPARQL JSON with no title holding every word of any set")
-            return []
-        for row in outcome.rows:
-            row[_MATCHED_KEY] = list(outcome.words)
-        return self._rank_rows(outcome.rows, query)
+        return self._rank_rows(rows, query)
 
     def _to_document(self, raw) -> Optional[Document]:
         """One binding row -> Document."""
@@ -451,7 +469,7 @@ class DBLPAdapter(BaseAPIAdapter):
             return None
         key = pub[len(REC_PREFIX):] if pub.startswith(REC_PREFIX) else pub
         authors = ordered_authors(row.get("authors"))
-        author_str = ", ".join(authors[:6]) or None
+        author_str = author_line(authors)
         venue = row.get("venue") or None
         year = row.get("year") or None
         date = None

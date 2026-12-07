@@ -31,7 +31,7 @@ from omniseek.core.recall import store
 logger = logging.getLogger(__name__)
 
 WRITES_ENABLED = False          # flipped True ONCE in serve_http.main(); cron processes leave it False
-RETAIN_DAYS = 365               # roll-off age cap (immutable sources are never swept) — operator knob
+RETAIN_DAYS = 3650              # roll-off age cap, ten years (immutable sources are never swept) — operator knob
 _DRAIN = 200                    # max queue items (observations) merged into one write transaction
 
 # ── Observations go straight into SQLite ─────────────────────────────────
@@ -179,9 +179,10 @@ def maybe_ingest(docs) -> None:
       - ``indexable(source)`` -> the FULL row (title + content + vector).
       - otherwise (query-keyed / walled sources recall deliberately excludes) -> a THIN document node
         (title + url + fp + external_ids ONLY, never content), so the graph's perception history is
-        COMPLETE, not just the ~40 enumerable sources. Walled / circumvention-tier docs are SKIPPED
-        by default (what an operator's logged-in account retrieved is operator privacy) unless the
-        deployment profile opts in via ``walled.remember_retrievals``."""
+        COMPLETE, not just the ~40 enumerable sources. Walled / circumvention-tier docs get a thin
+        row only when ``profile.remember_walled_retrievals()`` says so: the profile's
+        ``walled.remember_retrievals``, else on in a deployment with a parts table and off in the
+        public build (what a deployer's logged-in account retrieved is their privacy)."""
     if not WRITES_ENABLED or store._disabled or not docs:
         return
     try:

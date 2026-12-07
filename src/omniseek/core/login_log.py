@@ -77,15 +77,17 @@ def _clean(v: Any) -> Any:
     return s if len(s) <= _MAX_STR else s[:_MAX_STR] + "…"
 
 
-def record(source: str, verdict: str, *, by: str, **seen: Any) -> None:
+def record(source: str, verdict: str, *, by: str, marks: dict | None = None, **seen: Any) -> None:
     """Append one verdict line; ``verdict`` is "in", "out" or "unknown", ``seen`` the fields of the
-    site's answer it rests on (scalars, short; never a cookie, token or header value). An "out" or "in"
+    site's answer it rests on (scalars, short; never a cookie, token or header value); ``marks`` the same
+    fields as a dict read off the page, whose keys may be any word (spread into the call they clash with
+    ``by`` or ``path`` and raise before the record is tried). An "out" or "in"
     also opens or closes the account's entry in login-down.json."""
     account = account_of(source)
     try:
         from omniseek import redact
         line = {"at": _now(), "source": source, "account": account, "by": by, "verdict": verdict,
-                "seen": redact.redact_obj(_clean(seen))}
+                "seen": redact.redact_obj(_clean({**(marks or {}), **seen}))}
         p = verdicts_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         data = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")

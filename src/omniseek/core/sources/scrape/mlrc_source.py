@@ -31,13 +31,23 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 
-from omniseek.core import auth, http
-from omniseek.core.normalize import Document, jsonsafe
+from omniseek.core import auth, http, paging
+from omniseek.core.normalize import Document, author_line, jsonsafe
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 logger = logging.getLogger(__name__)
 
 API_BASE = "https://api2.openreview.net"
+# OpenReview's largest /notes/search page: 1000 (probed 2026-12-01: limit=1001 still gave 1000;
+# offset pages on). See openreview_source._PAGE_MAX.
+_PAGE_MAX = 1000
+# Notes read per note asked for: 10, the ratio of the earlier fixed read (100 notes for the default
+# limit of 10), kept because most search hits are reviews and decisions the filter drops (2 of 8 hits
+# carried a title on a 2026-10-04 measurement, openreview_source). At least 100, as before, so a
+# broad search (limit 5 to 15) still sends one request (100 to 150 notes). This read budget is the one
+# total cap left: without it, a filtered page short of limit would send more requests in a broad search.
+_OVERFETCH = 10
+_OVERFETCH_MIN = 100
 DEFAULT_TIMEOUT = 30
 
 # Trusted ML venues for reproducibility content
@@ -81,41 +91,55 @@ class MLRCAdapter(BaseScrapeAdapter):
         )
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
-        """Async ``_raw_fetch``: SAME composite ``"{query} reproducibility"`` term + /notes/search
-        over-fetch (limit=100), only the egress goes async via ``_aapi_get``. None on no-data (base → [])."""
+        """Async ``_raw_fetch``: the composite ``"{query} reproducibility"`` term on /notes/search.
+        Most hits are review / decision notes the trusted-venue filter (``_keep``) drops, so the
+        search reads ``_OVERFETCH`` times ``limit`` notes (at least 100), in pages of at most 1000, and
+        stops early once ``limit`` notes have passed the filter; also when the results run out or the
+        deadline leaves no room. None on no-data (base → [])."""
         # Compose query: user's terms + "reproducibility" as a sticky hook
         composite_query = f"{query} reproducibility"
-        # Over-fetch heavily — OpenReview search returns mostly review/decision
-        # notes (no title), so we need a big pool to filter from. Use API max.
-        data = await self._aapi_get(
-            "/notes/search",
-            {"term": composite_query, "limit": 100},
-        )
-        if not data or "notes" not in data:
-            return None
-        return data["notes"]
+        budget = max(_OVERFETCH_MIN, _OVERFETCH * max(1, int(limit)))
+        read = [0]
+
+        async def _page(offset: int, n: int) -> paging.PageResult:
+            size = min(_PAGE_MAX, budget - offset)
+            params = {"term": composite_query, "limit": size}
+            if offset:
+                params["offset"] = offset
+            data = await self._aapi_get("/notes/search", params)
+            if not data or "notes" not in data:
+                return None
+            notes = data["notes"]
+            read[0] = offset + len(notes)
+            more = len(notes) >= size and read[0] < budget
+            return [x for x in notes if self._keep(x)], (read[0] if more else None)
+        return await paging.apages(_page, limit, _PAGE_MAX, first=0, label=self.name,
+                                   key=lambda x: x.get("id"))
+
+    @staticmethod
+    def _keep(note: Any) -> bool:
+        """A paper (it has a title) from a trusted venue (by invitation or venue text)."""
+        if not isinstance(note, dict):
+            return False
+        invitations = note.get("invitations") or []
+        invitation_blob = " ".join(invitations).lower() if isinstance(invitations, list) else str(invitations).lower()
+        content = note.get("content") or {}
+        venue = content.get("venue", {})
+        venue_str = (venue.get("value", "") if isinstance(venue, dict) else str(venue)).lower()
+        blob = invitation_blob + " " + venue_str
+        if not any(k in blob for k in TRUSTED_VENUE_KEYWORDS):
+            return False
+        # Skip review/decision notes — they have no title (they're
+        # comments on a paper). We want the actual paper submissions.
+        title_field = content.get("title")
+        title_val = (title_field.get("value") if isinstance(title_field, dict) else title_field) or ""
+        return bool(title_val.strip())
 
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:
         docs: list[Document] = []
         for note in raw:
-            # Filter to trusted venues by invitation OR venue text
-            invitations = note.get("invitations") or []
-            invitation_blob = " ".join(invitations).lower() if isinstance(invitations, list) else str(invitations).lower()
-            content = note.get("content") or {}
-            venue = content.get("venue", {})
-            venue_str = (venue.get("value", "") if isinstance(venue, dict) else str(venue)).lower()
-            blob = invitation_blob + " " + venue_str
-
-            if not any(k in blob for k in TRUSTED_VENUE_KEYWORDS):
+            if not self._keep(note):
                 continue
-
-            # Skip review/decision notes — they have no title (they're
-            # comments on a paper). We want the actual paper submissions.
-            title_field = content.get("title")
-            title_val = (title_field.get("value") if isinstance(title_field, dict) else title_field) or ""
-            if not title_val.strip():
-                continue
-
             try:
                 docs.append(self._note_to_document(note))
                 if len(docs) >= limit:
@@ -167,7 +191,7 @@ class MLRCAdapter(BaseScrapeAdapter):
         abstract = _val("abstract") or _val("summary") or ""
         authors = _val("authors") or []
         if isinstance(authors, list):
-            author_str = ", ".join(authors[:5]) + (" et al." if len(authors) > 5 else "")
+            author_str = author_line(authors)
         else:
             author_str = str(authors) if authors else None
 

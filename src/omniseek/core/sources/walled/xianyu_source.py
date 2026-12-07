@@ -98,7 +98,7 @@ _BLACKBOX_MAX_BYTES = 256 * 1024
 _SEALED = False
 _SEALED_MSG = "已封存（闲鱼源由源文件里的 _SEALED 关停）"
 
-LOGIN_MSG = "闲鱼未登录：请在主机的 9222 浏览器里打开 goofish.com，用闲鱼小号登录"
+LOGIN_MSG = "闲鱼未登录：请 the operator 用闲鱼小号的 App 扫登录码（在窗口里要一张，login_qr 截码）"
 
 _STATE_DIR = where.state() / "xianyu"
 _lock = threading.Lock()
@@ -367,7 +367,7 @@ def _record_login(cap: dict, kind: str, detail: str) -> None:
         verdict = "in"
     else:
         verdict = "unknown"
-    login_log.record(NAME, verdict, by="adapter", path="search", **seen)
+    login_log.record(NAME, verdict, by="adapter", path="search", marks=seen)
 
 
 # ── decoding listings ────────────────────────────────────────────────────────────────────────────

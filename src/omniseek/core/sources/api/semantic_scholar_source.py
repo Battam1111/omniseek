@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 from omniseek.core import _s2, auth, cache
 from omniseek.core import filters as _flt
-from omniseek.core.normalize import Document, mk_signal, to_utc
+from omniseek.core.normalize import Document, author_line, mk_signal, to_utc
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -218,7 +218,7 @@ class SemanticScholarAdapter(SourceBase):
             authors = [a.name for a in (paper.authors or []) if a.name]
         except Exception:  # noqa: BLE001
             pass
-        author_str = ", ".join(authors[:5]) + (" et al." if len(authors) > 5 else "")
+        author_str = author_line(authors)
 
         # Compose content: TLDR if available + abstract
         content_parts = []

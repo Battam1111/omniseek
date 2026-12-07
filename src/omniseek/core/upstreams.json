@@ -7,9 +7,9 @@
  },
  "upstreams": {
   "arxiv": {
-   "name": "arXiv legacy API",
+   "name": "arXiv legacy API and OAI-PMH",
    "kind": "api",
-   "hosts": ["export.arxiv.org"],
+   "hosts": ["export.arxiv.org", "oaipmh.arxiv.org"],
    "sources": ["arxiv", "alphaxiv"],
    "tools": ["omniseek_paper_enrich: arXiv withdrawal / journal-DOI lookup (enrich._arxiv_integrity)"],
    "terms": {
@@ -22,7 +22,7 @@
     "url": "https://info.arxiv.org/help/api/tou.html",
     "checked": "2026-09-28",
     "where_checked": "daily quota: the terms name none",
-    "notes": "The same sentence also requires a single connection at a time. Also covers OAI-PMH and arXiv RSS (OmniSeek uses neither). Do not circumvent by adding machines."
+    "notes": "The same sentence also requires a single connection at a time. Also covers OAI-PMH and arXiv RSS; OmniSeek reads OAI-PMH (oaipmh.arxiv.org GetRecord) for the lookup by id, because export.arxiv.org/api/query has answered 403 at arXiv's edge to every vantage point since 2026-12-02 (sources/api/_arxiv_oai.py). Do not circumvent by adding machines. Largest page: max_results 2000 per call, start pages on, 30000 in all (https://info.arxiv.org/help/api/user-manual.html section 3.1.1.4, read 2026-12-01); every page waits its own turn at this gate."
    },
    "gate": {
     "max_inflight": 1,
@@ -93,11 +93,11 @@
     "url": "https://help.openalex.org/api-reference/authentication",
     "checked": "2026-09-28",
     "where_checked": "max concurrency: not stated on the authentication, pricing, example-costs or LLM quick reference pages",
-    "notes": "Pricing: help.openalex.org/access/pricing/ (2026-08-11) and /access/example-costs/ (2026-08-09); authentication page updated 2026-08-19. Headers observed 2026-09-28 on a keyless call: x-ratelimit-limit 1000, x-ratelimit-limit-usd 0.1, x-ratelimit-remaining, x-ratelimit-remaining-usd, x-ratelimit-reset (s to midnight UTC), x-ratelimit-cost-usd, x-ratelimit-credits-used. GET /rate-limit needs a key (401 without)."
+    "notes": "Pricing: help.openalex.org/access/pricing/ (2026-08-11) and /access/example-costs/ (2026-08-09); authentication page updated 2026-08-19. Headers observed 2026-09-28 on a keyless call: x-ratelimit-limit 1000, x-ratelimit-limit-usd 0.1, x-ratelimit-remaining, x-ratelimit-remaining-usd, x-ratelimit-reset (s to midnight UTC), x-ratelimit-cost-usd, x-ratelimit-credits-used. GET /rate-limit needs a key (401 without). Largest page (works list): per-page 100, `page` pages on to the first 10,000 results; per-page 200 is deprecated legacy (https://docs.openalex.org/how-to-use-the-api/get-lists-of-entities/paging, read 2026-12-01). The openalex source pages when asked for more than 100; each page is one search call of the daily budget."
    },
    "gate": {
-    "max_inflight": 8,
-    "min_interval_s": 0.2
+    "max_inflight": 16,
+    "min_interval_s": 0.02
    },
    "observe": {
     "expect": {
@@ -123,7 +123,7 @@
     "url": "https://www.semanticscholar.org/product/api",
     "checked": "2026-09-28",
     "where_checked": "max concurrency and daily quota: not stated on the product/api page",
-    "notes": "s2_authors calls the keyless pool through the shared http client; it shares this gate so OmniSeek never exceeds the keyed 1 RPS either way."
+    "notes": "s2_authors calls the keyless pool through the shared http client; it shares this gate so OmniSeek never exceeds the keyed 1 RPS either way. Largest page: /paper/search limit 100 (1000 relevance-ranked results in all); /paper/{id}/citations, /paper/{id}/references, /author/search and /author/{id}/papers limit 1000 (https://api.semanticscholar.org/api-docs/graph, read 2026-12-01). Every page is its own turn at this gate (_s2._abounded, s2_authors)."
    },
    "gate": {
     "max_inflight": 4,
@@ -136,7 +136,7 @@
    "hosts": ["api.github.com"],
    "sources": ["github", "github_starred", "github_trending"],
    "terms": {
-    "max_concurrency": 100,
+    "max_concurrency": 1,
     "min_interval_s": "未公布",
     "windows": [
      {"limit": 30, "seconds": 60, "text": "search endpoints, authenticated"},
@@ -145,21 +145,44 @@
     ],
     "daily_quota": "未公布",
     "auth": "unauthenticated: 60 requests/hour and 10 search requests/minute",
-    "quote": "No more than 100 concurrent requests are allowed.",
-    "url": "https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api",
-    "checked": "2026-09-28",
+    "quote": "To avoid exceeding secondary rate limits, you should make requests serially instead of concurrently.",
+    "url": "https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api",
+    "checked": "2026-12-07",
     "where_checked": "daily quota: none beyond the hourly primary limit",
-    "notes": "Search limits: docs.github.com/en/rest/search/search (code search 10/min is its own entry github_code_search). Declared values assume the host token exists; without it the health block shows x-ratelimit-limit 60 (core) against the declared 5000."
+    "notes": "Search limits: docs.github.com/en/rest/search/search (30/min for the search endpoints is its own entry github_search, code search 10/min github_code_search). max_concurrency 1 is the best-practice page's \"Avoid concurrent requests\" (one request at a time for one user; read 2026-12-07), stricter than the hard cap \"No more than 100 concurrent requests are allowed.\" on https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api (read 2026-09-28); it holds for every request on the host, REST and GraphQL (api.github.com/graphql, the discussions surface, takes this gate through the shared http helpers). The windows are the published ones themselves. Declared values assume the host token exists; without it the health block shows x-ratelimit-limit 60 (core) against the declared 5000. Search: per_page at most 100, at most 1000 results per search (https://docs.github.com/en/rest/search/search, read 2026-12-01); github_trending pages on with page."
    },
    "gate": {
-    "max_inflight": 4,
-    "min_interval_s": 2.0
+    "max_inflight": 1,
+    "windows": [[900, 60], [5000, 3600]]
    },
    "observe": {
     "lane_header": "x-ratelimit-resource",
     "expect": {
      "x-ratelimit-limit": {"core": 5000, "search": 30, "code_search": 10}
     }
+   }
+  },
+  "github_search": {
+   "name": "GitHub REST API: Search endpoints other than code",
+   "kind": "api",
+   "hosts": [],
+   "sources": ["github", "github_trending"],
+   "terms": {
+    "max_concurrency": "未公布",
+    "min_interval_s": "未公布",
+    "windows": [
+     {"limit": 30, "seconds": 60, "text": "search endpoints except code search, authenticated"}
+    ],
+    "daily_quota": "未公布",
+    "auth": "unauthenticated: 10 search requests/minute",
+    "quote": "up to 30 requests per minute for all search endpoints except for the Search code endpoint",
+    "url": "https://docs.github.com/en/rest/search/search",
+    "checked": "2026-12-02",
+    "where_checked": "concurrency: see the github entry (100 overall)"
+   },
+   "gate": {
+    "max_inflight": 30,
+    "windows": [[30, 60]]
    }
   },
   "github_code_search": {
@@ -181,8 +204,8 @@
     "where_checked": "concurrency: see the github entry (100 overall)"
    },
    "gate": {
-    "max_inflight": 1,
-    "min_interval_s": 6.0
+    "max_inflight": 10,
+    "windows": [[10, 60]]
    }
   },
   "stackexchange": {
@@ -232,7 +255,7 @@
     "url": "https://api.core.ac.uk/docs/v3",
     "checked": "2026-09-28",
     "where_checked": "concurrency: not stated in the v3 rate-limit table",
-    "notes": "core.ac.uk/services/api (marketing page) still says 'One batch request or five single requests per 10 seconds'. Headers: X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Retry-After."
+    "notes": "core.ac.uk/services/api (marketing page) still says 'One batch request or five single requests per 10 seconds'. Headers: X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Retry-After. Largest page: search limit 100 (\"maximum size is 100 outputs per request\", https://api.core.ac.uk/docs/v3, read 2026-12-01); offset pages on, each page a token of the daily budget."
    },
    "gate": {
     "max_inflight": 3,
@@ -262,7 +285,7 @@
     "url": "https://www.crossref.org/documentation/retrieve-metadata/rest-api/access-and-authentication/",
     "checked": "2026-09-28",
     "where_checked": "daily quota: none stated",
-    "notes": "List limits: community.crossref.org/t/16137 (2026-07-21). OmniSeek sends mailto on every path (User-Agent or mailto param), so the polite values apply. Headers: x-rate-limit-limit, x-rate-limit-interval, x-rate-limit-type, x-concurrency-limit, x-api-pool."
+    "notes": "List limits: community.crossref.org/t/16137 (2026-07-21). OmniSeek sends mailto on every path (User-Agent or mailto param), so the polite values apply. Headers: x-rate-limit-limit, x-rate-limit-interval, x-rate-limit-type, x-concurrency-limit, x-api-pool. Largest page: rows 1000 (https://www.crossref.org/documentation/retrieve-metadata/rest-api/tips-for-using-the-crossref-rest-api/, read 2026-12-01); crossref and crossref_retractions page on by offset (the first 10,000)."
    },
    "gate": {
     "max_inflight": 3,
@@ -306,7 +329,7 @@
     "url": "https://sparql.dblp.org/robots.txt",
     "checked": "2026-10-03",
     "where_checked": "sparql.dblp.org/robots.txt read 2026-10-03: User-agent * with Crawl-delay: 10, Allow: /sparql, Allow: /download, Disallow: /, so /sparql is the sanctioned machine entry, one request per 10 s. No concurrency or daily quota is published there. dblp.org itself: its robots.txt is User-agent * / Disallow: / for all agents, and since 2026-09 every dblp.org endpoint (search/publ/api, search/author/api, search/venue/api, pid/*.xml) answers with an Anubis proof-of-work page (HTTP 200, text/html; checked 2026-10-03 from both machines), so OmniSeek no longer sends any request to dblp.org",
-    "notes": "dblp.org record and person URIs (https://dblp.org/rec/..., https://dblp.org/pid/...) appear in SPARQL answers as identifiers only; OmniSeek never fetches them. The earlier dblp.org FAQ figure (one or two seconds between requests) no longer applies: that host is out of use."
+    "notes": "dblp.org record and person URIs (https://dblp.org/rec/..., https://dblp.org/pid/...) appear in SPARQL answers as identifiers only; OmniSeek never fetches them. The earlier dblp.org FAQ figure (one or two seconds between requests) no longer applies: that host is out of use. dblp_author is one SPARQL query whose LIMIT is the caller's: no page to step through and no published row cap."
    },
    "gate": {
     "max_inflight": 1,
@@ -350,7 +373,8 @@
     "quote": "Anonymous API: 12 req/sec, 40 burst/sec, 25k reads/day (Per IP address)",
     "url": "https://info.orcid.org/ufaqs/what-are-the-api-limits/",
     "checked": "2026-09-28",
-    "where_checked": "concurrency: not stated (bursts above 40 get HTTP 503)"
+    "where_checked": "concurrency: not stated (bursts above 40 get HTTP 503)",
+    "notes": "expanded-search: largest page rows 1000 (1001 answers 400, probed 2026-12-01), start pages on."
    },
    "gate": {
     "max_inflight": 8,
@@ -385,7 +409,7 @@
     "url": "https://www.mediawiki.org/wiki/Wikimedia_APIs/Rate_limits",
     "checked": "2026-09-28",
     "where_checked": "daily quota: none; limits are per minute. robots.txt of both hosts (read 2026-09-28 with the compliant User-Agent; a User-Agent without contact got HTTP 403): no Crawl-delay",
-    "notes": "New in 2026 and enforced on all APIs since June 2026. Respect Retry-After on 429/503, else wait at least 5 s. User-Agent policy: foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy (read 2026-09-28). Compliant User-Agent (design decision, 2026-09-29), declared here as user_agent (design decision, 2026-09-29). Hosts: the whole Wikimedia family (design decision, 2026-09-29), because the User-Agent policy covers every Wikimedia site: each listed domain, and through its leading-dot entry every subdomain of it, share this one gate and this one user_agent. robots.txt was read for en.wikipedia.org and www.wikidata.org only."
+    "notes": "New in 2026 and enforced on all APIs since June 2026. Respect Retry-After on 429/503, else wait at least 5 s. User-Agent policy: foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy (read 2026-09-28). Compliant User-Agent (design decision, 2026-09-29), declared here as user_agent (design decision, 2026-09-29). Hosts: the whole Wikimedia family (design decision, 2026-09-29), because the User-Agent policy covers every Wikimedia site: each listed domain, and through its leading-dot entry every subdomain of it, share this one gate and this one user_agent. robots.txt was read for en.wikipedia.org and www.wikidata.org only. Largest pages for a non-bot client: list=search srlimit 500 (the API warns past it, probed 2026-12-01), wbgetentities 50 ids."
    },
    "gate": {
     "max_inflight": 3,
@@ -421,6 +445,7 @@
    "hosts": ["bsky.social"],
    "sources": ["bluesky"],
    "terms": {
+    "notes": "Largest page: searchPosts limit 100, the answer's cursor pages on (lexicon app.bsky.feed.searchPosts, https://docs.bsky.app/docs/api/app-bsky-feed-search-posts).",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": [
@@ -444,6 +469,7 @@
    "hosts": ["mastodon.social"],
    "sources": ["mastodon"],
    "terms": {
+    "notes": "Largest page: tag timeline limit 40 (https://docs.joinmastodon.org/methods/timelines/#tag, read 2026-12-01), max_id pages on; every page counts in the window.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": [
@@ -470,6 +496,7 @@
    "hosts": ["fosstodon.org"],
    "sources": ["mastodon"],
    "terms": {
+    "notes": "Largest page: tag timeline limit 40 (https://docs.joinmastodon.org/methods/timelines/#tag, read 2026-12-01), max_id pages on; every page counts in the window.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": [
@@ -496,6 +523,7 @@
    "hosts": ["sigmoid.social"],
    "sources": ["mastodon"],
    "terms": {
+    "notes": "Largest page: tag timeline limit 40 (https://docs.joinmastodon.org/methods/timelines/#tag, read 2026-12-01), max_id pages on; every page counts in the window.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": [
@@ -557,29 +585,53 @@
    }
   },
   "huggingface": {
-   "name": "Hugging Face Hub",
-   "kind": "api",
+   "name": "Hugging Face Hub: pages and files (everything on huggingface.co outside /api/)",
+   "kind": "web",
    "hosts": ["huggingface.co"],
    "sources": ["huggingface_hub", "hf_daily_papers"],
    "terms": {
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": [
-     {"limit": 500, "seconds": 300, "text": "anonymous API calls per IP"},
      {"limit": 100, "seconds": 300, "text": "anonymous page requests per IP"},
      {"limit": 3000, "seconds": 300, "text": "anonymous resolver (file download) requests per IP"}
     ],
     "daily_quota": "未公布",
-    "auth": "a free account token raises these to 1,000 / 200 / 5,000 per 5 minutes",
+    "auth": "a free account token raises these to 200 / 5,000 per 5 minutes",
     "quote": "Anonymous (per IP address): API 500, Resolvers 3,000, Pages 100 (per 5-minute window)",
     "url": "https://huggingface.co/docs/hub/rate-limits",
     "checked": "2026-09-28",
     "where_checked": "concurrency and daily quota: not stated. OmniSeek calls the Hub keyless",
-    "notes": "The frontier_labs RSS feed on huggingface.co/blog also goes through this gate (same host). Headers: RateLimit, RateLimit-Policy."
+    "notes": "The API window (500) is the huggingface_api entry's, for /api/. Here: a model card's raw README (huggingface_hub), the frontier_labs RSS feed on huggingface.co/blog, and any omniseek_read of a huggingface.co page (same host). Headers: RateLimit, RateLimit-Policy."
    },
    "gate": {
     "max_inflight": 4,
     "windows": [[100, 300]]
+   }
+  },
+  "huggingface_api": {
+   "name": "Hugging Face Hub API (/api/)",
+   "kind": "api",
+   "hosts": ["huggingface.co"],
+   "paths": ["/api/"],
+   "sources": ["huggingface_hub", "hf_daily_papers"],
+   "terms": {
+    "max_concurrency": "未公布",
+    "min_interval_s": "未公布",
+    "windows": [
+     {"limit": 500, "seconds": 300, "text": "anonymous API calls per IP"}
+    ],
+    "daily_quota": "未公布",
+    "auth": "a free account token raises this to 1,000 per 5 minutes",
+    "quote": "Anonymous (per IP address): API 500, Resolvers 3,000, Pages 100 (per 5-minute window)",
+    "url": "https://huggingface.co/docs/hub/rate-limits",
+    "checked": "2026-09-28",
+    "where_checked": "concurrency and daily quota: not stated. OmniSeek calls the Hub keyless",
+    "notes": "Paths scoped (upstreams.py, 'paths'): huggingface_hub's search and health probe (/api/models, /api/datasets, /api/spaces) and hf_daily_papers (/api/daily_papers). Everything else on huggingface.co stays with the huggingface entry and its page window."
+   },
+   "gate": {
+    "max_inflight": 4,
+    "windows": [[500, 300]]
    }
   },
   "iacr_eprint": {
@@ -757,7 +809,7 @@
     "url": "https://developer-specs.company-information.service.gov.uk/guides/rateLimiting",
     "checked": "2026-09-28",
     "where_checked": "concurrency and daily quota: not stated",
-    "notes": "robots.txt could not be read on 2026-09-28: api.company-information.service.gov.uk (401)"
+    "notes": "robots.txt could not be read on 2026-09-28: api.company-information.service.gov.uk (401) Largest page: items_per_page 100 on company search, officers and PSC lists, start_index pages on (name search to 900) (https://developer-specs.company-information.service.gov.uk/companies-house-public-data-api/reference)."
    },
    "gate": {
     "max_inflight": 2,
@@ -797,6 +849,7 @@
    "hosts": ["api.adzuna.com"],
    "sources": ["adzuna"],
    "terms": {
+    "notes": "Largest page: results_per_page 50, the page number in the path (/jobs/{country}/search/{page}). The 50 is the value the adapter has carried since it was written; https://developer.adzuna.com/docs/search shows no maximum and the keyed API was not probed (2026-12-01).",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": [
@@ -962,6 +1015,27 @@
     "windows": [[100, 86400]]
    }
   },
+  "harbor_hub": {
+   "name": "Harbor Hub public API (Terminal-Bench leaderboards)",
+   "kind": "api",
+   "hosts": ["api.harborframework.com"],
+   "sources": ["terminal_bench"],
+   "terms": {
+    "max_concurrency": "未公布",
+    "min_interval_s": "未公布",
+    "windows": "未公布",
+    "daily_quota": "未公布",
+    "auth": "none for public leaderboards; an sk-harbor key only for private boards and writes",
+    "quote": "Fetch a public leaderboard without authentication to display it on your website",
+    "url": "https://docs.harborframework.com/harbor-hub/leaderboards",
+    "checked": "2026-12-07",
+    "where_checked": "rates and quotas: the leaderboards page and the docs index (docs.harborframework.com/llms.txt) name none; api.harborframework.com/robots.txt answers 404; hub.harborframework.com/robots.txt has no Crawl-delay"
+   },
+   "gate": {
+    "max_inflight": 2,
+    "provisional": "2026-12-07: nothing published; two at a time is OmniSeek's own politeness for five boards read at most once per 6 h each. Recalibrate if the API ever answers 429."
+   }
+  },
   "v2ex": {
    "name": "V2EX API",
    "kind": "api",
@@ -1095,6 +1169,31 @@
     "http_gate": false
    }
   },
+  "relay_web_search": {
+   "name": "A self-hosted relay: the native web search (first half of the shared web-search backend)",
+   "kind": "search",
+   "hosts": ["relay.example.com"],
+   "sources": [
+     "blind", "glassdoor", "hardwarezone", "linkedin_posts", "maimai", "quora", "x_search",
+     "xiaohongshu_search", "yipin_search", "zhihu_search", "nowcoder"
+   ],
+   "tools": ["search-index venues, nowcoder site search and reddit-wide search (shared web-search backend, its first half)"],
+   "terms": {
+    "max_concurrency": "未公布",
+    "min_interval_s": "未公布",
+    "windows": "未公布",
+    "daily_quota": "未公布",
+    "auth": "the relay client device key the relay watcher keeps (where.relay_device_key); sent as a Bearer header, never logged",
+    "url": "https://relay.example.com/healthz",
+    "checked": "2026-12-01",
+    "where_checked": "our own relay: it forwards /v1/messages to an upstream whose model runs the native web_search_20250305 tool; no published rate or quota for that route. The request carries x-relay-lane: batch so the relay lets interactive traffic go first, hence no minimum interval here",
+    "notes": "Measured 2026-12-01 19:54 (laptop, direct): claude-haiku-5.5 with web_search max_uses 2 and allowed_domains, 4.6 to 5.3 s per call, 9 to 10 results per domain (zhihu, xiaohongshu, x, linkedin, 1point3acres, quora). Results carry title, url, page_age; the page text is encrypted, so the snippet is what the answer quotes from the page (cited_text, about 150 characters a quote). With a quoted sentence per result and 8 calls at once, 11 to 23 s a call on the host machine (2026-12-01, eleven venues, every one served by the relay)."
+   },
+   "gate": {
+    "max_inflight": 8,
+    "http_gate": false
+   }
+  },
   "context7": {
    "name": "Context7 API",
    "kind": "api",
@@ -1117,6 +1216,7 @@
    "hosts": ["www.federalregister.gov"],
    "sources": ["federal_register"],
    "terms": {
+    "notes": "Largest page: per_page 2000 (probed 2026-12-01: 2000 answered 2000, 2001 got HTTP 400 \"Per page limit exceeded\"); page pages on; count stops at 10,000.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1150,6 +1250,7 @@
    "hosts": ["api.nsf.gov"],
    "sources": ["nsf_awards"],
    "terms": {
+    "notes": "Largest page: rpp 25 (https://resources.research.gov/common/webapi/awardapisearch-v1.htm), offset (1-based) pages on. A larger rpp is answered but then printFields is dropped (12 MB at rpp 3000, probed 2026-12-01).",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1193,6 +1294,23 @@
     "where_checked": "only request-size limits are published (60 indicators, URL length)"
    }
   },
+  "worldbank_data360": {
+   "name": "World Bank Data360 API (indicator search)",
+   "kind": "api",
+   "hosts": ["data360api.worldbank.org"],
+   "sources": ["worldbank_stats"],
+   "terms": {
+    "max_concurrency": "未公布",
+    "min_interval_s": "未公布",
+    "windows": "未公布",
+    "daily_quota": "未公布",
+    "auth": "none (the public specification says no authentication is required)",
+    "url": "https://data360.worldbank.org/en/api",
+    "checked": "2026-12-01",
+    "where_checked": "the API page and the public OpenAPI specification (github.com/worldbank/open-api-specs) publish no request rate",
+    "notes": "POST /data360/searchv2 is an Azure AI Search query: largest page top 1000 (1001 answers 1000, probed 2026-12-01), skip pages on."
+   }
+  },
   "eurostat": {
    "name": "Eurostat dissemination API",
    "kind": "api",
@@ -1206,7 +1324,8 @@
     "auth": "未公布",
     "url": "https://ec.europa.eu/eurostat/web/user-guides/data-browser/api-data-access/api-faq",
     "checked": "2026-09-28",
-    "where_checked": "no published request rate; an extraction above 5,000,000 cells is refused"
+    "where_checked": "no published request rate; an extraction above 5,000,000 cells is refused",
+    "notes": "Dataset search the data browser uses (search-api/generic/languages/en/_autocomplete?collection=dataset): at most 50 hits, pageSize and pageNumber ignored (probed 2026-12-01). The same API's _search pages by pageSize and pageNumber, but one hit can carry a dataset's whole code list (ds-045409 ran past 12 MB, probed 2026-12-01), so OmniSeek does not use it."
    }
   },
   "ukri_gtr": {
@@ -1279,6 +1398,7 @@
    "hosts": ["api.podcastindex.org"],
    "sources": ["podcast_index"],
    "terms": {
+    "notes": "Every max is 1 to 1000 (https://github.com/Podcastindex-org/docs-api/blob/master/api_src/components/parameters/max.yaml); search/byterm and episodes/byfeedid have no offset.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1311,6 +1431,7 @@
    "hosts": ["api.openreview.net", "api2.openreview.net", "openreview.net"],
    "sources": ["openreview", "mlrc"],
    "terms": {
+    "notes": "Largest page: limit 1000 on /notes and /notes/search (probed 2026-12-01: limit 1001 answered 1000), offset pages on.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1343,6 +1464,7 @@
    "hosts": ["www.modelscope.cn"],
    "sources": ["modelscope"],
    "terms": {
+    "notes": "Page used: PageSize 50. Probed 2026-12-01: PageSize 100 to 1000 answered 100 in one round and 50 in the next (PageSize 10 also answered 50), and PageNumber 2 at PageSize 100 came back as the PageSize-50 page 2; PageSize 50 kept disjoint 50-model pages every time. PageNumber pages on.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1445,6 +1567,7 @@
    "hosts": ["hansard-api.parliament.uk", "hansard.parliament.uk"],
    "sources": ["uk_hansard"],
    "terms": {
+    "notes": "No published largest take; probed 2026-12-01: take 20000 answered 20000 rows (4 MB, 2.4 s), used as the page; skip pages on.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1570,7 +1693,7 @@
     "url": "https://www.youtube.com/static?template=terms",
     "checked": "2026-09-28",
     "where_checked": "no published rate for page access; the Terms forbid access by automated means except public search engines under robots.txt or with prior written permission",
-    "notes": "Terms concern, not a rate. Maintainer decision 2026-09-29: keep the current access (yt-dlp and captions, including broad search and the health probe); revisit only on new facts such as throttling, blocking, or a change in the terms or the official API."
+    "notes": "Terms concern, not a rate. Maintainer decision 2026-09-29: keep the current access (yt-dlp and captions, including broad search and the health probe); revisit only on new facts such as throttling, blocking, or a change in the terms or the official API. Search is yt-dlp ytsearchN: yt-dlp follows YouTube's continuation pages until it has N; no page size to set."
    }
   },
   "bilibili": {
@@ -1580,6 +1703,7 @@
    "sources": ["bilibili"],
    "tools": ["omniseek_transcribe on bilibili URLs"],
    "terms": {
+    "notes": "Largest page: video search page_size 50 (probed 2026-12-01: 51, 60, 80, 99, 100 got code -400); page pages on, numResults stops at 1000.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1666,6 +1790,7 @@
    "hosts": ["api.smzdm.com"],
    "sources": ["smzdm"],
    "terms": {
+    "notes": "Largest page: limit 100 (probed 2026-12-01: 200 answered 100); offset pages on.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1703,6 +1828,7 @@
    "hosts": [],
    "sources": ["polyu"],
    "terms": {
+    "notes": "Outlook search: every rendered result row may be opened, one at a time, inside one 160 s browser call; opening stops when another would not fit.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1751,6 +1877,7 @@
    "hosts": ["jobs.bytedance.com"],
    "sources": ["bytedance_seed"],
    "terms": {
+    "notes": "No published largest limit; probed 2026-12-01: limit 3000 answered 3000 rows (campus set 6549), used as the page; offset pages on.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1847,6 +1974,7 @@
    "hosts": ["api.juejin.cn", "juejin.cn"],
    "sources": ["juejin"],
    "terms": {
+    "notes": "Largest page: limit 20 (probed 2026-12-01: 50, 100, 200 answered 20); the answer's cursor and has_more page on. Seen the same day: about one answer in three came back empty with has_more false, whatever the limit.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -1876,7 +2004,7 @@
   "eastmoney": {
    "name": "Eastmoney / Tencent quotes",
    "kind": "walled",
-   "hosts": ["searchapi.eastmoney.com", "quote.eastmoney.com", "www.eastmoney.com", "qt.gtimg.cn"],
+   "hosts": ["searchapi.eastmoney.com", "search-api-web.eastmoney.com", "quote.eastmoney.com", "www.eastmoney.com", "qt.gtimg.cn"],
    "sources": ["eastmoney"],
    "terms": {
     "max_concurrency": "未公布",
@@ -1886,7 +2014,8 @@
     "auth": "未公布",
     "url": "https://searchapi.eastmoney.com/",
     "checked": "2026-09-28",
-    "where_checked": "a website or app front end, not a documented API: no published request rate. OmniSeek's own pacing here: none beyond caching"
+    "where_checked": "a website or app front end, not a documented API: no published request rate. OmniSeek's own pacing here: none beyond caching",
+    "notes": "News search (search-api-web.eastmoney.com/search/jsonp, type cmsArticleWebOld): largest page pageSize 100 (200 answers code 400, probed 2026-12-01); pageIndex pages on."
    }
   },
   "cninfo": {
@@ -1895,6 +2024,7 @@
    "hosts": ["www.cninfo.com.cn", "static.cninfo.com.cn"],
    "sources": ["cninfo"],
    "terms": {
+    "notes": "Largest page: 30 announcements whatever pageSize asks (probed 2026-12-01: 30 to 500); pageNum and hasMore page on.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -2048,6 +2178,7 @@
    "hosts": ["sousuo.www.gov.cn"],
    "sources": ["gov_policy"],
    "terms": {
+    "notes": "Largest page: n 150 (probed 2026-12-01: 100, 120, 150 answered that many; 180 and above got an HTML 404); p pages on.",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -2279,7 +2410,7 @@
    "name": "canada_ai_research (plain web)",
    "kind": "web",
    "hosts": [
-     "betakit.com", "cifar.ca", "layer6.ai", "mila.quebec", "srinstitute.utoronto.ca",
+     "betakit.com", "cifar.ca", "layer6.ai", "mila.quebec", "rbcborealis.com", "srinstitute.utoronto.ca",
      "uwaterloo.ca", "vectorinstitute.ai", "www.theglobeandmail.com"
    ],
    "sources": ["canada_ai_research"],
@@ -2570,7 +2701,7 @@
   "web:gter": {
    "name": "gter (plain web)",
    "kind": "web",
-   "hosts": ["f.gter.net"],
+   "hosts": ["api.gter.net", "f.gter.net"],
    "sources": ["gter"],
    "terms": {
     "max_concurrency": "未公布",
@@ -2580,8 +2711,8 @@
     "auth": "未公布",
     "url": "https://f.gter.net/robots.txt",
     "checked": "2026-09-28",
-    "where_checked": "ordinary web pages / RSS or Atom feeds, not an API: no published request rate or quota. Checked: robots.txt of each host (2026-09-28 sweep); Crawl-delay enforced as host gates (design decision, 2026-09-29): f.gter.net 10s",
-    "robots_crawl_delay_s": {"f.gter.net": 10.0}
+    "where_checked": "ordinary web pages / RSS or Atom feeds, not an API: no published request rate or quota. Checked: robots.txt of each host (2026-09-28 sweep); Crawl-delay enforced as host gates (design decision, 2026-09-29): f.gter.net 10s; api.gter.net 10s (robots.txt read 2026-12-02, its list calls are not disallowed)",
+    "robots_crawl_delay_s": {"api.gter.net": 10.0, "f.gter.net": 10.0}
    }
   },
   "web:higheredjobs_cs": {
@@ -2844,6 +2975,7 @@
    "hosts": ["remotive.com"],
    "sources": ["remotive"],
    "terms": {
+    "notes": "The job API has no paging parameter and publishes no largest limit; the limit goes as asked (16 jobs for 'engineer' on 2026-12-01, whatever the limit).",
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
     "windows": "未公布",
@@ -2873,7 +3005,7 @@
   "web:scrape_canada": {
    "name": "scrape_canada (plain web)",
    "kind": "web",
-   "hosts": ["rbcborealis.com"],
+   "hosts": ["www.amii.ca"],
    "sources": ["scrape_canada"],
    "terms": {
     "max_concurrency": "未公布",
@@ -2881,7 +3013,7 @@
     "windows": "未公布",
     "daily_quota": "未公布",
     "auth": "未公布",
-    "url": "https://rbcborealis.com/robots.txt",
+    "url": "https://www.amii.ca/robots.txt",
     "checked": "2026-09-28",
     "where_checked": "ordinary web pages / RSS or Atom feeds, not an API: no published request rate or quota. Checked: robots.txt of each host (2026-09-28 sweep); no Crawl-delay for User-agent *"
    }
@@ -2889,7 +3021,7 @@
   "web:scrape_hongkong": {
    "name": "scrape_hongkong (plain web)",
    "kind": "web",
-   "hosts": ["www.hkstp.org"],
+   "hosts": ["www.hkstp.org", "www.itib.gov.hk"],
    "sources": ["scrape_hongkong"],
    "terms": {
     "max_concurrency": "未公布",
@@ -2902,29 +3034,13 @@
     "where_checked": "ordinary web pages / RSS or Atom feeds, not an API: no published request rate or quota. Checked: robots.txt of each host (2026-09-28 sweep); no Crawl-delay for User-agent *"
    }
   },
-  "web:scrape_js_sites": {
-   "name": "scrape_js_sites (plain web)",
-   "kind": "web",
-   "hosts": [
-     "www.amii.ca", "www.apolloresearch.ai", "www.itib.gov.hk", "www.ntu.edu.sg",
-     "www.sensetime.com"
-   ],
-   "sources": ["scrape_js_sites"],
-   "terms": {
-    "max_concurrency": "未公布",
-    "min_interval_s": "未公布",
-    "windows": "未公布",
-    "daily_quota": "未公布",
-    "auth": "未公布",
-    "url": "https://www.amii.ca/robots.txt",
-    "checked": "2026-09-28",
-    "where_checked": "ordinary web pages / RSS or Atom feeds, not an API: no published request rate or quota. Checked: robots.txt of each host (2026-09-28 sweep); no Crawl-delay for User-agent *"
-   }
-  },
   "web:scrape_ml_orgs": {
    "name": "scrape_ml_orgs (plain web)",
    "kind": "web",
-   "hosts": ["simon.peytonjones.org", "www.aisi.gov.uk", "www.baseten.co"],
+   "hosts": [
+     "simon.peytonjones.org", "www.aisi.gov.uk", "www.apolloresearch.ai", "www.baseten.co",
+     "www.sensetime.com"
+   ],
    "sources": ["scrape_ml_orgs"],
    "terms": {
     "max_concurrency": "未公布",
@@ -2942,7 +3058,7 @@
    "kind": "web",
    "hosts": [
      "computing.smu.edu.sg", "sea-lion.ai", "www.a-star.edu.sg", "www.fragomen.com",
-     "www.mom.gov.sg"
+     "www.mom.gov.sg", "www.ntu.edu.sg"
    ],
    "sources": ["scrape_singapore"],
    "terms": {

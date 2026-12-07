@@ -238,6 +238,7 @@ class FairPermits:
         self._waiters: collections.deque = collections.deque()
         self._leases: list = []   # live leased permits
         self.reclaimed = 0
+        self.peak = 0             # the most permits ever held at once since the process started
 
     @property
     def _value(self) -> int:
@@ -247,6 +248,7 @@ class FairPermits:
     def _lease_locked(self, holder, expires_at: Optional[float]) -> _Lease:
         lease = _Lease(holder, expires_at)
         self._leases.append(lease)
+        self.peak = max(self.peak, len(self._leases))
         return lease
 
     def _hand_over_locked(self) -> None:
@@ -922,6 +924,8 @@ class BackendGuard:
         return {
             "max_inflight": self.max_inflight,
             "in_flight": self.max_inflight - int(getattr(self.sema, "_value", self.max_inflight)),
+            # the most requests this gate ever let run at once in this process (never above max_inflight)
+            "peak_in_flight": int(getattr(self.sema, "peak", 0)),
             "min_interval_s": self.min_interval_s,
             "windows": [{"limit": n, "seconds": s, "used": u}
                         for (n, s), u in zip(self.windows, used)],

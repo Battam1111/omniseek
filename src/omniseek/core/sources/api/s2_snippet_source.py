@@ -19,7 +19,7 @@ import logging
 from typing import Optional
 
 from omniseek.core import _s2
-from omniseek.core.normalize import Document, mk_signal
+from omniseek.core.normalize import Document, author_line, mk_signal
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -52,9 +52,7 @@ class S2SnippetAdapter(SourceBase):
         kind = snip.get("snippetKind") or "body"
         offset = (snip.get("snippetOffset") or {}).get("start", 0)
         authors = paper.get("authors") or []
-        author_names = ", ".join(
-            (a.get("name") if isinstance(a, dict) else str(a)) for a in authors[:6] if a
-        ) or None
+        author_names = author_line(a.get("name") if isinstance(a, dict) else a for a in authors)
         # signals is a dict[str, Signal]; the default snippet/search fields carry NO citationCount, so
         # this is usually {} (never fabricated) and only populates when a citation count is present.
         cc = paper.get("citationCount")

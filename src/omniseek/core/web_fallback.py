@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 _THIN_CHARS = 600
 _JINA_ENDPOINT = "https://r.jina.ai/"
 _JINA_TIMEOUT = 30          # headless-Chrome render is slower than a plain GET
-_MAX_CHARS = 200_000        # keep a pathologically long render payload sane
+_MAX_CHARS = 1_000_000      # keep a pathologically long render payload sane
 
 # A safe_fetch blocked_reason in THIS set means the untrusted target was SSRF-REFUSED: return None and
 # do NOT escalate to Jina (never launder a blocked target through Jina's server-side fetch). It is

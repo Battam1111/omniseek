@@ -35,11 +35,15 @@ import re
 from typing import Any, Optional
 from urllib.parse import quote, urlparse
 
-from omniseek.core import http
+from omniseek.core import http, paging
 from omniseek.core.normalize import Document, html_fragment_text, to_utc
 from omniseek.core.sources.api._base import BaseAPIAdapter
 
 API = "https://hansard-api.parliament.uk"
+# The Hansard API publishes no largest `take` (https://hansard-api.parliament.uk/swagger/ui/index);
+# probed 2026-12-01 with searchTerm "the": take 1000, 5000, 10000 and 20000 each came back whole
+# (20000 rows, 4 MB, 2.4 s), so the page is the largest measured; `skip` pages on.
+_PAGE_MAX = 20000
 WEB = "https://hansard.parliament.uk"
 _WEB_DEBATE = re.compile(r"^/(?P<house>commons|lords)/(?P<date>\d{4}-\d{2}-\d{2})/debates/(?P<ext>[0-9a-f-]{36})(?:/|$)",
                          re.IGNORECASE)
@@ -86,19 +90,24 @@ class UKHansardAdapter(BaseAPIAdapter):
     regions = ["uk"]
     modes = ["UNWALL", "STRUCTURE"]
     url_host = "hansard.parliament.uk"
-    explicit_only = ("uk_hansard: a named UK parliamentary-record drill (by debate title) and the reader "
-                     "for hansard.parliament.uk addresses, not broad fan-out fodder")
 
     async def _araw_fetch(self, query: str, limit: int) -> list:
         q = (query or "").strip()
         if not q:
             return []
-        url = (f"{API}/search/debates.json?queryParameters.searchTerm={quote(q)}"
-               f"&queryParameters.take={max(1, min(int(limit), 50))}&queryParameters.orderBy=SittingDateDesc")
-        data = await http.aget_json(url, timeout=20)
-        if not isinstance(data, dict):
-            raise RuntimeError("hansard search did not answer with JSON")
-        return [r for r in data.get("Results") or [] if isinstance(r, dict) and r.get("DebateSectionExtId")]
+
+        async def _page(skip: int, n: int) -> paging.PageResult:
+            url = (f"{API}/search/debates.json?queryParameters.searchTerm={quote(q)}"
+                   f"&queryParameters.take={n}&queryParameters.skip={skip}"
+                   f"&queryParameters.orderBy=SittingDateDesc")
+            data = await http.aget_json(url, timeout=20)
+            if not isinstance(data, dict):
+                raise RuntimeError("hansard search did not answer with JSON")
+            rows = data.get("Results") or []
+            kept = [r for r in rows if isinstance(r, dict) and r.get("DebateSectionExtId")]
+            return kept, (skip + len(rows) if len(rows) >= n else None)
+        return await paging.apages(_page, limit, _PAGE_MAX, first=0, label=self.name,
+                                   key=lambda r: r.get("DebateSectionExtId")) or []
 
     def _to_document(self, raw) -> Optional[Document]:
         ext, title = raw.get("DebateSectionExtId"), (raw.get("Title") or "").strip()

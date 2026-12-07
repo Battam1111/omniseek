@@ -26,7 +26,7 @@ import anyio
 from omniseek.core import diag, portal
 from omniseek.core.normalize import Document, jsonsafe
 from omniseek.core.sources.api._search_backend import (WebSearchUnavailable, asearch_web, abackend_ping,
-                                                     backend_state)
+                                                     backend_state, page_date)
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -127,8 +127,8 @@ class _SearchVenue(SourceBase):
         """Native-async ``search`` -> AsyncSearchCapable (routes to the fetcher's native
         dispatch branch). Mirrors ``search`` line-for-line, changing ONLY the blocking waits:
           - the disk CACHE read/write go OFF the loop (anyio.to_thread.run_sync, SAME cache key);
-          - the egress ``search_web`` -> its async twin ``asearch_web`` (SAME Brave 1qps gate +
-            cooldown breaker, shared with the sync path via one module-global ledger);
+          - the egress ``search_web`` -> its async twin ``asearch_web`` (SAME relay / Brave / DDG limits +
+            breakers, shared with the sync path via one module-global ledger);
           - the query build + url_filter/tombstone parse + Document map are PURE CPU, kept ON
             the loop, byte-identical to ``search`` (no fan-out here — a single search_web call — so no
             gather). sync code untouched."""
@@ -179,6 +179,7 @@ class _SearchVenue(SourceBase):
                 url=url,
                 title=r.get("title") or "(untitled)",
                 content=r.get("snippet") or "",
+                date=page_date(r.get("page_age")),
                 tags=[self.name, "search-index"],
                 metadata={"site": self.site, "via": "search-index", "read_depth": "search-index-snippet",
                           "body_needs_read": True, "raw": jsonsafe(r)},

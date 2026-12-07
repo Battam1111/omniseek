@@ -13,8 +13,7 @@ This one covers the platform surfaces those don't:
   - a bare ``org:NAME`` / ``user:NAME`` (no other terms) → that owner's NEWEST repos
     (the "what did they just publish" activity-tracking intent; also what the
     watchtower polls).
-  - anything else → code + issues/PR + discussions, fetched SERIALLY (GitHub asks
-    clients to avoid concurrent requests — secondary rate limits) and round-robin
+  - anything else → code + issues/PR + discussions, fetched at once and round-robin
     merged so the result is a mix, capped at ``limit``.
 
 GitHub search qualifiers (``org:`` ``repo:`` ``language:`` ``path:`` ``is:`` ``label:``
@@ -38,15 +37,17 @@ serially through ``_github``; search hits keep the short 500-character body (``_
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from itertools import zip_longest
 from typing import Optional
 from urllib.parse import urlparse
 
 import anyio
 
-from omniseek.core import _github, cache, diag, fetcher, http
+from omniseek.core import _github, _guard, cache, diag, fetcher, http
 from omniseek.core.fetcher import register_adapter
 from omniseek.core.normalize import Document, mk_signal, to_utc
 from omniseek.core.sources._base import SourceBase
@@ -55,6 +56,9 @@ logger = logging.getLogger(__name__)
 
 GRAPHQL = "https://api.github.com/graphql"  # the REST host lives in _github (BASE); GraphQL is here
 TIMEOUT = 20
+# The largest page GitHub gives, REST (per_page) and GraphQL (first) alike: 100 (docs.github.com, read 2026-12-01).
+PAGE_MAX = 100
+CUT_TTL = 60  # an answer without one of its surfaces
 CACHE_TTL = 10800  # 3 h — the watchtower polls github 6-hourly; a 30-min TTL always-missed the cache
                    # so every poll re-fired the full multi-surface fan-out. 3h < the
                    # 6h poll cadence keeps each poll fresh while killing the inter-poll re-fires.
@@ -158,9 +162,7 @@ class GitHubAdapter(SourceBase):
           • the REST egress (issues / code / owner-repos) → ``await _github.aget_json`` (its byte-faithful
             async twin: SAME breaker / Search-limit pacer / concurrency cap / token auth);
           • the GraphQL discussions egress → ``await http.apost_json`` (async twin of http.post_json).
-        The multi-surface fan-out stays SERIAL (awaited one-by-one, NOT ``asyncio.gather``'d) — GitHub
-        triggers secondary rate limits on concurrent client requests, exactly why the sync
-        ``_multi_surface`` is serial on purpose. The pure-CPU parse/map/merge (``_issue_to_doc`` / the
+        The pure-CPU parse/map/merge (``_issue_to_doc`` / the
         inline code+discussion+repo maps / the round-robin ``zip_longest``) stays ON the loop,
         byte-identical to ``search``. SAME cache KEY as ``search`` (async and sync share the cache).
         The ``tree:`` branch is a separate file-tree egress path (not the primary code/issues/discussions
@@ -170,6 +172,7 @@ class GitHubAdapter(SourceBase):
         if not q:
             return []
         key = cache.make_key("github", "search", q, limit)
+        cut: list[str] = []  # the surfaces that were not back before the caller's deadline
 
         async def _aget() -> Optional[list[Document]]:
             tm = _TREE_RE.match(q)
@@ -182,11 +185,12 @@ class GitHubAdapter(SourceBase):
             elif (m := _OWNER_ONLY_RE.match(q)):
                 docs = await self._aowner_recent_repos(m.group(1), m.group(2), limit)
             else:
-                docs = await self._amulti_surface(q, limit)
+                docs = await self._amulti_surface(q, limit, cut)
 
             return docs
 
-        return await self._acached(key, CACHE_TTL, _aget, empty_ttl=300)
+        # Without one of its surfaces the answer is kept only for the next moment.
+        return await self._acached(key, lambda docs: CUT_TTL if cut else CACHE_TTL, _aget, empty_ttl=300)
 
     async def afetch_url(self, url: str) -> Optional[Document]:
         p = urlparse(url)
@@ -218,12 +222,39 @@ class GitHubAdapter(SourceBase):
         # GitHub-backed sources, token-authenticated, 60s-cached) instead of an own probe.
         return await _github.ahealth()
 
-    async def _amulti_surface(self, q: str, limit: int) -> list[Document]:
-        # SERIAL on purpose — GitHub triggers secondary rate limits on concurrency, so these are
-        # AWAITED one-by-one (never asyncio.gather'd), mirroring sync _multi_surface exactly.
-        issues = await self._asearch_issues(q, limit)
-        discussions = await self._asearch_discussions(q, limit)
-        code = await self._asearch_code(q, limit)
+    async def _amulti_surface(self, q: str, limit: int, cut: list) -> list[Document]:
+        # One after another, as GitHub's best-practice page asks ("Avoid concurrent requests", docs.github.com,
+        # read 2026-12-02): what a platform asks of its callers is kept. From
+        # 12-02 02:36 to the next release the three ran at once. Issues, then discussions, then code search:
+        # code takes GitHub about 9.4 s for a query it has not just answered, so it runs only inside the first half
+        # of the caller's time, and a broad sweep goes without it; a named search has all three. A surface not back
+        # in its time (``cut``) or that raised leaves the others.
+        until, start = _guard.current_deadline(), time.monotonic()
+
+        def left(share: float) -> Optional[float]:
+            return None if until is None else start + share * (until - start) - time.monotonic()
+        runs = (("issues", self._asearch_issues, 0.95), ("discussions", self._asearch_discussions, 0.95),
+                ("code", self._asearch_code, 0.5))
+        got: dict = {}
+        raised: list = []
+        for name, run, share in runs:
+            got[name] = []
+            budget = left(share)
+            if budget is not None and budget <= 0:
+                cut.append(name)
+                diag.note(f"github.{name}", body="not asked: the caller's time was used up")
+                continue
+            try:
+                got[name] = await asyncio.wait_for(run(q, limit), timeout=budget)
+            except asyncio.TimeoutError:
+                cut.append(name)
+                diag.note(f"github.{name}", body="not back before the caller's deadline")
+            except Exception as exc:  # noqa: BLE001  one surface failing leaves the others
+                raised.append(exc)
+                diag.note(f"github.{name}", exc=exc)
+        if len(raised) == len(runs):
+            raise raised[0]
+        issues, discussions, code = got["issues"], got["discussions"], got["code"]
         merged: list[Document] = []
         for triple in zip_longest(issues, discussions, code):
             for d in triple:
@@ -238,7 +269,7 @@ class GitHubAdapter(SourceBase):
             return []
         data = await _github.aget_json(
             "/search/code",
-            params={"q": q, "per_page": min(max(limit, 1), 50)},
+            params={"q": q, "per_page": min(max(limit, 1), PAGE_MAX)},
             headers={"Accept": "application/vnd.github.text-match+json"},
             timeout=TIMEOUT,
         )
@@ -270,7 +301,7 @@ class GitHubAdapter(SourceBase):
         # await _github.aget_json); mapping via the SAME pure _issue_to_doc, on the loop.
         data = await _github.aget_json(
             "/search/issues",
-            params={"q": q, "per_page": min(max(limit, 1), 50),
+            params={"q": q, "per_page": min(max(limit, 1), PAGE_MAX),
                     "sort": "updated", "order": "desc"},
             timeout=TIMEOUT,
         )
@@ -290,7 +321,7 @@ class GitHubAdapter(SourceBase):
         )
         data = await http.apost_json(
             GRAPHQL,
-            json={"query": gql, "variables": {"q": q, "n": min(max(limit, 1), 25)}},
+            json={"query": gql, "variables": {"q": q, "n": min(max(limit, 1), PAGE_MAX)}},
             headers=self._headers(), timeout=TIMEOUT,
         )
         if not data:
@@ -307,7 +338,7 @@ class GitHubAdapter(SourceBase):
                 source_id=f"discussion:{n.get('url')}",
                 url=n.get("url") or "",
                 title=n.get("title") or "(discussion)",
-                content=(n.get("bodyText") or "")[:500],
+                content=n.get("bodyText") or "",
                 author=(n.get("author") or {}).get("login"),
                 date=to_utc(n.get("createdAt")),
                 tags=_clean_tags("discussion", repo, cat),
@@ -322,12 +353,12 @@ class GitHubAdapter(SourceBase):
         if kind == "org":
             path = f"/orgs/{name}/repos"
             params = {"sort": "created", "direction": "desc",
-                      "type": "public", "per_page": min(max(limit, 1), 50)}
+                      "type": "public", "per_page": min(max(limit, 1), PAGE_MAX)}
             date_field = "created_at"
         else:
             path = f"/users/{name}/repos"
             params = {"sort": "created", "direction": "desc",
-                      "per_page": min(max(limit, 1), 50)}
+                      "per_page": min(max(limit, 1), PAGE_MAX)}
             date_field = "created_at"
         data = await _github.aget_json(path, params=params, timeout=TIMEOUT)
         if not data or not isinstance(data, list):
@@ -492,7 +523,7 @@ class GitHubAdapter(SourceBase):
             source_id=f"{'pr' if is_pr else 'issue'}:{it.get('id')}",
             url=it.get("html_url") or "",
             title=it.get("title") or "(untitled)",
-            content=(it.get("body") or "")[:500],
+            content=it.get("body") or "",
             author=(it.get("user") or {}).get("login"),
             date=to_utc(it.get("created_at")),
             signals=mk_signal("comments", it.get("comments") or 0,
@@ -539,7 +570,7 @@ class GitHubAdapter(SourceBase):
             source_id=f"discussion:{d.get('url')}",
             url=d.get("url") or "",
             title=d.get("title") or "(discussion)",
-            content=(d.get("bodyText") or "")[:500],
+            content=d.get("bodyText") or "",
             author=(d.get("author") or {}).get("login"),
             date=to_utc(d.get("createdAt")),
             tags=_clean_tags("discussion", full, cat),

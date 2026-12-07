@@ -36,7 +36,7 @@ from urllib.parse import urlparse
 import anyio
 
 from omniseek.core import cache, http, portal, upstreams
-from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
+from omniseek.core.normalize import Document, author_line, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -146,10 +146,7 @@ class HFDailyPapersAdapter(SourceBase):
 
         # Authors
         authors = paper.get("authors") or []
-        if authors and isinstance(authors[0], dict):
-            author = ", ".join((a.get("name") or "") for a in authors[:5] if a.get("name"))
-        else:
-            author = ", ".join(str(a) for a in authors[:5])
+        author = author_line(a.get("name") if isinstance(a, dict) else a for a in authors)
 
         # Date
         date = None

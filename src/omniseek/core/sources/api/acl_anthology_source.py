@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 import anyio
 
 from omniseek.core import cache, diag, http, portal
-from omniseek.core.normalize import Document, keyword_score_filter
+from omniseek.core.normalize import Document, author_line, keyword_score_filter
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -114,8 +114,8 @@ class ACLAnthologyAdapter(SourceBase):
                        if anth_id and not anth_id.startswith("http") else anth_id)
                 papers.append({
                     "title": title,
-                    "authors": authors[:8],
-                    "abstract": _text(p.find("abstract"))[:1200],
+                    "authors": authors,
+                    "abstract": _text(p.find("abstract")),
                     "url": url,
                     "volume": vol_id,
                     "year": year,
@@ -175,7 +175,7 @@ class ACLAnthologyAdapter(SourceBase):
             url=p["url"],
             title=p["title"],
             content=content,
-            author=", ".join(p["authors"][:4]) or None,
+            author=author_line(p["authors"]),
             date=date,
             tags=[coll, p["volume"], "paper"],
             metadata={"collection": coll, "volume": p["volume"], "anthology_id": p["id"]},

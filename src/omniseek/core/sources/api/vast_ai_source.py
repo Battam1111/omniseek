@@ -13,9 +13,10 @@ key, this READ endpoint does not):
   -> {"offers": [{id, gpu_name, num_gpus, gpu_ram, dph_total, min_bid, dlperf,
        dlperf_per_dphtotal, geolocation, reliability2, rentable, ...}, ...]}
 The ``q`` param is a JSON filter object ({field:{op:value}} + an order array), so this is a
-coded adapter. Query convention: pass an EXACT vast canonical GPU label to filter
-("RTX 4090", "H100 SXM", "A100 PCIE"; note "RTX_4090" returns empty); a bare query lists the
-cheapest offers across all GPUs. Offers are ranked cheapest-first (dph_total asc).
+coded adapter. The filter takes whole labels only ("RTX 4090", "H100 SXM"; "H100" alone matches nothing),
+so a query is sent as every label it can be the model part of (_labels: H100 asks H100 SXM, H100 PCIE,
+H100 NVL ...); a bare query lists the cheapest offers across all GPUs. Offers are ranked cheapest-first
+(dph_total asc).
 
 Offers are ephemeral marketplace rows, so the canonical url is the marketplace itself; the
 value is the structured price/perf in each doc. explicit_only: a named compute-price drill.
@@ -34,16 +35,24 @@ from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 API_URL = "https://console.vast.ai/api/v0/bundles"
 MARKET_URL = "https://cloud.vast.ai/"
-# vast canonical GPU labels are like "RTX 4090" (space, not underscore); a query that is plainly
-# a GPU model is sent as an exact gpu_name filter.
+# vast canonical GPU labels are like "RTX 4090" (space, not underscore), with a family in front and a form
+# factor behind the model.
+_FAMILY = ("", "RTX ", "GTX ", "Tesla ", "Instinct ", "RTX PRO ", "Quadro ")
+_FORM = ("", " SXM", " SXM4", " SXM5", " PCIE", " NVL", "S", "X", " Ti", " D", " Ada", "Ada", "S Ti")
+
+
+def _labels(query: str) -> list[str]:
+    """Every label the query can name: as written, and as the model part of a label. Pure."""
+    q = " ".join((query or "").replace("_", " ").split())
+    return list(dict.fromkeys(f + b + x for b in (q, q.upper()) for f in _FAMILY for x in _FORM)) if q else []
 
 
 class VastAIAdapter(BaseScrapeAdapter):
     name = "vast_ai"
     needs_credentials = False
     description = ("Vast.ai: LIVE GPU rental marketplace: per-offer on-demand + spot ($/hr), "
-                   "perf-per-dollar, GPU RAM, location, reliability; name it with an EXACT GPU "
-                   "label ('RTX 4090', 'H100 SXM') to price a model, or bare to list the cheapest "
+                   "perf-per-dollar, GPU RAM, location, reliability; name it with a GPU model "
+                   "('H100', 'RTX 4090', 'H100 SXM') to price it, or bare to list the cheapest "
                    "offers. STRUCTURE, keyless; the live compute-cost order book gpu_pricing's "
                    "static rates lack.")
     cache_ttl = 1800  # 30m: spot prices move, but not by the second
@@ -61,7 +70,7 @@ class VastAIAdapter(BaseScrapeAdapter):
         # timeout); only the shared-http egress swaps to its async twin.
         flt: dict[str, Any] = {"order": [["dph_total", "asc"]]}
         if query and query.strip():
-            flt["gpu_name"] = {"eq": query.strip()}
+            flt["gpu_name"] = {"in": _labels(query)}
         return await http.aget_json(API_URL, params={"q": _json.dumps(flt)}, timeout=20)
 
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:

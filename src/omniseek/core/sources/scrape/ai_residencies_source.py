@@ -453,7 +453,7 @@ async def _afetch_static(row: dict) -> list[ResidencyPosition]:
     if status == "unknown" and row.get("default_status"):
         status = row["default_status"]
     return [_row_common(row, title=row["title"], url=row["url"], status=status,
-                        summary=body_text[:500], location=row.get("location"),
+                        summary=body_text, location=row.get("location"),
                         deadline=_extract_deadline_from_text(body_text),
                         raw={"url": row["url"], "page_text": body_text})]
 

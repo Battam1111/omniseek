@@ -44,7 +44,7 @@ from omniseek.core.sources.walled._cdp import cdp_call, cdp_health, content_with
 
 logger = logging.getLogger(__name__)
 
-_MAX_CHARS = 200_000
+_MAX_CHARS = 1_000_000  # as web_fallback._MAX_CHARS
 # Domains claimed for full-text CDP fetch (each verified to render for a real browser). A host is
 # claimed only when it IS one of these or a subdomain of one. The old substring test let "x.com"
 # match www.vox.com / www.netflix.com / www.dropbox.com / www.fedex.com and "99.co" match

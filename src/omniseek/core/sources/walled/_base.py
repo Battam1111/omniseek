@@ -367,7 +367,7 @@ class BaseCDPAdapter(SourceBase):
         from omniseek.core import login_log
         html = raw[0] if isinstance(raw, tuple) else raw
         marks = [m for m in self.logged_out_markers if isinstance(html, str) and m in html]
-        login_log.record(self.name, verdict, by="adapter", path="search", logged_out_marks=marks, **seen)
+        login_log.record(self.name, verdict, by="adapter", path="search", logged_out_marks=marks, marks=seen)
 
     @staticmethod
     def _rank(docs: list[Document], query: str) -> list[Document]:

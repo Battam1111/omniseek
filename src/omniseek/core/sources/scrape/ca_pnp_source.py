@@ -9,8 +9,9 @@ monitor or query by stream/score.
 Why: the PNPs (esp. their graduate/PhD + tech streams) are a primary Canada PR route alongside
 federal Express Entry, and the score-cutoff history is decision-critical. NOT the federal system —
 keep these SEPARATE from ``ircc_ee_rounds`` (federal CRS): Ontario uses its own OINP score, BC uses
-SIRS (0-200), Alberta its own. explicit_only: named via omniseek_search 单源钻取 after routing to the immigration
-domain (slower HTML scrapes, not the broad sweep).
+SIRS (0-200), Alberta its own. All four are plain HTML scrapes and join the broad sweep (MPNP's JS
+interstitial of 2026-07 is gone: 2026-12-02 the plain GET with the base's Accept header answers the 240 KB
+page with its 10 draw cards). One fetch per page serves every query (query_independent).
 
 Structures verified live 2026-06-22:
   * OINP  — 35 tables, header ['Date issued','Number of invitations issued','Date profiles created',
@@ -83,6 +84,7 @@ class _CaPnpBase(BaseScrapeAdapter, register=False):
     """Shared knobs for the three PNP draw scrapers (each subclass overrides _to_documents)."""
     needs_credentials = False
     cache_ttl = 21600  # 6h: draws land roughly weekly
+    query_independent = True
     rank = True         # BM25-filter the parsed draws by the agent's query (stream/score/region)
     fetch_html = True   # _raw_fetch returns the page TEXT (see scrape/_base) for our table parse
     kind = "stream"
@@ -103,7 +105,6 @@ class OinpInvitationsAdapter(_CaPnpBase):
         "省提名, 用 OINP 自有分数, 别与联邦 EE (ircc_ee_rounds, CRS) 混. 博士/硕士 stream 2026-05-30 "
         "改版后已停, 旧行为历史参考; 页面继续发新 stream 抽签, 故仍是活的 monitor. 命名钻取 (omniseek_search 单源 raw)."
     )
-    explicit_only = "OINP 安省提名抽签历史 (HTML 抓取, 命名钻取 (omniseek_search 单源 raw)); 省提名非联邦 EE"
     search_url = "https://www.ontario.ca/page/ontario-immigrant-nominee-program-oinp-invitations-apply"
     url_host = "ontario.ca"
 
@@ -142,7 +143,6 @@ class BcpnpInvitationsAdapter(_CaPnpBase):
         "Entrepreneur Immigration 的逐次抽签, 外加 registration pool 的 SIRS 分数分布快照. BC 用 SIRS "
         "(0-200 注册分), 不是联邦 CRS, 别混. 分数/人数可能是 'N/A' 或 '<5' 字符串. 命名钻取 (omniseek_search 单源 raw)."
     )
-    explicit_only = "BCPNP BC 省提名抽签 + SIRS 分布 (HTML 抓取, 命名钻取 (omniseek_search 单源 raw)); SIRS 非联邦 CRS"
     search_url = "https://www.welcomebc.ca/immigrate-to-b-c/about-the-bc-provincial-nominee-program/invitations-to-apply"
     url_host = "welcomebc.ca"
 
@@ -205,7 +205,6 @@ class AaipDrawsAdapter(_CaPnpBase):
         "Dedicated Health Care / Alberta Express Entry 各 priority sector 等) + 最低分 + 邀请数. "
         "省提名自有分, 非联邦 CRS. 命名钻取 (omniseek_search 单源 raw)."
     )
-    explicit_only = "AAIP 阿省提名抽签历史 (HTML 抓取, 命名钻取 (omniseek_search 单源 raw)); 省提名非联邦 EE"
     search_url = "https://www.alberta.ca/aaip-processing-information"
     url_host = "alberta.ca"
 
@@ -256,40 +255,10 @@ class MpnpDrawsAdapter(_CaPnpBase):
         "抽签号 + 日期 + stream (Skilled Worker in Manitoba / Skilled Worker Overseas / 职业定向 occupation-specific / "
         "战略招募 strategic recruitment) + 发出的 Letters of Advice to Apply (LAA) 总数与按招募渠道 (Employer Services / "
         "Francophone / Regional / Ethnocultural / TPP) 的细分, 以及其中声明持有效 Express Entry profile 的人数. "
-        "曼省 EOI 用自有排序分, 非联邦 CRS; 2022 NOC-2021 改版后不再公布单一分数线, 故本源采当前模型实报的 LAA 结构. "
-        "命名钻取 (omniseek_search 单源 raw)."
+        "曼省 EOI 用自有排序分, 非联邦 CRS; 2022 NOC-2021 改版后不再公布单一分数线, 故本源采当前模型实报的 LAA 结构."
     )
-    explicit_only = "MPNP 曼省提名 EOI 抽签历史 (HTML 抓取, 命名钻取 (omniseek_search 单源 raw)); 省提名非联邦 EE"
     search_url = "https://immigratemanitoba.com/draws/"
     url_host = "immigratemanitoba.com"
-
-    def _raw_fetch(self, query: str, limit: int) -> Optional[str]:
-        """Rendered /draws/ HTML via the shared CDP browser — the contingency this adapter always
-        documented, now the live path (2026-07-25).
-
-        The WordPress front went behind a JS interstitial ("One moment, please..." + a self-reload
-        after ~5s). Measured, in order: a bare GET -> 415; +browser UA -> still 415; +Accept -> 200
-        but ~11.9KB of pure challenge shell; a 3-hit cookie-jar retry -> same shell, no cookie ever
-        set; curl_cffi Chrome-TLS -> 0 bytes. So no header or fingerprint tier reaches the archive:
-        it needs a browser that RUNS the challenge. CDP returns the real page (~240KB, 10 article
-        cards, draws #271-275 verified), handed to _to_documents UNCHANGED. Same pattern as
-        ircc_ee_rounds. explicit_only already keeps this off the broad fan-out, so the serialized
-        CDP cost is paid only by a named drill."""
-        from omniseek.core.sources.walled._cdp import cdp_call
-
-        def _nav(page):
-            page.wait_for_load_state("domcontentloaded", timeout=30000)
-            try:  # the interstitial reloads itself into the archive; wait for a real post card
-                page.wait_for_selector("article", timeout=20000)
-            except Exception:  # noqa: BLE001 — no card: fall through, _to_documents then yields []
-                page.wait_for_timeout(6000)
-            return page.content()
-
-        try:
-            return cdp_call(_nav, initial_url=self.search_url, timeout=75)
-        except Exception as exc:  # noqa: BLE001 — failure → None → [] (the adapter contract)
-            logger.warning("%s: CDP fetch failed: %s", self.name, exc)
-            return None
 
     def _to_documents(self, raw, query, limit) -> list[Document]:
         soup = BeautifulSoup(self._html(raw) or "", "lxml")

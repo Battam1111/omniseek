@@ -38,7 +38,7 @@ _ID_RE = re.compile(r"^(?:\d{4}\.\d{4,5}|[a-z][a-z\-]*(?:\.[A-Z]{2})?/\d{7})(?:v
 # One download's own timeout. A PDF and then the html of the same id fit the adapter's fetch_timeout.
 DOWNLOAD_TIMEOUT_S = 40
 # Same cap as an extracted PDF (pdf_source._MAX_CHARS), so the two formats of one paper are alike.
-MAX_CHARS = 250_000
+MAX_CHARS = 1_000_000
 
 
 def parse(url: str) -> Optional[tuple[str, str]]:

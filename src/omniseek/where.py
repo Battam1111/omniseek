@@ -11,9 +11,10 @@ Without a table (the public build), each function falls back to the default writ
 
 Each location is computed from the HOME of the calling process at CALL time (``Path.home()``), never
 frozen at import: a process started with another HOME (a rehearsal home, a test's temporary home)
-gets locations under that home. No environment switch moves a location and there is no fallback to an
-earlier layout: a location is where this module says, or nowhere. (The one switch here, REHEARSAL_ENV,
-moves nothing: it only marks a process as not the live eye.)
+gets locations under that home. No environment switch of OmniSeek's own moves a location and there is no
+fallback to an earlier layout: a location is where this module says, or nowhere. (REHEARSAL_ENV moves
+nothing: it only marks a process as not the live eye. relay_device_key follows the relay watcher's own
+switch, so OmniSeek and the watcher always name the same key file.)
 
 Comments and messages across the package name these locations by the function, in angle brackets:
 ``<root>``, ``<state>``, ``<logs>``, ``<debug>``, ``<models>``, ``<credentials>``, ``<doc-inbox>``.
@@ -255,10 +256,27 @@ def services_table() -> Optional[Path]:
     return None  # the public build ships no resident-task table
 
 
+RELAY_WATCH_HOME_ENV = "RELAY_WATCH_HOME"
+
+
+def relay_device_key() -> Optional[Path]:
+    """The relay client device key the shared web-search backend sends with its relay half: the one the relay
+    watcher keeps in its state directory (the watcher's own key_path, the parts table's
+    services ``relay-watch``), read only, never created or rotated here. The watcher's own switch
+    RELAY_WATCH_HOME moves it, so both readers always name the same file (and pointing it at an empty
+    directory is how the relay half is switched off for a test). None when the deployment has no such place
+    (the public build): the relay half is then unconfigured, like an unkeyed Brave."""
+    moved = (os.environ.get(RELAY_WATCH_HOME_ENV) or "").strip()
+    if moved:
+        return Path(moved) / ".secrets" / "device.json"
+    return _at("relay-watch", _none, part="services", child=".secrets/device.json")
+
+
 def egress2_state() -> Optional[Path]:
     """The second exit egress2's state file (its generator writes it on every start): the exit-node sweep
-    (eye.exit_node) reads its test port ``probe``, test group ``probe_group`` and ``control_sock`` there.
-    None when the deployment has no egress2."""
+    (eye.exit_node) reads its test port ``probe``, test group ``probe_group`` and ``control_sock`` there;
+    the airport-down backup route (eye.backup_route) its ``control_sock``, ``group``, ``relay_sg``,
+    ``last_group`` and mixed port ``mixed``. None when the deployment has no egress2."""
     return _at("egress2-state", _none, part="services")
 
 
@@ -364,6 +382,7 @@ NAMES: Dict[str, Callable[[], Optional[Path]]] = {
     "cubox-puller-state": cubox_puller_state,
     "services-table": services_table,
     "egress2-state": egress2_state,
+    "relay-device-key": relay_device_key,
     "proxy-control": proxy_control,
     "launch-agents": launch_agents,
     "icloud-drive": icloud_drive,

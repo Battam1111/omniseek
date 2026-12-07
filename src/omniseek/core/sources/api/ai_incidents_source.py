@@ -16,7 +16,10 @@ DESIGN: OmniSeek's bulk-file pattern (cordis_eu_source.py), with a local index o
     index, then switch to it. A query never touches the network: ``search`` ranks the local index.
   * Whole means: the bytes received equal the Content-Length, they match the size the page lists (to
     its two decimals of MB), and the bzip2 stream decodes to its end (each bzip2 block carries a CRC)
-    with both wanted tables found. Nothing is switched in before all of that holds.
+    with both wanted tables found. Nothing is switched in before all of that holds. A connection that
+    falls under the low-speed limit or breaks is replaced by a new one that resumes with an HTTP Range
+    request (``_adownload``; the limits and their derivation sit beside DOWNLOAD_DEADLINE_S). A failed
+    check makes the job fail, and the scheduler runs it once more the next day (jobs.py retry_after_s).
   * Only the two tables this source serves are read, as streams out of the archive (nothing else is
     unpacked to disk): ``incidents.csv`` and ``reports.csv``. ``submissions`` is never read: the AIID
     terms of use exclude it from the CC BY-SA licence. The terms also exclude the ``text`` column of
@@ -115,27 +118,147 @@ def _get_page(url: str) -> str:
     return r.text
 
 
-def _download(url: str, dest: Path) -> tuple[int, Optional[int]]:
+def _download(url: str, dest: Path) -> tuple[int, Optional[int], list]:
     """Sync entry for a caller on a thread: ``_adownload`` on the event loop (portal.call)."""
     return portal.call(_adownload, url, dest)
 
 
-async def _adownload(url: str, dest: Path) -> tuple[int, Optional[int]]:
-    """Stream ``url`` to ``dest``. Returns (bytes written, Content-Length or None). Stops (raises) as
-    soon as more bytes arrive than the Content-Length announced."""
-    total = 0
-    async with http.adirect_stream("GET", url, timeout=120, headers={"User-Agent": _UA},
-                                   follow_redirects=True) as resp:
-        resp.raise_for_status()
-        cl = resp.headers.get("content-length")
-        expect = int(cl) if cl and cl.isdigit() else None
-        async with await anyio.open_file(dest, "wb") as f:
-            async for chunk in resp.aiter_bytes(1 << 20):
-                total += len(chunk)
-                if expect is not None and total > expect:
-                    raise RuntimeError(f"received more than the announced {expect} bytes")
-                await f.write(chunk)
-    return total, expect
+# The download's low-speed limit and retries (curl's CURLOPT_LOW_SPEED_LIMIT / LOW_SPEED_TIME, plus a resume
+# with an HTTP Range request, RFC 9110 sections 14.2 and 13.1.5 If-Range). All provisional. On 2026-11-23 the
+# download slowed to about 30 KB/s (27 MB of 122 MB in the 900 s budget: 26 chunks of 1 MiB, the last one
+# written 8 s before the kill), so bytes kept coming and a timeout on "no bytes at all" would never have
+# fired; the week before the same download took 3 s, and 30 to 100 s under load on 2026-10-20.
+# On 2026-11-30 every connection ran at about 220 KB/s (6.6 MB per 30 s): the fixed floor of 8 MB per 30 s
+# dropped each one, and the cap of four connections gave up after 239 s with 52.8 MB of 124.1 MB on disk,
+# although every connection had moved the download forward and 361 s of the deadline were left.
+#   DOWNLOAD_DEADLINE_S: the job's budget (jobs.py, aiid-snapshot budget_s=1500, the scheduler's ceiling
+#     _MAX_JOB_BUDGET_S) minus 300 s for the page, the bzip2 pass and the index (measured 7.4 s on 2026-11-16,
+#     up to 100 s under load); past it the download gives up, so the job ends with check.json written instead
+#     of being killed half way. 124.1 MB in 1200 s needs about 103 KB/s; at the 2026-11-30 rate it takes 564 s.
+#   The low-speed check, per LOW_SPEED_WINDOW_S: a connection is dropped and the download resumed from the
+#     bytes already on disk on a new connection only when its rate over the window is below the rate that
+#     would still finish the remaining bytes inside the deadline (remaining bytes / remaining seconds); a
+#     connection on course keeps going however slow it is. Without an announced size the floor is
+#     LOW_SPEED_BYTES per window (122 MB / 600 s = 203 KB/s, x 1.3 = 8 MB per 30 s). No byte for a whole
+#     window (the read timeout) also drops the connection.
+#   STALL_LIMIT and RETRY_PAUSE_S: the download gives up after STALL_LIMIT connections in a row that brought
+#     no byte, pausing 5, 15, 30 s between them; a connection that brought bytes resets the count and the
+#     pause, so a download that keeps moving forward keeps resuming until it is whole or the deadline is hit.
+# Calibrate from check.json: every run records download_tries (per connection: first byte, bytes got, seconds,
+# how it ended); after a few weeks set the deadline from the slowest run that still finished.
+DOWNLOAD_DEADLINE_S = 1200
+LOW_SPEED_WINDOW_S = 30
+LOW_SPEED_BYTES = 8_000_000
+STALL_LIMIT = 4
+RETRY_PAUSE_S = (5, 15, 30)
+_CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$")
+
+
+class _TooSlow(Exception):
+    """A connection that fell under the low-speed limit; the download resumes on a new one."""
+
+
+class DownloadFailed(RuntimeError):
+    """The download gave up; ``tries`` is the per-connection record for check.json."""
+
+    def __init__(self, msg: str, tries: list) -> None:
+        super().__init__(msg)
+        self.tries = tries
+
+
+def _validator(headers: Any) -> Optional[str]:
+    """The If-Range value for a resume: a strong ETag, else Last-Modified (If-Range takes no weak ETag)."""
+    etag = headers.get("etag")
+    if etag and not etag.startswith("W/"):
+        return etag
+    return headers.get("last-modified")
+
+
+def _window_floor(size: Optional[int], have: int, left_s: float, window_s: float, min_bytes: int) -> float:
+    """Bytes one window must bring for the download to stay on course: the rest of the announced size spread
+    over the time left (at least one window), or ``min_bytes`` when no size was announced."""
+    if size is None:
+        return min_bytes
+    return (size - have) * window_s / max(left_s, window_s)
+
+
+async def _adownload(url: str, dest: Path, *, stall_limit: int = STALL_LIMIT,
+                     window_s: float = LOW_SPEED_WINDOW_S, min_bytes: int = LOW_SPEED_BYTES,
+                     deadline_s: float = DOWNLOAD_DEADLINE_S, pauses: tuple = RETRY_PAUSE_S,
+                     clock: Callable[[], float] = time.monotonic) -> tuple[int, Optional[int], list]:
+    """Stream ``url`` to ``dest``, resuming with a Range request after a connection that broke or fell behind
+    the rate the remaining bytes need. Returns (bytes on disk, the full size the server announced or None,
+    tries). Raises DownloadFailed when ``stall_limit`` connections in a row bring no byte or the deadline runs
+    out, and at once when more bytes arrive than the announced size."""
+    import httpx
+
+    started = clock()
+    have, size, validator = 0, None, None
+    tries: list = []
+    stalls = 0
+    while True:
+        t0, got, end = clock(), 0, "ended"
+        headers = {"User-Agent": _UA}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+            if validator:
+                headers["If-Range"] = validator
+        try:
+            async with http.adirect_stream("GET", url, headers=headers, follow_redirects=True,
+                                           timeout=httpx.Timeout(60, read=window_s)) as resp:
+                resp.raise_for_status()
+                if have and resp.status_code == 206:
+                    m = _CONTENT_RANGE_RE.match(resp.headers.get("content-range", ""))
+                    if not m or int(m.group(1)) != have:
+                        raise DownloadFailed(f"asked for bytes from {have}, the server sent "
+                                             f"{resp.headers.get('content-range')!r}", tries)
+                    if m.group(3) != "*":
+                        size = int(m.group(3))
+                    mode = "ab"
+                else:
+                    # the first request, or a server that ignored the Range or whose file changed (If-Range)
+                    have, mode, validator = 0, "wb", _validator(resp.headers)
+                    cl = resp.headers.get("content-length")
+                    size = int(cl) if cl and cl.isdigit() else None
+                async with await anyio.open_file(dest, mode) as f:
+                    w_start, w_bytes = clock(), 0
+                    async for chunk in resp.aiter_bytes(1 << 16):
+                        if size is not None and have + len(chunk) > size:
+                            raise DownloadFailed(f"received more than the announced {size} bytes", tries)
+                        await f.write(chunk)
+                        have += len(chunk)
+                        got += len(chunk)
+                        w_bytes += len(chunk)
+                        now = clock()
+                        if now - started > deadline_s:
+                            end = "deadline"
+                            raise DownloadFailed(f"not done after {deadline_s:.0f} s: {have} bytes "
+                                                 f"of {size}", tries)
+                        if now - w_start >= window_s:
+                            floor = _window_floor(size, have, deadline_s - (now - started), now - w_start,
+                                                  min_bytes)
+                            if w_bytes < floor:
+                                raise _TooSlow(f"{w_bytes} bytes in {now - w_start:.0f} s, needed "
+                                               f"{floor:.0f} to finish inside the deadline")
+                            w_start, w_bytes = now, 0
+            tries.append({"from": have - got, "got": got, "s": round(clock() - t0, 1), "end": end})
+            return have, size, tries
+        except DownloadFailed:
+            tries.append({"from": have - got, "got": got, "s": round(clock() - t0, 1),
+                          "end": end if end == "deadline" else "refused"})
+            raise
+        except (_TooSlow, httpx.TransportError, httpx.HTTPStatusError) as exc:
+            end = f"{type(exc).__name__}: {str(exc)[:120]}"
+            tries.append({"from": have - got, "got": got, "s": round(clock() - t0, 1), "end": end})
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+                raise DownloadFailed(f"the server refused: {end}", tries) from exc
+            if size is not None and have == size:
+                return have, size, tries   # every byte is here; only the connection's close went wrong
+            stalls = 0 if got else stalls + 1
+            if stalls >= stall_limit or clock() - started > deadline_s:
+                raise DownloadFailed(f"gave up after {len(tries)} connections ({stalls} in a row brought no "
+                                     f"byte), {have} bytes of {size}: {end}", tries) from exc
+            await anyio.sleep(pauses[min(max(stalls - 1, 0), len(pauses) - 1)])
 
 
 def check_whole(snap: dict, received: int, content_length: Optional[int]) -> str:
@@ -315,11 +438,12 @@ def _remove_own(path: Path) -> None:
 
 
 def refresh(root: Optional[Path] = None, *, get_page: Callable[[str], str] = _get_page,
-            download: Callable[[str, Path], tuple[int, Optional[int]]] = _download,
+            download: Callable[[str, Path], tuple] = _download,
             now: Optional[float] = None) -> dict:
     """The weekly check. Returns a summary (also written to <root>/check.json): outcome is one of
     unchanged | installed | failed. Never raises for an upstream or archive problem: a failure keeps
-    the snapshot in use, and health_check calls it stale once it is STALE_AFTER_DAYS old."""
+    the snapshot in use, and health_check calls it stale once it is STALE_AFTER_DAYS old.
+    ``download`` returns (bytes, announced size or None) or that plus the per-connection tries."""
     root = root or data_root()
     root.mkdir(parents=True, exist_ok=True)
     started = time.time() if now is None else now
@@ -341,7 +465,10 @@ def refresh(root: Optional[Path] = None, *, get_page: Callable[[str], str] = _ge
             return summary
         archive = root / f"download-{latest['stamp']}.tar.bz2"
         t0 = time.monotonic()
-        received, clen = download(latest["url"], archive)
+        got = download(latest["url"], archive)
+        received, clen = got[0], got[1]
+        if len(got) > 2:
+            summary["download_tries"] = got[2]
         t_download = time.monotonic() - t0
         bad = check_whole(latest, received, clen)
         if bad:
@@ -384,6 +511,8 @@ def refresh(root: Optional[Path] = None, *, get_page: Callable[[str], str] = _ge
         return summary
     except Exception as exc:  # noqa: BLE001 -- recorded, the snapshot in use stays
         summary["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+        if isinstance(exc, DownloadFailed):
+            summary["download_tries"] = exc.tries
         logger.warning("ai_incidents: weekly snapshot check failed: %s", summary["error"])
         diag.note("ai_incidents.refresh", url=SNAPSHOT_PAGE, exc=exc)
         return summary
@@ -454,12 +583,6 @@ class AIIncidentsAdapter(SourceBase):
         "(deepfake, chatbot, autonomous vehicle, facial recognition, biased hiring) -> each with the "
         "alleged developer + deployer, harmed parties, date, and the report links to drill into. "
         "STRUCTURE, keyless, CC BY-SA 4.0. AI 事故库: 真实世界 AI 伤害事件账本 (每周快照, 本地查)")
-    explicit_only = (
-        "ai_incidents: named drill only. MEASURED 2026-07-25 over 1986 recorded searches (then on the "
-        "GraphQL API): timed out 760 times and reached the ranked top-k ZERO times; its domain "
-        "(AI-incident registry) sits outside the queries this eye actually serves. Since 2026-10-20 it "
-        "reads a local weekly snapshot (no network per query); whether to rejoin the broad sweep is "
-        "open. excluded_relevant still recommends it when a query genuinely matches.")
 
     def __init__(self, root: Optional[Path] = None) -> None:
         self._root = root

@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from omniseek.core import auth, http
+from omniseek.core import auth, http, paging
 from omniseek.core.normalize import Document, jsonsafe, to_utc
 from omniseek.core.sources.api._base import BaseAPIAdapter
 from omniseek import where
@@ -44,6 +44,10 @@ API = "https://api.company-information.service.gov.uk"
 # The human-browsable front end (find-and-update) mirrors the API by CRN, so a doc's url is a
 # real page a person / a vision agent can open, not the JSON endpoint.
 WEB = "https://find-and-update.company-information.service.gov.uk"
+# items_per_page 1 to 100 on company search, officers and PSC lists, start_index (0-based) pages on;
+# name search reaches start_index 900 (https://developer-specs.company-information.service.gov.uk/
+# companies-house-public-data-api/reference, each list operation's items_per_page / start_index).
+_PAGE_MAX = 100
 
 # Drop a credential template on first import (free key from the developer portal).
 auth.register_template(
@@ -101,30 +105,26 @@ class UkCompaniesHouseAdapter(BaseAPIAdapter):
         return "search", q
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[list]:
-        """Async ``_raw_fetch``: BYTE-FAITHFUL mirror — same verb routing, same clamp, same
-        endpoints / params, same kind+CRN record tagging, same None/[] contract. ONLY the shared-http
-        egress is mirrored (self._get -> await self._aget, i.e. http.get_json -> await http.aget_json);
-        control flow is unchanged (exactly one keyed GET per branch, as in the sync path)."""
+        """The keyed GET for the routed verb (company search, officers, PSC), paged with
+        ``start_index``; each record tagged with its kind (and CRN), [] / None as before."""
         verb, arg = self._route(query)
-        n = max(1, min(int(limit), 50))
-        if verb == "officers":
-            if not arg:
-                return []
-            data = await self._aget(f"/company/{arg}/officers", {"items_per_page": n})
-            items = (data or {}).get("items") or []
-            return [{"_ch": "officer", "_crn": arg, **it} for it in items if isinstance(it, dict)]
-        if verb == "psc":
-            if not arg:
-                return []
-            data = await self._aget(f"/company/{arg}/persons-with-significant-control", {"items_per_page": n})
-            items = (data or {}).get("items") or []
-            return [{"_ch": "psc", "_crn": arg, **it} for it in items if isinstance(it, dict)]
-        # default: company name search
         if not arg:
             return []
-        data = await self._aget("/search/companies", {"q": arg, "items_per_page": n})
-        items = (data or {}).get("items") or []
-        return [{"_ch": "company", **it} for it in items if isinstance(it, dict)]
+        if verb == "officers":
+            path, params, tag = f"/company/{arg}/officers", {}, {"_ch": "officer", "_crn": arg}
+        elif verb == "psc":
+            path, params, tag = (f"/company/{arg}/persons-with-significant-control", {},
+                                 {"_ch": "psc", "_crn": arg})
+        else:  # default: company name search
+            path, params, tag = "/search/companies", {"q": arg}, {"_ch": "company"}
+
+        async def _page(index: int, n: int) -> Optional[list]:
+            data = await self._aget(path, {**params, "items_per_page": n, "start_index": index * n})
+            if data is None and index:
+                return None
+            items = (data or {}).get("items") or []
+            return [{**tag, **it} for it in items if isinstance(it, dict)]
+        return await paging.anumbered(_page, limit, _PAGE_MAX, label=self.name)
 
     def _to_document(self, raw: Any) -> Optional[Document]:
         if not isinstance(raw, dict):

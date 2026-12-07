@@ -29,7 +29,7 @@ from urllib.parse import urlparse
 import anyio
 
 from omniseek import redact as _redact
-from omniseek.core import _guard, _probe, portal
+from omniseek.core import _guard, _probe, backup_route, portal
 from omniseek.core.normalize import Document
 from omniseek import where
 
@@ -100,6 +100,27 @@ def _paper_sources(names) -> set:
     return out
 
 
+# The sources a default broad sweep does not wait for: each is taken when it is back before the others,
+# and runs on detached (and warms the cache) when it is not. One is paused for _LATE_PAUSE_S when it was
+# still out at the broad deadline, a paper source only when its late answer was a FAILED fetch (an upstream
+# that is down or crawling). Measured 2026-12-02: 162 of 164 sources were back in 3 to 8 s and every sweep
+# lasted to its 11 s for the same one or two, 15 to 17 s when the late one was zenodo (8 to 60 s a request,
+# its own 15 s timeout ended half of them). A pause, not "until it answers": zenodo failed and answered in
+# turn. The length is provisional: a slow upstream costs two sweeps an hour the extra wait.
+_LATE_PAUSE_S = 1800
+_LATE_PAUSED: "dict[str, float]" = {}  # source -> when it is waited for again (monotonic)
+
+
+def _note_paper_late(src: str, until: float, t: "asyncio.Task") -> None:
+    """Done-callback of a late paper source: an answer not worth the wait starts its pause."""
+    ok = False
+    if not t.cancelled() and t.exception() is None and time.monotonic() <= until:
+        docs, caps, _held = t.result()
+        ok = bool(docs) or _fetch_failed(caps) is None
+    if not ok:
+        _LATE_PAUSED[src] = time.monotonic() + _LATE_PAUSE_S
+
+
 def _paper_wait_meta(t0: float, paper_deadline: float, late: list) -> dict:
     """_meta.paper_wait: the paper sources that were still out at the broad deadline, which of them
     answered within the paper budget, and when the wait ended (seconds from the fan-out's start)."""
@@ -167,9 +188,15 @@ def retired_reason(adapter: "SourceAdapter") -> str:
     each re-parsing a 'retired:' prefix off explicit_only. A retire is the STRONGEST exclusion fact:
     it takes precedence over a static explicit_only (see _explicit_only_reason), so retiring an
     already explicit_only source (a walled one, say) stays observable, not masked by the class reason.
+    A source retired in its own declaration (a static ``explicit_only`` that begins with "retired",
+    e.g. sg_immigration in rss_bundles.json) is retired too: the recall ingest skips it and the health
+    sweep probes it only for the alive-again signal, like an overlay retire.
     """
     ov = _explicit_only_overrides().get(adapter.name, "")
-    return ov if ov.lower().startswith("retired") else ""
+    if ov.lower().startswith("retired"):
+        return ov
+    v = getattr(adapter, "explicit_only", False)
+    return v if isinstance(v, str) and v.lower().startswith("retired") else ""
 
 
 def sealed_reason(adapter: "SourceAdapter") -> str:
@@ -495,11 +522,12 @@ def backend_of(name: str) -> str:
 
 _FETCH_ONE_DEADLINE_S = 90.0   # default backstop for a single-source fetch — generous for
                                # slow CDP/reddit/RSS yet bounds a genuinely hung source.
-_FETCH_URL_TIMEOUT_S = 30.0    # default per-adapter cap when probing who-claims-this-URL.
-                                # A genuinely slow adapter (e.g. a CDP source that scrolls a
-                                # full comment thread) may declare a larger budget via a
-                                # ``fetch_timeout`` attribute — the default stays tight so a
-                                # STALLED adapter still can't hang omniseek_add_url.
+_FETCH_URL_TIMEOUT_S = 90.0    # default per-adapter cap when probing who-claims-this-URL.
+                                # 90, was 30: in the week to 12-01, 16 reads were skipped at 30 s,
+                                # 14 of them arxiv reading a PDF. A genuinely slow adapter (e.g. a
+                                # CDP source that scrolls a full comment thread) may declare a larger
+                                # budget via a ``fetch_timeout`` attribute; the default still bounds a
+                                # STALLED adapter so it can't hang omniseek_add_url.
 _FETCH_URL_CLASS_PRIORITY = {
     "fulltext": 0,
     "default": 10,
@@ -635,6 +663,9 @@ class AdapterOutcome:
       ``held``     None, or ``{why, detail, n}`` when one of OmniSeek's gates refused a request of this
                    run or a host breaker was open (``_probe.summarize_held``): the
                    run may have returned fewer documents than the source has.
+      ``upstream`` None, or the run's last failed request as the egress layer recorded it
+                   (``diag.upstream_failure``: status, url without its query string, retry_after, head
+                   of the error text), whether or not the adapter noted anything itself.
     """
     docs: list
     state: str
@@ -643,6 +674,7 @@ class AdapterOutcome:
     reason: str
     captures: list
     held: Optional[dict] = None
+    upstream: Optional[dict] = None
 
 
 async def _aderive_outcome(source: str, query: str, limit: int, fresh: bool,
@@ -709,25 +741,31 @@ async def _aderive_outcome(source: str, query: str, limit: int, fresh: bool,
     state = "completed"
     reason = ""
     raised: Optional[BaseException] = None
-    try:
-        ok, r = await _arun_bounded(_work(), deadline_s)
-        if not ok:
-            # The task is still running (detached; it finishes on its own and warms the cache); its
-            # captures never drained. Report the timeout itself as the evidence and the historical [].
-            logger.warning("fetch_one(%s) exceeded %.0fs deadline, returning []",
-                           source, deadline_s)
-            state = "timed_out"
-            reason = f"exceeded the {deadline_s:.0f}s deadline (source hung or very slow)"
-        else:
-            docs, captures, held = r
-    except Exception as exc:  # noqa: BLE001 (an adapter fault is an OUTCOME here, never a raise)
-        state = "errored"
-        raised = exc
-        captures = getattr(exc, "_eye_diag", []) or []
-        reason = f"{type(exc).__name__}: {exc}"[:300]
+    # Every failure noted in this run, the direct layer's tap-only records included (adirect,
+    # AsyncHopClient: a module driving its own request notes nothing in the trace unless it writes a
+    # note itself), so the drill can say what the upstream answered. The task copies this context.
+    with diag.tap() as heard:
+        try:
+            ok, r = await _arun_bounded(_work(), deadline_s)
+            if not ok:
+                # The task is still running (detached; it finishes on its own and warms the cache); its
+                # captures never drained. Report the timeout itself as the evidence and the historical [].
+                logger.warning("fetch_one(%s) exceeded %.0fs deadline, returning []",
+                               source, deadline_s)
+                state = "timed_out"
+                reason = f"exceeded the {deadline_s:.0f}s deadline (source hung or very slow)"
+            else:
+                docs, captures, held = r
+        except Exception as exc:  # noqa: BLE001 (an adapter fault is an OUTCOME here, never a raise)
+            state = "errored"
+            raised = exc
+            captures = getattr(exc, "_eye_diag", []) or []
+            reason = f"{type(exc).__name__}: {exc}"[:300]
+        upstream = diag.upstream_failure(list(heard))
     complete = (state == "completed") and (len(docs) < limit)
     outcome = AdapterOutcome(docs=docs, state=state, complete=complete,
-                             started=True, reason=reason, captures=captures, held=held)
+                             started=True, reason=reason, captures=captures, held=held,
+                             upstream=upstream)
     return adapter, outcome, raised
 
 
@@ -827,7 +865,7 @@ async def _afetch_one_core(source, query, limit, fresh, deadline_s, cache_only, 
         # this VIEW is the one that raises (same type, message, _eye_diag).
         diagnostic = _build_diagnostic(
             adapter, docs=[], captures=outcome.captures,
-            timed_out=False, raised=raised, deadline_s=deadline_s)
+            timed_out=False, raised=raised, deadline_s=deadline_s, upstream=outcome.upstream)
         try:
             raised._eye_diagnostic = diagnostic  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
@@ -836,7 +874,7 @@ async def _afetch_one_core(source, query, limit, fresh, deadline_s, cache_only, 
 
     diagnostic = _build_diagnostic(adapter, docs=outcome.docs, captures=outcome.captures,
                                    timed_out=(outcome.state == "timed_out"), raised=None,
-                                   deadline_s=deadline_s)
+                                   deadline_s=deadline_s, upstream=outcome.upstream)
     if outcome.held and diagnostic is not None:
         # what OmniSeek's own gates held back rides along, so a drill can tell "not sent" from "nothing
         # there", as the fan-out does in _meta.held
@@ -844,10 +882,30 @@ async def _afetch_one_core(source, query, limit, fresh, deadline_s, cache_only, 
     return outcome.docs, diagnostic
 
 
+def _upstream_line(up: dict) -> str:
+    """One line for the run's last failed request (``diag.upstream_failure``). A 429, or an error
+    answer whose text names a rate limit (the health check's ``_probe`` reads it the same way), is
+    worded as the upstream rate-limiting OmniSeek: the empty is not a parser fault."""
+    st, url, head = up.get("status"), up.get("url") or "", up.get("head") or ""
+    where = f"{up['method']} {url}" if up.get("method") else url
+    ra = f"，Retry-After {up['retry_after']}" if up.get("retry_after") else ""
+    tail = f"；原文头：{head}" if head else ""
+    if st == 429 or (isinstance(st, int) and _probe.says_rate_limited(head)):
+        return f"上游限流：HTTP {st}（{where}{ra}），先查限速，不改解析{tail}"
+    if st is not None:
+        return f"上游出错：HTTP {st}（{where}{ra}）{tail}"
+    return f"请求没有拿到上游的回答（{where}）{tail}"
+
+
 def _build_diagnostic(adapter: "SourceAdapter", *, docs: list, captures: list,
                       timed_out: bool, raised: Optional[BaseException],
-                      deadline_s: Optional[float]) -> Optional[dict]:
+                      deadline_s: Optional[float], upstream: Optional[dict] = None) -> Optional[dict]:
     """Assemble the /eye-fix diagnostic, or None for a clean success (docs + no captured failure).
+
+    ``upstream`` (``diag.upstream_failure`` of the run) is the run's last failed request: it rides as
+    ``upstream`` {status, url, retry_after, head, ...}, its record is in ``captures``, and an empty
+    otherwise unexplained reads as what the upstream answered ("上游限流：HTTP 429 ..."), not
+    "fetch returned nothing".
 
     fail-open: any assembly error degrades to None (a diagnostic bug never breaks retrieval)."""
     try:
@@ -859,15 +917,17 @@ def _build_diagnostic(adapter: "SourceAdapter", *, docs: list, captures: list,
                     "captures": [], "sealed": True, "note": sr}
         if docs and not captures and not timed_out and raised is None:
             return None  # the no-noise success case: results came back, nothing failed → no diagnostic
+        up = dict(upstream) if isinstance(upstream, dict) else None
+        rec = up.pop("record", None) if up else None
+        if up is not None and isinstance(rec, dict) and rec not in (captures or []):
+            captures = [*(captures or []), rec]   # a tap-only record (the direct layer) joins the evidence
         # Captures whose helper ALREADY explains the empty (a search-index venue's engine_empty /
         # filtered_all / backend, nowcoder's no_match, a filtered search's out_of_coverage). The generic line below reads as "no evidence
         # was captured", so writing it OVER a captured explanation is what sent one WORKING source to
         # the repair loop twice. When such a capture is present, point AT it.
         explained = sorted({h for h in ((c or {}).get("helper") for c in (captures or [])
                                         if isinstance(c, dict))
-                            if h and h.rsplit(".", 1)[-1] in
-                            ("engine_empty", "filtered_all", "backend", "no_match",
-                             "out_of_coverage")})
+                            if h and h.rsplit(".", 1)[-1] in _EXPLAINED_EMPTY})
         if docs:
             note = "fetch returned documents but an egress failure was captured (partial degrade)"
         else:
@@ -879,17 +939,25 @@ def _build_diagnostic(adapter: "SourceAdapter", *, docs: list, captures: list,
             note = f"adapter raised: {type(raised).__name__}: {raised}"[:300]
         elif explained and not docs:
             note = f"empty, and the adapter said WHY — see captures: {', '.join(explained)}"
+        elif up is not None and not docs:
+            note = _upstream_line(up)
+            up = None   # said as the note itself
         elif not captures and not docs:
             note = ("empty with no captured egress failure: the source likely returned a "
                     "well-formed response with zero items (query miss, or a parser/selector "
                     "that silently matched nothing: open the adapter to confirm)")
-        # The one place every diagnostic is assembled: mask what an exception or capture carried.
-        return _redact.redact_obj({
+        if up is not None:
+            note = f"{note}; {_upstream_line(up)}"
+        out = {
             "adapter_path": _adapter_source_path(adapter),
             "returned": len(docs),
             "captures": captures,
             "note": note,
-        })
+        }
+        if upstream is not None:
+            out["upstream"] = {k: v for k, v in upstream.items() if k != "record"}
+        # The one place every diagnostic is assembled: mask what an exception or capture carried.
+        return _redact.redact_obj(out)
     except Exception as exc:  # noqa: BLE001 (diagnostic assembly must never break the retrieval)
         logger.debug("_build_diagnostic failed: %s", exc)
         return None
@@ -927,7 +995,7 @@ _ROUTING_KEYWORDS: dict[str, str] = {
     "market_quote": "US stock quote ticker price market cap PE EPS dividend realtime company shares",
     "sec_financials": "SEC filing fundamentals revenue net income XBRL annual report company financial statements",
     "cninfo": "China A-share listed company filing disclosure annual report prospectus announcement regulator",
-    "eastmoney": "China A-share Hong Kong US stock quote price market cap PE company shares",
+    "eastmoney": "China A-share Hong Kong US stock quote price market cap PE company shares financial news article",
     "dblp_author": "computer science researcher author name resolve publication record affiliation",
 }
 
@@ -940,7 +1008,8 @@ _ROUTING_KEYWORDS: dict[str, str] = {
 # _ROUTING_KEYWORDS (the sibling vertical-routing aid) so the two maps live together; a source may
 # instead declare a ``param_hint`` class attr (co-located, wins) or a facets.json ``param_hint``.
 _PARAM_HINTS: dict[str, str] = {
-    "eastmoney": "a stock name or code: 贵州茅台 / 600519.SH (A-share) / 00700.HK / AAPL (US)",
+    "eastmoney": ("a stock name or code for a quote: 贵州茅台 / 600519.SH (A-share) / 00700.HK / AAPL (US); "
+                  "any other words search EastMoney's financial news"),
     "market_quote": "a US ticker: AAPL / MSFT / NVDA",
     "sec_financials": "a US ticker or company name: AAPL / Apple",
     "cninfo": "an A-share company name or code: 比亚迪 / 002594.SZ",
@@ -1581,6 +1650,34 @@ def build_search_plan(catalog: dict, policy: PolicySnapshot, query: str,
                       excluded_relevant=excluded_relevant, skipped_down=skipped_down)
 
 
+# The helpers of captures that EXPLAIN an empty answer (a search-index venue's, nowcoder's, a filtered
+# search's): not a failure. _build_diagnostic points at them.
+_EXPLAINED_EMPTY = ("engine_empty", "filtered_all", "backend", "no_match", "out_of_coverage")
+
+
+def _fetch_failed(captures: list) -> Optional[str]:
+    """Why a source that came back empty was not answered, from its captured egress failures (the last
+    one wins): ``ReadTimeout``, ``HTTP 403``, or the sentence of an exception whose class says nothing
+    (``OpenAlex keyed daily budget exhausted ...``). A 404 / 410 / 400 / 422, an adapter's settled "not there"
+    (``_guard.counts_against_upstream``) and an empty the adapter explained are answers. None: the
+    upstream answered, and empty is what it said."""
+    for c in reversed(captures or []):
+        if not isinstance(c, dict) or str(c.get("helper") or "").rsplit(".", 1)[-1] in _EXPLAINED_EMPTY:
+            continue
+        if not _guard.counts_against_upstream(status=c.get("status"), settled=bool(c.get("final"))):
+            continue
+        if c.get("exc"):
+            kind, _, said = str(c["exc"]).partition(":")
+            if kind == "HTTPStatusError" and c.get("status") is not None:
+                return f"HTTP {c['status']}"
+            if kind == "RetryError" and " raised " in said:   # tenacity: the last try's own class is in the words
+                return said.rsplit(" raised ", 1)[1].split(">", 1)[0].strip() or kind
+            return (said.strip()[:100] if kind in ("RuntimeError", "Exception", "ValueError", "OSError") else "") or kind
+        if c.get("status") is not None:
+            return f"HTTP {c['status']}"
+    return None
+
+
 def _note_held(held: dict, src: str, cap: list, docs: list) -> bool:
     """Record ``src`` in ``_meta.held`` when a gate or an open host breaker refused any of its requests:
     ``{why: 时限不够 | 闸满 | 主机断路, detail, n, partial}`` (``_probe.held_reason``), ``partial`` when documents
@@ -1652,30 +1749,14 @@ def _drop_frames(exc: Optional[BaseException]) -> None:
 # finds every slot taken waits for one within its own deadline (the broad deadline, or the caller's
 # wait_s); the wait is taken out of that deadline, so the call ends when it would have; past it the call
 # returns no documents and _meta.omniseek_busy (asearch_many below).
-# PROVISIONAL (2026-11-18): 3. Derived from whole-session replays of 11-17 23:24 (the 24
-# sessions' 795 eye calls over 34 minutes; the readings and the replay program are in the job's
-# report). "Memory" is memguard's number: OmniSeek's own footprint plus its process-lane workers.
-#  - Without a cap (main), three runs: 2,010 to 2,071 MB at the start; the burst at 40 to 75 s puts 24 to
-#    27 broad sweeps in flight and passes 7,000 MB (where the replay stops itself) at 55 to 76 s.
-#  - Per running sweep: while the first six ramp (nothing else running yet) the memory rises 170 to 251 MB
-#    a sweep ((3,046..3,577 - 2,032..2,071) / 6). By that figure alone, soft (4,352) less the start
-#    (2,071) is 2,281 MB, room for 9 sweeps.
-#  - The whole session with a cap does not follow that figure: 5 slots peaked at 5,296 MB, 3 slots at
-#    5,037 and 5,072 MB (two runs, so the noise band is about 35 MB); 8 slots, before cache_only sweeps
-#    counted, 6,851. So the peak falls about 130 MB a slot (5 -> 3: 224 to 259 MB), and soft is out of reach
-#    for this cap: after the first bursts the process keeps 3.9 to 4.0 GB of its own plus 0.4 GB of
-#    workers with no sweep running (RSS 1.9 to 2.8 GB, the rest compressed), and memguard's release
-#    (gc.collect, MPS empty_cache) took 94 MB of it. That floor is the heap kept after the bursts.
-#  - So the cap is set against hard (5,376), with one sweep's worst cost (251 MB) of margin: the peak must
-#    stay under 5,125 MB. 3 slots: 5,072 at most, kept. 5 slots: 5,296, over. 4 slots: about 5,170 to
-#    5,200 by the 130 MB a slot, over. With 3, 108 busy answers came back to 33 to 35 of the 795 calls,
-#    none to the deploy road's named omniseek_search; memguard's own check (run in the replay with the restart
-#    recorded, not done) would have restarted OmniSeek once, on soft, at an idle moment, never on hard.
-# Calibration: two weeks of live readings, then re-derive: how often _meta.omniseek_busy is answered (OmniSeek
-# log's "eye busy" warning lines) and memguard's crossing lines (their in_flight and workers_mb). Busy
-# answers and no hard crossing: the cap may rise by one while the peak keeps the 251 MB margin; a hard
-# crossing with the slots full: the per-sweep cost grew and the cap comes down.
-_BROAD_SLOTS = 3
+# PROVISIONAL (2026-12-01): 10. The 11-17 replay (24 sessions, 795 eye calls) peaked at
+# 5,072 MB with 3 slots and about 130 MB more per slot; 10 slots with PROC_LANE_TOKENS = 4 come to about
+# 6,662 MB, and memguard's hard line (7,680) was set to hold that plus one sweep's worst (251 MB). With 3,
+# the week to 12-01 answered "eye busy" 35 times.
+# Calibration: OmniSeek log's "eye busy" lines, memguard's crossing lines (in_flight, workers_mb) and the
+# machine's memory pressure level. A hard crossing with the slots full, or pressure level 2 or above
+# while they are full, brings the cap down.
+_BROAD_SLOTS = 10
 _BROAD_LIMITER = anyio.CapacityLimiter(_BROAD_SLOTS)
 _BROAD_ENDS: "dict[object, float]" = {}   # an admitted sweep's slot -> when its planned waits end (monotonic)
 
@@ -1713,8 +1794,9 @@ async def _dispatch_search(adapter: "SourceAdapter", query: str, limit: int) -> 
     256-token _LEGACY_LIMITER, so shared-pool backpressure bounds it (no per-search private pool).
 
     Every source call of OmniSeek passes here (the fan-out, the one-source fetch, the recall ingest, the
-    prewarmer), so this is where a live fetch that worked is recorded (``note_fetched_ok``)."""
-    with _probe.capture_answers() as heard:
+    prewarmer), so this is where a live fetch that worked is recorded (``note_fetched_ok``), and where
+    a request through the airport-down backup route learns its source (eye.backup_route's ledger)."""
+    with _probe.capture_answers() as heard, backup_route.source(getattr(adapter, "name", None)):
         if isinstance(adapter, AsyncSearchCapable):        # native async adapter (the async migration's fourth step onward)
             from omniseek.core import cache  # local import: avoid package-init cycle
             with cache.flight_scope():                     # one fetch per cache key at a time (cache.py)
@@ -1880,9 +1962,11 @@ async def asearch_many(
 
     async def _aone(source: str) -> tuple[list[Document], list, list]:
         # The fan-out's deadline for every gate this source's requests pass, in this task's context
-        # (and, copied by AnyIO, in any worker thread it hands a sync adapter to), and who asked.
-        with _guard.deadline_until(_deadline_at + (_paper_deadline - deadline if source in _paper_wait else 0)), \
-                _guard.initiator(_who):
+        # (and, copied by AnyIO, in any worker thread it hands a sync adapter to), and who asked. A paper
+        # source's longer budget is for its ANSWER, not for a place in its own gate's line: with the line
+        # counted too, the third of three sweeps at once sat 20 s behind dblp's 10 s crawl delay, and one
+        # sat 45 s behind zenodo's Retry-After (2026-12-02). In that line at the deadline, it reads held.
+        with _guard.deadline_until(_deadline_at), _guard.initiator(_who):
             return await _aone_body(source)
 
     async def _aone_body(source: str) -> tuple[list[Document], list]:
@@ -1896,8 +1980,7 @@ async def asearch_many(
         adapter = get_adapter(source)
         if adapter is None:
             raise ValueError(f"unknown source: {source!r}")
-        if _named:
-            diag.enable()  # arm per-source capture in THIS task's context (named search only)
+        diag.enable()  # arm per-source capture in THIS task's context
         _q, _up = _fq.get(source, (query, None))
         _flt.set_upstream(_up)  # this task's context only (copied into a worker thread by AnyIO)
         try:
@@ -1911,10 +1994,9 @@ async def asearch_many(
                 await anyio.to_thread.run_sync(recall.maybe_ingest, docs, limiter=portal.IO_LANE)
             _stamp_license(docs, source)
             _result_times[source] = time.monotonic()  # #6: stamp completion (advisory timing)
-            return docs, (diag.drain() if _named else []), _held
+            return docs, diag.drain(), _held
         except Exception as exc:  # noqa: BLE001 -- stash captures so the assembly can diagnose
-            if _named:
-                exc._eye_diag = diag.drain()  # type: ignore[attr-defined]
+            exc._eye_diag = diag.drain()  # type: ignore[attr-defined]
             raise
         finally:
             cache.set_fresh(False)  # mirror _one; harmless here (this task's copied context dies after)
@@ -1928,6 +2010,7 @@ async def asearch_many(
     truncated: list[str] = []
     diagnostics: dict[str, dict] = {}  # named-search only: per-source /eye-fix evidence
     held: dict[str, dict] = {}  # sources a gate (or an open host breaker) held back: _meta.held
+    failed: dict[str, str] = {}  # sources that came back empty because the fetch failed: _meta.failed
     paper_wait: Optional[dict] = None  # _meta.paper_wait: set only when late paper sources were waited for
     _who = _guard.current_initiator() or "检索"
 
@@ -1951,11 +2034,22 @@ async def asearch_many(
         raise
     # DEADLINE + PARTIAL-RETURN (wait(timeout=deadline) -> done/not_done). Use
     # done / pending ONLY for the membership test below; ASSEMBLE by the ordered src_to_task walk.
-    done, pending = await asyncio.wait(src_to_task.values(), timeout=deadline)
+    _default_broad = sources is None and deadline_s is None and not fresh
+    _paused = {t for s, t in src_to_task.items() if _default_broad and _LATE_PAUSED.get(s, 0.0) > t0}
+    _first = [t for t in src_to_task.values() if t not in _paused] or list(src_to_task.values())
+    done, pending = await asyncio.wait(_first, timeout=deadline)
+    if _default_broad:
+        _LATE_PAUSED.update({s: time.monotonic() + _LATE_PAUSE_S for s, t in src_to_task.items()
+                             if t in pending and s not in _paper_wait})
+    pending = {t for t in src_to_task.values() if not t.done()}
     _task_src = {t: s for s, t in src_to_task.items()}
     _late = [t for t in pending if _task_src[t] in _paper_wait]
+    for t in _late:
+        t.add_done_callback(functools.partial(_note_paper_late, _task_src[t], t0 + _paper_deadline))
+    _late = [t for t in _late if t not in _paused and _LATE_PAUSED.get(_task_src[t], 0.0) <= time.monotonic()]
     if _late:  # the late paper sources get the rest of their budget
         await asyncio.wait(_late, timeout=max(0.0, t0 + _paper_deadline - time.monotonic()))
+        _LATE_PAUSED.update({_task_src[t]: time.monotonic() + _LATE_PAUSE_S for t in _late if not t.done()})
         paper_wait = _paper_wait_meta(t0, _paper_deadline, [(_task_src[t], t.done()) for t in _late])
         pending = {t for t in pending if not t.done()}
     for src, task in src_to_task.items():  # ORDERED walk
@@ -1985,8 +2079,12 @@ async def asearch_many(
         # as_of: the exit cut (truncated + diagnostic read the uncut page).
         kept = r if _fplan is None or _fplan.as_of is None else _as_of_cut_into(r, _fplan.as_of, _tally)
         results[src] = kept
-        if not _note_held(held, src, hcap, r) and not kept:
-            empty.append(src)
+        if not _note_held(held, src, hcap, r) and not kept and raised_exc is None:
+            why = None if r else _fetch_failed(caps)
+            if why:
+                failed[src] = why
+            else:
+                empty.append(src)
         if r and len(r) >= limit_per_source:
             truncated.append(src)  # returned == limit -> likely more exists
         if _named:  # the same /eye-fix diagnostic omniseek_fetch emits (None on a clean success)
@@ -2025,6 +2123,8 @@ async def asearch_many(
         meta["diagnostics"] = diagnostics
     if held:  # sources a gate held back (not "empty": they were not asked, or only partly)
         meta["held"] = held
+    if failed:  # the fetch failed (not "empty": nothing was answered)
+        meta["failed"] = failed
     if paper_wait:
         meta["paper_wait"] = paper_wait
     if _steps_late:
@@ -2426,7 +2526,7 @@ def _place_scholarly_fields(ranked: list[Document]) -> None:
                     if aids:
                         meta["author_ids"] = aids
                     if coauthors:
-                        meta["coauthors"] = coauthors   # the FULL list (doc.author truncates to 5 + "et al.")
+                        meta["coauthors"] = coauthors   # the FULL list
                     if insts:
                         meta["institutions"] = insts
             # UNIFY the FULL author list into ONE key across ALL scholarly sources: OpenAlex set `coauthors`
@@ -3359,6 +3459,28 @@ _url_receipt_var: "contextvars.ContextVar[Optional[dict]]" = contextvars.Context
     "omniseek_url_read_receipt", default=None)
 
 
+# The caption language omniseek_read asked for (its ``language`` argument), for the adapters that have
+# more than one text of the same page (YouTube caption tracks). A context variable for the same reason
+# as the receipt; "" = the adapter's own default. A read with a language is kept in the URL cache under
+# its own key (cache.url_read_key's variant), so one language never answers for another.
+_read_language_var: "contextvars.ContextVar[str]" = contextvars.ContextVar("omniseek_read_language", default="")
+
+
+@contextlib.contextmanager
+def read_language(language: Optional[str]):
+    """Ask the URL read inside this block for ``language`` ("" or None: the adapter's default)."""
+    token = _read_language_var.set((language or "").strip())
+    try:
+        yield
+    finally:
+        _read_language_var.reset(token)
+
+
+def requested_language() -> str:
+    """The language the URL read in progress asked for, or "" (see read_language)."""
+    return _read_language_var.get()
+
+
 @contextlib.contextmanager
 def url_read_receipt():
     """Collect what the URL cache did on the afetch_url_with_reason call inside this block: yields a dict
@@ -3408,7 +3530,7 @@ async def afetch_url_with_reason(url: str) -> "tuple[Optional[Document], Optiona
 
     URL CACHE: every route passes through here, so this is the one place a successful read is kept
     (``cache.set_url_read``, the whole document, ``cache.URL_READ_TTL`` seconds, keyed by the URL
-    without its #fragment). A repeat read within that window (an agent's head-then-section calls)
+    without its #fragment, plus the language asked for when there is one, see ``read_language``). A repeat read within that window (an agent's head-then-section calls)
     comes from the cache and makes no network call. A failed, empty or stand-in read is never kept,
     nor one whose address carries a credential (it would sit on disk in the cached document).
     A cache that raises is passed over: the read goes out as usual and the trouble is noted. What the
@@ -3425,8 +3547,9 @@ async def afetch_url_with_reason(url: str) -> "tuple[Optional[Document], Optiona
             return await afetch_url_with_reason(url)
     receipt["cached"] = False
     receipt.pop("fetched_at", None)
+    variant = f"lang={requested_language()}" if requested_language() else ""
     try:
-        hit = await anyio.to_thread.run_sync(_cache.get_url_read, url, limiter=portal.IO_LANE)
+        hit = await anyio.to_thread.run_sync(_cache.get_url_read, url, variant, limiter=portal.IO_LANE)
     except Exception as exc:  # noqa: BLE001 - the cache must never break a read
         hit = None
         _url_cache_trouble(receipt, url, "read", exc)
@@ -3456,7 +3579,7 @@ async def afetch_url_with_reason(url: str) -> "tuple[Optional[Document], Optiona
             # an address carrying a credential (a omniseek.redact name) is not written to disk: the cached
             # document would keep it verbatim in its url, source_id and text
             if _redact.redact(url) == url and await anyio.to_thread.run_sync(
-                    _cache.set_url_read, url, doc, fetched_at, limiter=portal.IO_LANE):
+                    _cache.set_url_read, url, doc, fetched_at, variant, limiter=portal.IO_LANE):
                 logger.info("url cache: stored %s", url)
         except Exception as exc:  # noqa: BLE001 - the cache must never break a read
             _url_cache_trouble(receipt, url, "write", exc)
@@ -3556,7 +3679,7 @@ async def _asafe_health(adapter: SourceAdapter) -> tuple[Optional[bool], str]:
     them: the shared http helpers return None on a 429) still reports a rate limit as not verified.
     The ledger rides a ContextVar: the awaits of the check and the legacy-lane thread of a blocking
     source's sync ``health_check`` (anyio runs it in a copy of this context) all record into it."""
-    with _probe.watching() as led, _guard.initiator("健康检查"):
+    with _probe.watching() as led, _guard.initiator("健康检查"), backup_route.source(getattr(adapter, "name", None)):
         try:
             ok, msg = await adapter.ahealth_check()
         except Exception as exc:  # noqa: BLE001

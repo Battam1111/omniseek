@@ -29,7 +29,6 @@ from omniseek.core.normalize import Document, html_fragment_text, jsonsafe, to_u
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 API_URL = "https://remotive.com/api/remote-jobs"
-_DESC_CAP = 4000
 
 
 class RemotiveAdapter(BaseScrapeAdapter):
@@ -47,9 +46,10 @@ class RemotiveAdapter(BaseScrapeAdapter):
                      "bans clients over ~2 req/min and expects only a few calls/day)")
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
-        """Async ``_raw_fetch``: byte-faithful mirror (same URL, params, timeout, control
-        flow); only the shared-http egress swaps to its async twin (get_json -> aget_json)."""
-        params = {"limit": max(1, min(int(limit), 50))}
+        """One GET of the job list. The API has no paging parameter and publishes no largest
+        ``limit`` (https://github.com/remotive-com/remote-jobs-api), so the caller's limit goes as asked;
+        it answers what it has (16 jobs for "engineer" on 2026-12-01, whatever limit)."""
+        params = {"limit": max(1, int(limit))}
         if query and query.strip():
             params["search"] = query.strip()
         return await http.aget_json(API_URL, params=params, timeout=20)
@@ -98,11 +98,11 @@ class RemotiveAdapter(BaseScrapeAdapter):
 
     @staticmethod
     def _strip_html(s: Any) -> str:
-        """HTML description -> plain text (drop tags, unescape entities, collapse ws, cap).
+        """HTML description -> plain text (drop tags, unescape entities, collapse ws), whole.
         Pure, total."""
         if not isinstance(s, str) or not s:
             return ""
-        return html_fragment_text(s)[:_DESC_CAP]
+        return html_fragment_text(s)
 
     @staticmethod
     def _parse_date(raw: Any) -> Optional[datetime]:

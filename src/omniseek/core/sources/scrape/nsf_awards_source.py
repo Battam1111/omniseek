@@ -15,9 +15,8 @@ why this is a thin coded adapter rather than a declarative ``sources.json`` row.
 
 A thin BaseScrapeAdapter subclass: the cache check / atomic set_docs / self-registration
 ritual lives in the base; this declares its facets and fills the two hooks. rank stays
-default-False (the API returns its own order for the keyword). explicit_only: US-only
-federal science grants are a named, deliberate drill (by institution / PI / topic), not
-broad-fan-out fodder.
+default-False (the API returns its own order for the keyword). US-only federal
+science grants, searched by institution / PI / topic; in the broad sweep.
 
 Recon trail: brain note eye-free-api-probe-2026-06-21 (live-probed; response field names
 confirmed by omniseek_read from OmniSeek host — the sandboxed build environment DNS-blackholes api.nsf.gov).
@@ -28,7 +27,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from omniseek.core import http
+from omniseek.core import http, paging
 from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
@@ -38,6 +37,11 @@ AWARD_URL = "https://www.nsf.gov/awardsearch/showAward?AWD_ID={id}"
 # decode never depends on a guessed printField name.
 _FIELDS = ("id,title,abstractText,pdPIName,awardeeName,awardeeStateCode,"
            "fundsObligatedAmt,estimatedTotalAmt,startDate,expDate")
+# NSF's page: rpp "in the range of 1 to 25 ... it's the upper limit as well"
+# (https://resources.research.gov/common/webapi/awardapisearch-v1.htm); offset is 1-based (offset=1 is
+# the first record; probed 2026-12-01, offset 1 and 26 at rpp 25 gave disjoint pages). The API does
+# answer a larger rpp, but then drops printFields and sends every field (12 MB at rpp 3000).
+_PAGE_MAX = 25
 
 
 class NSFAwardsAdapter(BaseScrapeAdapter):
@@ -52,18 +56,22 @@ class NSFAwardsAdapter(BaseScrapeAdapter):
     domains = ["funding"]
     regions = ["us"]
     modes = ["STRUCTURE"]
-    explicit_only = ("nsf_awards: US-only federal science grants, a named drill "
-                     "(by topic / institution / PI), not broad-fan-out fodder")
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
-        # Async ``_raw_fetch``: byte-faithful mirror (same URL, params, timeout);
-        # only the shared-http egress fn is swapped for its async twin.
-        return await http.aget_json(
-            API_URL,
-            params={"keyword": query, "rpp": max(1, min(int(limit), 25)),
-                    "printFields": _FIELDS},
-            timeout=15,
-        )
+        # The award search in pages of 25 (offset paging); {"response": {"award": [...]}} or None.
+        async def _page(index: int, n: int) -> Optional[list]:
+            raw = await http.aget_json(
+                API_URL,
+                params={"keyword": query, "rpp": n, "offset": index * n + 1,
+                        "printFields": _FIELDS},
+                timeout=15,
+            )
+            if not isinstance(raw, dict):
+                return None
+            return ((raw.get("response") or {}).get("award")) or []
+        awards = await paging.anumbered(_page, limit, _PAGE_MAX, label=self.name,
+                                         key=lambda a: a.get("id"))
+        return None if awards is None else {"response": {"award": awards}}
 
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:
         if not isinstance(raw, dict):

@@ -7,7 +7,8 @@ fan-out. Only sources whose cache key excludes the query qualify (warming once h
   - researcher_watch / ai_residencies / overseas_ai_jobs  (the original three)
   - all org_watch labs  (key = org name + affiliations, 6h TTL — discovered by isinstance, so
     adding a lab to org_watch.json is auto-warmed)
-  - scrape_js_sites / gter  (key = site count; they were the two slowest sources online, 44s/33s)
+  - gter  (its three section lists, one request per 10 s by the site's Crawl-delay)
+  - iacr_eprint  (its own ``awarm``: the archive's daily listing and OAI-PMH harvest)
   - ircc_ee_rounds  (key = "rounds|v1", query-independent; a CDP-nav source whose ONLY warmable
     form this is — it leaves the cold walled critical path; canada.ca, no account)
   - zhihu_users  (after the per-handle refactor its expensive CDP nav is cached per-handle,
@@ -65,8 +66,8 @@ _STOP = threading.Event()
 # unauthenticated and the breaker opens) is noise, not signal. It is NOT silenced here per-subsystem
 # (that proved fragile — see _lograte): the general per-logger rate-limit filter installed on the
 # root handler at startup caps this and every other warning storm at one place, thread-agnostic.
-_BASE = ["researcher_watch", "ai_residencies", "overseas_ai_jobs", "scrape_js_sites", "gter",
-         "ircc_ee_rounds", "zhihu_users"]
+_BASE = ["researcher_watch", "ai_residencies", "overseas_ai_jobs", "gter",
+         "iacr_eprint", "ircc_ee_rounds", "zhihu_users"]
 WARM_INTERVAL_S = 1800  # 30 min — well under every warmed source's TTL (2h/3h/6h)
 
 # Cache refresh margin: a warm refetches a source's cache key ONLY when it is missing or expires
@@ -89,8 +90,8 @@ def warm_list() -> list[str]:
 
 
 def warm_sources() -> tuple[int, int]:
-    """Warm every source in warm_list() (empty query → the query-independent fetch). Refresh-if-
-    near-expiry: a cache.set_refresh_margin(REFRESH_MARGIN_S) makes each adapter's own cache.get
+    """Warm every source in warm_list() (its own ``awarm`` when it has one, else an empty query → the
+    query-independent fetch). Refresh-if-near-expiry: a cache.set_refresh_margin(REFRESH_MARGIN_S) makes each adapter's own cache.get
     refetch (and rewrite) ONLY a key that is missing or within the margin of expiry, while a still-
     warm key is served from cache at zero live cost. Run with deadline_s=None (no per-call limit, see
     the module docstring); the margin rides into each fetch with this thread's context. Returns (warmed,
@@ -104,9 +105,11 @@ def warm_sources() -> tuple[int, int]:
         for src in srcs:
             t0 = time.monotonic()
             try:
+                warm = getattr(fetcher.get_adapter(src), "awarm", None)
                 with _guard.initiator("预热"):   # a gate refusal names who asked
-                    docs = portal.run(fetcher.afetch_one, src, "", limit=50, deadline_s=None)
-                log.info("prewarm %s: %d docs in %.1fs", src, len(docs), time.monotonic() - t0)
+                    n = portal.run(warm) if warm else len(
+                        portal.run(fetcher.afetch_one, src, "", limit=200, deadline_s=None))
+                log.info("prewarm %s: %d docs in %.1fs", src, n, time.monotonic() - t0)
             except Exception as exc:  # noqa: BLE001 — one bad source never blocks the rest
                 failures += 1
                 log.warning("prewarm %s FAILED in %.1fs: %s", src, time.monotonic() - t0, exc)

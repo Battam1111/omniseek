@@ -23,8 +23,8 @@ DESIGN — OmniSeek's bulk-file pattern (shared via _bulk_funding, as NSERC/SSHR
     during the monthly refresh. Parse (project + coordinator join) is a few seconds once in memory.
 
 Only Horizon Europe (2021-2027, the ACTIVE programme) is ingested; the closed H2020 (2014-2020) is a
-separate same-shape zip that could be a sibling later. explicit_only: a named-query lookup like
-nsf_awards / sshrc_awards. Structure verified live 2026-07-10 (project.csv 21 cols, ';'-delimited,
+separate same-shape zip that could be a sibling later. In the broad sweep like nsf_awards /
+sshrc_awards (the zip is cached for the month; a query filters it locally). Structure verified live 2026-07-10 (project.csv 21 cols, ';'-delimited,
 utf-8-sig; totalCost is EUR with a comma decimal, e.g. '2073781,25'; coordinator lives in
 organization.csv role=='coordinator'; project page = cordis.europa.eu/project/id/{id}).
 """
@@ -77,7 +77,6 @@ class CordisEuAdapter(BulkFundingBase):
         "国别 + call + 资助方案 (ERC/协作). 博士赴欧找实验室/ERC 方向的一手结构 (网搜给不出). 仅收 AI/ML/NLP "
         "切片 (~3.1k, telos 视角, 非全 Horizon). 仅活跃的 Horizon Europe (已闭的 H2020 可另建). 命名钻取 (omniseek_search 单源 raw)."
     )
-    explicit_only = "CORDIS 欧盟 Horizon Europe 经费 AI/ML/NLP 切片 (bulk CSV zip, 命名钻取 (omniseek_search 单源 raw)); 月级刷新"
     domains = ["funding"]
     regions = ["eu"]
     modes = ["STRUCTURE"]

@@ -51,6 +51,11 @@ _TOKEN = re.compile(
     r"|([^\W\d_]+)")
 
 
+def has_continua(text: str) -> bool:
+    """Whether ``text`` holds a Chinese, Japanese or Korean letter (the scripts sliced into bigrams)."""
+    return bool(_CJK.search(text or ""))
+
+
 def tokenize(text: str) -> list[str]:
     """Word tokens for every letter script + overlapping bigrams for scriptio-continua runs
     (a lone continua char stands alone). Tokens return in TEXT ORDER (one linear scan)."""

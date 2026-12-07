@@ -102,7 +102,7 @@ _upstreams.declarations()
 
 loaded_modules = _safe_import_sources()
 
-from omniseek.core import fetcher, portal  # noqa: E402 (must follow the side-effect imports above)
+from omniseek.core import body_cap, fetcher, portal  # noqa: E402 (must follow the side-effect imports above)
 
 # -----------------------------------------------------------------------------
 # MCP server
@@ -484,7 +484,8 @@ async def _eye_search_drill(source, query, limit, full, debug, fresh, cache_only
         "source": source,
         "query": query,
         "count": len(docs),
-        "documents": [d.to_tool_dict(full=full, debug=debug) for d in docs],  # drill-down: full content when asked
+        # drill-down: full content when asked, all of it within the answer's body budget (body_cap)
+        "documents": body_cap.fit_documents([d.to_tool_dict(full=full, debug=debug) for d in docs]),
     }
     if diagnostic is not None:  # empty / partial-degrade → attach the failure evidence (else no noise)
         out["_meta"] = {"diagnostic": diagnostic}
@@ -709,6 +710,8 @@ async def omniseek_search(query: str, sources: Optional[list[str]] = None, limit
             "total_count": total,
             "_meta": meta,
         }
+        # every bucket's bodies together fit one answer (body_cap): the cut ones say content_truncated
+        body_cap.fit_documents([d for _docs in out["results"].values() for d in _docs])
         # full=True cannot be satisfied by a source whose SEARCH response carries only cards (the
         # walled note/post sources: the body and its comment thread live behind a second fetch the
         # search never made). Honouring `full` above would otherwise hand back the placeholder at
@@ -749,7 +752,7 @@ async def omniseek_search(query: str, sources: Optional[list[str]] = None, limit
     out = {
         "query": query,
         "count": len(docs),
-        "documents": [d.to_tool_dict(debug=debug) for d in docs],
+        "documents": body_cap.fit_documents([d.to_tool_dict(debug=debug) for d in docs]),
         "_meta": meta,
     }
     _rh = _routing_hint(meta)
@@ -945,7 +948,7 @@ async def omniseek_read(target: str, start_char: LenientInt = 0, max_chars: Leni
              grep: Optional[Union[str, list[str]]] = None,
              level: str = "full", section: str | int = "",
              grep_word: LenientBool = False, grep_case: LenientBool = False,
-             staleness: str = "cached_ok") -> dict:
+             staleness: str = "cached_ok", language: str = "") -> dict:
     """Read text from any URL OR document FILE: OmniSeek's single "read this deep" verb. AUTO-ROUTES.
 
     A local path, or a name ending in .pdf/.pptx/.docx/.xlsx/.txt/.md/.csv (and a local .html/.htm),
@@ -956,7 +959,9 @@ async def omniseek_read(target: str, start_char: LenientInt = 0, max_chars: Leni
     Args:
       target: the URL or document path.
       start_char: where the returned window starts.
-      max_chars: window size (default 24000); when truncated, re-call with start_char + returned_chars.
+      max_chars: window size (default 24000). A window also stops at 20000 bytes of UTF-8 (about 6.7k
+        Chinese characters), so a long body is not cut by the caller's tool channel; when truncated,
+        re-call with start_char = next_start_char (= start_char + returned_chars).
       level: "full" (default) | "brief" (title, author, abstract, size) | "head" (section list with char ranges) | "section".
       section: a section title (case-insensitive prefix) or index from level="head"; implies level="section".
       grep: a term, comma-separated terms or a list: return only the sentences that contain one, with one sentence of context.
@@ -965,11 +970,14 @@ async def omniseek_read(target: str, start_char: LenientInt = 0, max_chars: Leni
       export_media: (documents) export the embedded images.
       ocr: (documents) OCR every embedded image and append its text.
       staleness: (URLs) "cached_ok" (default) | "fresh" (read the page again, past every kept copy).
+      language: (YouTube) caption track to read, e.g. "zh" or "en". Default: the video's original
+        language, its manual track first, then its auto-generated one; document.metadata
+        transcript_track names the track read and transcript_tracks the others.
 
-    Returns (URL) {url, matched, total_chars, returned_chars, start_char, truncated, cached,
+    Returns (URL) {url, matched, total_chars, returned_chars, start_char, truncated, next_start_char?, cached,
     fetched_at?, text_quality?, document, reason?, note?}: matched false carries reason walled (drill the
     source by name with omniseek_search) | empty | blocked. Returns (document) {source, total_chars,
-    returned_chars, start_char, truncated, cached, format, title, outline, media_total, media,
+    returned_chars, start_char, truncated, next_start_char?, cached, format, title, outline, media_total, media,
     media_dir, ocr_images?, text_quality?, text} or {source, error, inbox_files?}. text_quality (a
     PDF whose text layer reads as garbled): {level "low", readings, thresholds, hint}; read those
     pages with omniseek_view render_pages, and a term not found in that text may still be in the paper. With grep the body is replaced by grep:
@@ -1007,7 +1015,7 @@ async def omniseek_read(target: str, start_char: LenientInt = 0, max_chars: Leni
     from omniseek.core import cache as _cache
     fresh_token = _cache._fresh_var.set(True) if _stale == "fresh" else None
     try:
-        with fetcher.url_read_receipt() as receipt:
+        with fetcher.url_read_receipt() as receipt, fetcher.read_language(language):
             doc, reason = await fetcher.afetch_url_with_reason(target)
     finally:
         if fresh_token is not None:
@@ -1026,6 +1034,10 @@ async def omniseek_read(target: str, start_char: LenientInt = 0, max_chars: Leni
         # SSRF-blocked, instead of one undifferentiated matched:false null.
         return {"url": target, "matched": False, "reason": reason, **cache_fields, "document": None,
                 **diag_fields}
+    # omniseek_view of an image read here sends this page as its Referer (image hosts that refuse foreign
+    # Referers admit the page they are embedded in).
+    from omniseek.core.docreader import remember_image_pages as _remember_image_pages
+    _remember_image_pages(doc.url or target, doc.content or "", doc.media or ())
     # A PDF whose text layer reads as garbled carries metadata.text_quality (pdf_source.text_quality):
     # lifted beside the small fields so the warning survives a caller that cuts the answer short.
     tq = (doc.metadata or {}).get("text_quality")
@@ -1059,6 +1071,7 @@ async def omniseek_read(target: str, start_char: LenientInt = 0, max_chars: Leni
         "returned_chars": len(text),
         "start_char": int(start_char or 0),
         "truncated": truncated,
+        **({"next_start_char": max(int(start_char or 0), 0) + len(text)} if truncated else {}),
         **cache_fields,
         "document": d,
         **diag_fields,
@@ -1070,7 +1083,7 @@ async def omniseek_read(target: str, start_char: LenientInt = 0, max_chars: Leni
 @_threaded
 def omniseek_transcribe(url: str, language: str = "", start: str = "", duration: str = "",
                    segments: LenientBool = False, diarize: LenientBool = False,
-                   speakers: int = 0) -> dict:
+                   speakers: int = 0, start_char: LenientInt = 0, max_chars: LenientInt = 24000) -> dict:
     """Transcribe the SPOKEN content of a video / podcast / audio URL via local SenseVoice ASR
     (bilibili, xiaoyuzhou, direct audio). YouTube captions come from omniseek_read instead.
 
@@ -1085,9 +1098,15 @@ def omniseek_transcribe(url: str, language: str = "", start: str = "", duration:
       segments: also return [{start, end, text}] per segment (an extra pass).
       diarize: who said what: segments carry speaker labels (Chinese-focused, heavier; supersedes segments).
       speakers: known speaker count for diarize (0 = auto; pass it when you know it).
+      start_char, max_chars: the window of the transcript text returned, as in omniseek_read (at most 20000
+        bytes of UTF-8, half that each for transcript and segments when segments come back); when
+        truncated, re-call with start_char = next_start_char (cached: no second transcription).
 
-    Returns {url, transcript, chars, audio_seconds, asr_seconds, source, title, cached,
-    start_seconds?, duration_seconds?, segments?, speakers?}, or {url, error, transcript: ""} when no
+    Returns {url, chars, returned_chars, start_char, truncated, next_start_char?, audio_seconds,
+    asr_seconds, source, title, cached, start_seconds?, duration_seconds?, speakers?, segments_total?,
+    segments_truncated?, segments_next_start?, transcript, segments?}: chars is the whole transcript's
+    length; segments that did not fit say segments_truncated, and segments_next_start (seconds) is where
+    to slice on with start. Or {url, error, transcript: ""} when no
     audio resolved. Repeating the same call while it runs attaches to that run; still running gives
     {status: "running", already_running: true, running_seconds, phase, note}: call again later. Over
     the machine's transcription limit it is queued and runs without you: {status: "queued",
@@ -1095,10 +1114,46 @@ def omniseek_transcribe(url: str, language: str = "", start: str = "", duration:
     More: omniseek docs/TOOLS.md, omniseek_transcribe.
     """
     from omniseek.core import asr
-    return asr.transcribe_url(url, language=language or None,
-                              start=start or None, duration=duration or None,
-                              segments=bool(segments), diarize=bool(diarize),
-                              speakers=int(speakers) or None, caller=_caller())
+    rec = asr.transcribe_url(url, language=language or None,
+                             start=start or None, duration=duration or None,
+                             segments=bool(segments), diarize=bool(diarize),
+                             speakers=int(speakers) or None, caller=_caller())
+    return _transcript_window(rec, start_char, max_chars)
+
+
+def _transcript_window(rec: dict, start_char, max_chars) -> dict:
+    """An omniseek_transcribe answer cut to the body budget (body_cap): the transcript to the window
+    [start_char, start_char + max_chars) like omniseek_read, the segments to the whole ones that fit, the
+    two sharing the budget when both are there. The small fields go first, the bodies last."""
+    text = rec.get("transcript") or ""
+    segs = rec.get("segments")
+    if not text and not segs:
+        return rec
+    from omniseek.core.docreader import _window
+    out = {k: v for k, v in rec.items() if k not in ("transcript", "segments")}
+    with body_cap.share(2 if segs else 1) as part:
+        chunk, truncated = _window(text, start_char, max_chars)
+        out.update({"chars": len(text), "returned_chars": len(chunk),
+                    "start_char": int(start_char or 0), "truncated": truncated})
+        if truncated:
+            out["next_start_char"] = max(int(start_char or 0), 0) + len(chunk)
+        kept = []
+        if segs:
+            import json as _json
+            used = 0
+            for seg in segs:
+                used += body_cap.utf8_len(_json.dumps(seg, ensure_ascii=False))
+                if kept and used > part:
+                    break
+                kept.append(seg)
+            out["segments_total"] = len(segs)
+            if len(kept) < len(segs):
+                out["segments_truncated"] = True
+                out["segments_next_start"] = segs[len(kept)].get("start")
+    out["transcript"] = chunk
+    if segs is not None:
+        out["segments"] = kept
+    return out
 
 
 # Who a transcription is for: the job behind the request, named by the X-Eye-Caller request header.
@@ -1142,6 +1197,29 @@ def _is_video_target(target: str) -> bool:
     return any(h in t for h in _VIDEO_HOSTS)
 
 
+async def _fit_view(blobs: list) -> tuple:
+    """``docreader.fit_in_band`` on a worker thread of the IO lane: (kept_blobs, scale, left_out_indices)."""
+    from omniseek.core import docreader
+    return await anyio.to_thread.run_sync(functools.partial(docreader.fit_in_band, blobs), limiter=portal.IO_LANE)
+
+
+def _fit_note(kept: list, scale: float, left: list, labels: list) -> str:
+    """The line omniseek_view adds when it had to shrink a reply to fit in band ('' when nothing changed)."""
+    jpeg = sum(1 for _b, f in kept if f == "jpeg")
+    if scale >= 1 and not left and not jpeg:
+        return ""
+    parts = []
+    if jpeg:
+        parts.append(f"{jpeg} image(s) re-encoded as JPEG")
+    if scale < 1:
+        parts.append(f"images downscaled to {scale:.0%} of each side")
+    if left:
+        parts.append(f"{len(left)} image(s) left out ({', '.join(labels[i] for i in left)}): "
+                     "ask for them in another call (names= / sections=, fewer per call)")
+    return ("NOTE: one omniseek_view reply is capped at 1 MiB in band (the MCP client's per-message limit); "
+            + "; ".join(parts) + ".")
+
+
 @mcp.tool()
 @_tool_name_doc
 async def omniseek_view(target: str, kind: str = "auto", sections: str = "", names: str = "",
@@ -1159,15 +1237,20 @@ async def omniseek_view(target: str, kind: str = "auto", sections: str = "", nam
       sections: (document) slide or page numbers, comma-separated; "" = all.
       names: (document) exact image names from omniseek_read's outline media[].name.
       render_pages: (PDF) whole pages to render, for vector figures and tables with no embedded image.
-      max_images: full-resolution cap; a wider selection comes back as a contact sheet.
+      max_images: full-resolution cap; a wider selection comes back as a contact sheet. (video) the most
+        images in the reply: frames are tiled into grids of at most 9; with max_images 4 or less and n
+        no more than it, one image per frame.
       contact_sheet: (document) always return one tiled contact sheet.
       start: (video) slice start, e.g. "8:30" or "90".
       duration: (video) slice length; default the whole video, capped at 30 minutes.
       n: (video) frames to sample (default 12, max 24).
 
     Returns image blocks: a contact sheet with a legend, or a manifest plus one block per image; or
-    an error or "nothing to show" note. Usual flow: omniseek_read for the outline, this with no selection
-    for a contact sheet, then the figures that matter by sections or names.
+    an error or "nothing to show" note. One reply stays under 1 MiB: past that the images are
+    downscaled, and what still does not fit is left out and named in a NOTE line, to ask for in
+    another call. A video that takes too long (about 2 minutes) gives the frames it got and says how
+    far they reach. Usual flow: omniseek_read for the outline, this with no selection for a contact sheet,
+    then the figures that matter by sections or names.
     More: omniseek docs/TOOLS.md, omniseek_view.
     """
     from mcp.server.fastmcp import Image
@@ -1204,7 +1287,9 @@ async def omniseek_view(target: str, kind: str = "auto", sections: str = "", nam
                 legend.append(f"NOTE: {r['note']}")
             legend.append('→ full-res: omniseek_view(path, names="<name>,<name>") '
                           'or sections="<n>,<n>"')
-            return [Image(data=r["sheet"], format="png"), "\n".join(legend)]
+            kept, scale, left = await _fit_view([r["sheet"]])
+            note = _fit_note(kept, scale, left, ["the contact sheet"])
+            return [Image(data=b, format=f) for b, f in kept] + ["\n".join(legend + ([note] if note else []))]
 
         manifest = [f"{r['source']} — {r['shown']} of {r['total_images']} image(s), full-res "
                     f"(downscaled ≤{docreader._VIEW_MAX_DIM}px). Image blocks below, in this order:"]
@@ -1212,16 +1297,22 @@ async def omniseek_view(target: str, kind: str = "auto", sections: str = "", nam
                      + (f" {m['px']}" if m.get("px") else "") for m in r["manifest"]]
         if r.get("note"):
             manifest.append(f"NOTE: {r['note']}")
+        kept, scale, left = await _fit_view([o["data"] for o in r["images"]])
+        labels = [f"[{m['idx']}] {m['name']}" for m in r["manifest"]]
+        labels += [f"#{i + 1}" for i in range(len(labels), len(r["images"]))]
+        note = _fit_note(kept, scale, left, labels)
+        if note:
+            manifest.append(note)
         blocks = ["\n".join(manifest)]
-        blocks += [Image(data=o["data"], format="png") for o in r["images"]]
+        blocks += [Image(data=b, format=f) for b, f in kept]
         return blocks
 
     if k == "video":
         from omniseek.core import vframes
         r = await anyio.to_thread.run_sync(functools.partial(
-            vframes.video_frames, target, start=start or None, duration=duration or None, n=n),
-            limiter=portal.IO_LANE)
-        if r.get("error") or not r.get("sheet"):
+            vframes.video_frames, target, start=start or None, duration=duration or None, n=n,
+            max_images=max_images), limiter=portal.IO_LANE)
+        if r.get("error") or not r.get("sheets"):
             return r
         scene = r.get("sampling") == "scene"
         how = "at detected scene changes" if scene else "evenly sampled"
@@ -1230,12 +1321,24 @@ async def omniseek_view(target: str, kind: str = "auto", sections: str = "", nam
             head += f" ({r['shown']} cuts found, fewer than the {r['requested']} requested)"
         if r.get("duration_total"):
             head += f" (full video {vframes._ts(r['duration_total'])})"
-        head += ". Each cell is labeled with its timestamp:"
-        legend = [head] + [f"  #{m['idx']} @ {m['section_label']}" for m in r["manifest"]]
+        sheets = r["sheets"]
+        head += (", one image per frame" if r.get("per_frame") else
+                 f", tiled into {len(sheets)} image(s) of at most {vframes._GRID_CELLS}") + \
+            ". Each frame is labeled in the picture with its number and timestamp:"
+        legend = [head]
+        for gi, group in enumerate(r["groups"], 1):
+            legend.append(f"  image {gi}: " + ", ".join(
+                f"#{i} @ {r['manifest'][i - 1]['section_label']}" for i in group))
         foot = ("Scene-detected (frames at slide/cut changes); timestamps are approximate."
-                if scene else "Evenly sampled, not scene-detected (too few cuts for scene detection).")
+                if scene else "Evenly sampled, not scene-detected.")
         legend.append(foot + " Pair with omniseek_transcribe for the spoken track.")
-        return [Image(data=r["sheet"], format="png"), "\n".join(legend)]
+        if r.get("note"):
+            legend.append(f"NOTE: {r['note']}")
+        legend.append(f"(got the video in {r['timing'].get('download_s')}s, frames in "
+                      f"{r['timing'].get('frames_s')}s)")
+        kept, scale, left = await _fit_view(sheets)
+        note = _fit_note(kept, scale, left, [f"image {i + 1}" for i in range(len(sheets))])
+        return [Image(data=b, format=f) for b, f in kept] + ["\n".join(legend + ([note] if note else []))]
 
     # k == "images" (loose image URLs)
     from omniseek.core import docreader
@@ -1247,8 +1350,13 @@ async def omniseek_view(target: str, kind: str = "auto", sections: str = "", nam
     manifest = [f"{r.get('count', 0)} of {len(r['images'])} image(s) delivered in-band (≤1456px):"]
     for i, o in enumerate(r["images"], 1):
         manifest.append(f"  [{i}] {o['url'][:72]}" + ("" if o.get("data") else f"  ⚠ {o.get('error')}"))
+    got = [(i, o) for i, o in enumerate(r["images"], 1) if o.get("data")]
+    kept, scale, left = await _fit_view([o["data"] for _i, o in got])
+    note = _fit_note(kept, scale, left, [f"[{i}]" for i, _o in got])
+    if note:
+        manifest.append(note)
     blocks = ["\n".join(manifest)]
-    blocks += [Image(data=o["data"], format="png") for o in r["images"] if o.get("data")]
+    blocks += [Image(data=b, format=f) for b, f in kept]
     return blocks
 
 
@@ -1839,8 +1947,10 @@ async def omniseek_curator_act(verb: str, candidate_id: str = "", name: str = ""
 # ---------------------------------------------------------------------------
 # omniseek_gather: parallel batch execution ("zoom" primitive)
 # ---------------------------------------------------------------------------
-_GATHER_MAX = 10
-_GATHER_TIMEOUT = 120  # defensive ceiling on the wait_s budget (a hung batch can't stall the call)
+_GATHER_MAX = 30
+# Defensive ceiling on the wait_s budget (a hung batch can't stall the call): a window calling a tool
+# through the bridge waits at most 300 s for one answer, so 240 leaves 60 s.
+_GATHER_TIMEOUT = 240
 # Children still running when omniseek_gather returns (status "warming"). The loop holds only weak
 # references to tasks, so this set keeps them alive until they finish and warm the cache.
 _GATHER_RUNNING: set = set()
@@ -1948,7 +2058,7 @@ async def omniseek_gather(calls: list[dict], wait_s: LenientInt = 60) -> dict:
     """Run N independent read-only eye tools IN PARALLEL, returning results in one response.
 
     Args:
-      calls: [{"tool": "omniseek_search", "args": {...}}, ...]: at most 10, read-only tools only; a call that needs another's result goes in a later gather.
+      calls: [{"tool": "omniseek_search", "args": {...}}, ...]: at most 30, read-only tools only; a call that needs another's result goes in a later gather.
       wait_s: return when all finish or after this many seconds; unfinished calls report status "warming" and keep running (collect later with staleness="cache_only", or repeat the same omniseek_transcribe).
 
     Calls through one rate-gated upstream (several arXiv reads, say) run one after another at its
@@ -2005,11 +2115,14 @@ async def omniseek_gather(calls: list[dict], wait_s: LenientInt = 60) -> dict:
     _ok, shared = await portal.run_io(_count_shared_backend_targets, calls)
     if not _ok:
         shared = _count_shared_backend_targets(calls)
-    for i, c in enumerate(calls):
-        t = loop.create_task(_run_one(i, c))
-        _GATHER_RUNNING.add(t)  # strong reference: a child past wait_s keeps running and warms the cache
-        t.add_done_callback(_gather_child_done)
-        tasks[t] = i
+    # The children's answers come back as ONE answer: they split its body budget (body_cap); a task
+    # copies the context it is created in, so each child windows its body to its share.
+    with body_cap.share(len(calls)):
+        for i, c in enumerate(calls):
+            t = loop.create_task(_run_one(i, c))
+            _GATHER_RUNNING.add(t)  # strong reference: a child past wait_s keeps running and warms the cache
+            t.add_done_callback(_gather_child_done)
+            tasks[t] = i
 
     # Return fast results within the wait_s budget; let slow ones keep warming in the background
     # (never cancelled: asyncio.wait does not cancel what is still pending).

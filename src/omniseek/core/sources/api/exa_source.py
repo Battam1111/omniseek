@@ -132,7 +132,7 @@ class ExaAdapter(SourceBase):
                     source_id=r.get("id") or url,
                     url=url,
                     title=(r.get("title") or "(untitled)")[:300],
-                    content=content[:6000],
+                    content=content,
                     author=r.get("author") or None,
                     metadata={"via": "exa-neural", "published": r.get("publishedDate"),
                               "score": r.get("score")},

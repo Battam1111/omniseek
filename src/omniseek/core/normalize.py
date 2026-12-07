@@ -7,7 +7,7 @@ processing doesn't care whether content came from Reddit, Zhihu, or arXiv.
 from __future__ import annotations
 
 import re
-from datetime import date as _date, datetime, timezone
+from datetime import date as _date, datetime, timedelta, timezone
 from typing import Annotated, Any, Optional
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
@@ -68,7 +68,12 @@ LenientBool = Annotated[bool, BeforeValidator(_coerce_bool)]
 # no real seconds stamp reaches it; Unix seconds reach 10**10 only in 2286, and every millisecond stamp
 # after 1973-03-03 is already above 10**11.
 _MS_FROM = 10 ** 11
-_DATE_FORMATS = ("%Y-%m-%d", "%Y-%m", "%Y")
+# A day with no time of day (the month-name forms are what web-search backends give as a hit's
+# ``page_age``: "April 30, 2025", "30 Apr 2025") reads as that day 00:00 UTC, never with the time of now.
+_DATE_FORMATS = ("%Y-%m-%d", "%Y-%m", "%Y", "%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y")
+# "N minutes/hours/days/weeks ago" (a web-search hit's page_age): that long before now.
+_AGO_RE = re.compile(r"(\d+)\s+(minute|hour|day|week)s?\s+ago", re.IGNORECASE)
+_AGO_UNIT_S = {"minute": 60, "hour": 3600, "day": 86400, "week": 7 * 86400}
 
 
 def to_utc(v: Any) -> Optional[datetime]:
@@ -77,8 +82,11 @@ def to_utc(v: Any) -> Optional[datetime]:
     datetime: a naive one is read as UTC, an aware one converted to UTC. date: that day 00:00 UTC.
     int / float: Unix seconds, or milliseconds when it is at least ``_MS_FROM`` (bool is not a number
     here). str: stripped, then ``datetime.fromisoformat`` (3.11+: ``Z``, ``+0800``, fractions, a bare
-    date, ``YYYYMMDD``; a lowercase ``t`` / ``z`` too), then ``YYYY-MM-DD`` (unpadded too), ``YYYY-MM`` and ``YYYY``. A source's own
-    formats (``March 5, 2024``, a date inside a URL) are the source's job; it hands the result here."""
+    date, ``YYYYMMDD``; a lowercase ``t`` / ``z`` too), then ``YYYY-MM-DD`` (unpadded too), ``YYYY-MM``,
+    ``YYYY`` and the month-name days (``April 30, 2025``, ``Apr 30, 2025``, ``30 April 2025``,
+    ``30 Apr 2025``), then ``N minutes/hours/days/weeks ago`` (from now). A day without a time of day is
+    that day 00:00 UTC, never the time of now. A date inside a URL is the source's job; it hands the
+    result here."""
     try:
         if isinstance(v, datetime):
             return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v.astimezone(timezone.utc)
@@ -99,6 +107,9 @@ def to_utc(v: Any) -> Optional[datetime]:
                     return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
                 except ValueError:
                     continue
+            m = _AGO_RE.fullmatch(s)
+            if m:
+                return datetime.now(timezone.utc) - timedelta(seconds=int(m.group(1)) * _AGO_UNIT_S[m.group(2).lower()])
     except (ValueError, OverflowError, OSError, TypeError):
         return None
     return None
@@ -167,6 +178,16 @@ _INLINE_TAGS = frozenset({
 })
 _DROP_TAGS = ("script", "style", "noscript", "template")
 _bs4_quiet = False
+
+
+def author_line(names: Any, head: int = 25, tail: int = 5) -> Optional[str]:
+    """Every author in order, as one line (a paper's senior author is usually last, so a cut after the
+    first few loses the person looked for); only a list longer than head + tail is shortened, in its
+    middle and with the count. None when there is no name. Pure."""
+    out = [str(n).strip() for n in (names or []) if n and str(n).strip()]
+    if len(out) > head + tail:
+        out = out[:head] + [f"... ({len(out)} authors) ..."] + out[-tail:]
+    return ", ".join(out) or None
 
 
 def html_fragment_text(fragment: Any) -> str:

@@ -19,12 +19,17 @@ A PLAIN SENTENCE IS NOT SENT VERBATIM (2026-10-18): arXiv reads bare words as OR
 (its echo of "threshold verifiable random function post-quantum lattice" was ``all:threshold OR
 all:verifiable OR ...``), and its relevance ranked 2007 lattice-QCD physics first. A query with no
 field prefix, no boolean and no time window is sent as its content words ANDed under ``all:``
-(stopwords out: arXiv treats ``all:the`` as a filter). When that match is short, the shared plan in
-``_relax`` asks how many records each word matches on its own and drops the least distinctive word,
-one at a time, until the match is long enough; the order stays arXiv's relevance. (Matching a
-relaxed set in the title, ``ti:``, was measured on 2026-10-18 and was not better.)
-Each result carries
-the word set it matched (``metadata.matched_words``); a legal empty answer leaves an
+(stopwords out: arXiv treats ``all:the`` as a filter). When that match is short, every relaxed word
+set of the shared plan (``_relax``) goes out in ONE more search joined with OR (``_or_query``): at most
+two requests a sentence, 3 s apart (the gate). The first version asked arXiv how many records each word
+matches, one request per word, then one search per dropped word. (Matching a relaxed set in the
+title, ``ti:``, was measured on 2026-10-18 and was not better.)
+arXiv's order inside such a search is not by how many of the words an entry holds, and it does not say
+which branch matched, so the entries are ranked here by the words their title and abstract hold, a rare
+word weighing more (``_relaxed_entries``; a word is held when it starts a word of the text, plural or
+singular), arXiv's order breaking a tie; ``metadata.matched_words`` lists them. An entry of the full
+match carries the full word set and comes first. A Chinese, Japanese or Korean term is not sent
+(``_relax.answerable_terms``: arXiv's titles and abstracts are English). A legal empty answer leaves an
 ``arxiv.no_match`` diagnostic naming the word sets tried, and an answer that is not an Atom feed an
 ``arxiv.unparseable`` one.
 
@@ -44,7 +49,28 @@ HTML version, or whose render has no heading under the title (a source that only
 the abstract with ``metadata.fulltext`` false and the reason. ``/pdf/`` that cannot
 be had (no turn at the gate by the caller's deadline, download failed, no text) falls back to the html of the same id
 (``metadata.fulltext_from`` "html", ``metadata.pdf_reason``); both failing returns None, and the
-diagnostic names both reasons. Other arXiv links (``/abs/``) stay the API lookup by id.
+diagnostic names both reasons. Other arXiv links (``/abs/``) are the lookup by id (below).
+
+LEGACY API 403 (2026-12-02): ``export.arxiv.org/api/query`` began answering HTTP 403 (a bare
+"403 Forbidden" page from arXiv's Fastly edge, ``via: 1.1 google, 1.1 varnish``) between 05:11 and
+08:53 Beijing time, with no eye release in between (c92b3fb70 at 04:57 read it fine at 05:11, and
+answered 403 at 08:53); every User-Agent, http/1.1 and http/2, and 14 check-host.net nodes in Europe,
+Asia and the US got the same 403 while the host's root, /abs/, /pdf/ and /html/ answered 200; arXiv's
+API group, blog and status page said nothing. So the change is arXiv's, not ours. What the adapter
+does now:
+  - search (``_araw_fetch``) and ``ahealth_check`` still use the legacy API: arXiv's only other keyword
+    search is the /search page, which arxiv.org/robots.txt disallows for programs (``Disallow: /search``),
+    so there is nothing to move to. While the 403 lasts a search returns [] with the egress diagnostic,
+    _meta.failed names arxiv HTTP 403, and health reads down; it comes back by itself when arXiv
+    reopens the endpoint. Keyword search over arXiv papers meanwhile: the openalex and alphaxiv sources.
+  - the lookup by id (``arecord``: fetch_url on an /abs/ link, the abstract fallback of an /html/ read,
+    enrich's withdrawal check) reads arXiv's OAI-PMH interface instead (``_arxiv_oai``:
+    ``oaipmh.arxiv.org/oai`` GetRecord, arXivRaw), which arXiv's API terms cover with the same 3 s /
+    one-connection rule, so it rides the same gate. One difference: OAI-PMH gives the latest version
+    only, so a versioned id is answered with the paper's latest version.
+Reliance map: search ``export.arxiv.org/api/query`` (Atom); by id ``oaipmh.arxiv.org/oai`` (arXivRaw);
+full text ``export.arxiv.org/pdf/`` and ``/html/``; all three under upstreams.json "arxiv" /
+"arxiv_export". Probe for the next /eye-fix: ``curl -sI 'https://export.arxiv.org/api/query?id_list=1706.03762'``.
 """
 
 from __future__ import annotations
@@ -60,9 +86,9 @@ import anyio
 import feedparser
 
 from omniseek.core import _guard as _guard_mod
-from omniseek.core import _probe, diag, fetcher, http, upstreams
-from omniseek.core.normalize import Document
-from omniseek.core.sources.api import _arxiv_fulltext, _relax
+from omniseek.core import _probe, diag, fetcher, http, paging, upstreams
+from omniseek.core.normalize import Document, author_line
+from omniseek.core.sources.api import _arxiv_fulltext, _arxiv_oai, _relax
 from omniseek.core.sources.api._base import BaseAPIAdapter
 
 logger = logging.getLogger(__name__)
@@ -97,6 +123,9 @@ _MATCHED_KEY = "omniseek_matched_words"
 _guard = upstreams.guard("arxiv", log=logger)
 _ARXIV_MAX_INFLIGHT = _guard.max_inflight        # 1: the declared single connection
 _ARXIV_MIN_INTERVAL_S = _guard.min_interval_s    # 3.0 s between request starts, all callers + threads
+# arXiv's largest page: "slices of at most 2000 at a time, using the max_results and start query
+# parameters" (https://info.arxiv.org/help/api/user-manual.html, section 3.1.1.4).
+_PAGE_MAX = 2000
 # ONE CONNECTION, not just one request in flight (design decision, 2026-09-29): every arXiv request says
 # "Connection: close". The shared http clients also route export.arxiv.org to a no-keep-alive HTTP/1.1
 # transport (http._one_connection_transport, because the declared terms say max_concurrency 1), so no
@@ -260,6 +289,47 @@ def _and_query(terms: list) -> str:
     return " AND ".join(f"all:{t}" for t in terms)
 
 
+def _or_query(sets: list) -> str:
+    """Several relaxed word sets in one search: ``(all:a AND all:b AND all:c) OR (all:a AND all:b)``
+    (2026-12-02: the 14 sets of an eight-word sentence answered in 3.6 to 7.7 s; leaving out every two
+    words as well made 41 sets, and arXiv answered 400, 500, or after 21 s)."""
+    return " OR ".join(f"({_and_query(s)})" for s in sets)
+
+
+# How many entries of a relaxed search are ranked here (``_relaxed_entries``): what the five sentences of
+# 2026-12-02 were compared with. Provisional: lower it if the answer time grows with it.
+_RELAX_POOL = 50
+_TEXT_WORD_RE = re.compile(r"[^\W_]+")
+
+
+def _stem(word: str) -> str:
+    """A query word cut to the part a plural shares with its singular (policies -> polic, models ->
+    model), kept whole when that would leave fewer than three letters."""
+    for end in ("ies", "es", "s"):
+        if word.endswith(end) and not word.endswith("ss") and len(word) - len(end) >= 3:
+            return word[:-len(end)]
+    return word
+
+
+def _holds(words: set, term: str) -> bool:
+    """Whether a text, as its set of lowercased words, holds ``term``: every word of the term (a
+    hyphenated word's parts, a quoted phrase's words) starts a word of the text, plural or singular."""
+    parts = _TEXT_WORD_RE.findall(term.lower())
+    return bool(parts) and all(any(w.startswith(_stem(p)) for w in words) for p in parts)
+
+
+def _relaxed_entries(entries: list, terms: list, plan: "_relax.Plan") -> list:
+    """The entries of a ``_or_query`` answer, those holding most of the sentence first, each tagged
+    with the terms its title and abstract hold."""
+    scored = []
+    for i, e in enumerate(entries):
+        words = set(_TEXT_WORD_RE.findall(f"{e.get('title') or ''} {e.get('summary') or ''}".lower()))
+        held = [t for t in terms if _holds(words, t)]
+        e[_MATCHED_KEY] = held
+        scored.append((-plan.coverage(held), i, e))
+    return [e for _c, _i, e in sorted(scored, key=lambda x: x[:2])]
+
+
 def _relaxable_terms(query: str, today=None) -> Optional[list]:
     """The terms of a query that goes through the relaxed AND search: a plain sentence with no
     native date range and no time window. None: the query is sent as ``_search_params`` builds it."""
@@ -272,7 +342,7 @@ def _search_params(query: str, limit: int, today=None, terms: Optional[list] = N
     """The arXiv API parameters for a search: relevance order by default, newest first for a
     recency query (see the RECENCY note above). A plain sentence goes out as its terms ANDed under
     ``all:``; ``terms`` overrides them (a relaxed word set)."""
-    params = {"search_query": query, "max_results": max(1, min(limit, 100)),
+    params = {"search_query": query, "max_results": paging.page_size(limit, _PAGE_MAX),
               "sortBy": "relevance", "sortOrder": "descending"}
     native = _NATIVE_RANGE_RE.search(query)
     if native:
@@ -293,6 +363,18 @@ def _search_params(query: str, limit: int, today=None, terms: Optional[list] = N
     return params
 
 
+async def _afeed(params: dict, limit: int) -> Optional[list]:
+    """The entries of a search (``params`` from ``_search_params``) up to ``limit``, paged with
+    ``start``; each page is its own request through the arXiv gate (3 s between starts)."""
+    async def _page(index: int, n: int) -> Optional[list]:
+        p = dict(params, max_results=n)
+        if index:
+            p["start"] = index * n
+        return _read_feed(await _arxiv_aget_text(_API, params=p))
+    return await paging.anumbered(_page, limit, _PAGE_MAX, gap_s=_ARXIV_MIN_INTERVAL_S, label="arxiv",
+                                 key=lambda e: e.get("id"))
+
+
 def _read_feed(xml, url: str = _API) -> Optional[list]:
     """The entries of an Atom answer ([] for a legal empty one), or None when there was no answer
     (the egress already noted why) or it is not an arXiv Atom feed (noted here)."""
@@ -309,26 +391,21 @@ def _read_feed(xml, url: str = _API) -> Optional[list]:
     return []
 
 
-def _total(xml) -> Optional[int]:
-    """``opensearch:totalResults`` of an Atom answer, None when absent."""
+async def arecord(arxiv_id: str) -> Optional[dict]:
+    """arXiv's record of one paper id from OAI-PMH (``_arxiv_oai``), as an Atom-API-shaped entry, through
+    the arXiv gate; None when it was not sent or failed (the egress noted why) or arXiv has no such
+    paper (noted here). The by-id lookup of fetch_url and enrich's withdrawal check both read it."""
+    xml = await _arxiv_aget_text(_arxiv_oai.ENDPOINT, params=_arxiv_oai.params(arxiv_id))
     if not xml:
         return None
-    try:
-        return int(feedparser.parse(xml).feed.get("opensearch_totalresults"))
-    except (TypeError, ValueError):
-        return None
-
-
-def _count_params(term: str) -> dict:
-    # max_results=0 is refused with HTTP 500 (checked 2026-10-18), so one entry rides along.
-    return {"search_query": f"all:{term}", "max_results": 1}
-
-
-def _as_sent(entries: Optional[list], query: str) -> "_relax.Outcome":
-    """A native or windowed query's one answer, in the shape ``_finish`` reads."""
-    if entries is None:
-        return _relax.Outcome([], [], [], "search failed", failed=True)
-    return _relax.Outcome(entries, [query], [[query]])
+    entry = _arxiv_oai.parse_record(xml)
+    if entry is None:
+        code = _arxiv_oai.error_code(xml)
+        diag.note("arxiv.no_record", url=_arxiv_oai.ENDPOINT, body=(
+            f"arXiv OAI-PMH has no record of {arxiv_id}: {code}" if code else
+            f"arXiv OAI-PMH answered {arxiv_id} with something that is not an arXivRaw record: "
+            f"{str(xml)[:300]}"))
+    return entry
 
 
 class ArxivAdapter(BaseAPIAdapter):
@@ -409,60 +486,59 @@ class ArxivAdapter(BaseAPIAdapter):
         return " AND ".join(parts)
 
     @staticmethod
-    def _finish(outcome: "_relax.Outcome", tag: bool = True) -> list:
-        """[] on a failed first search (the egress noted why); a legal empty answer is noted with
-        the word sets tried; each entry is tagged with the word set it matched."""
-        if outcome.failed:
-            return []
-        if outcome.stopped:
-            diag.note("arxiv.relax_stopped", url=_API,
-                      body=f"{outcome.stopped}; word sets tried: {_relax.tried_text(outcome)}")
-        if not outcome.rows:
-            diag.note("arxiv.no_match", url=_API,
-                      body=f"上游回 0 条（试过的词组：{_relax.tried_text(outcome)}）: arXiv answered an "
-                           "Atom feed with totalResults 0")
-            return []
-        if tag:
-            for e in outcome.rows:
-                e[_MATCHED_KEY] = list(outcome.words)
-        return list(outcome.rows)
+    def _no_match(sets: list) -> None:
+        """A legal empty answer, noted with the word sets sent."""
+        diag.note("arxiv.no_match", url=_API,
+                  body=f"上游回 0 条（试过的词组：{_relax.tried_text(sets)}）: arXiv answered an "
+                       "Atom feed with totalResults 0")
 
     def _to_document(self, raw) -> Document:
         return self._entry_to_document(raw)
 
-    # ------------------------------------------------------------- async twins
+    # ------------------------------------------------------------- search
     async def _araw_fetch(self, query: str, limit: int) -> list:
-        """Async ``_raw_fetch``: BYTE-FAITHFUL mirror — same URL, same params (search_query,
-        the max(1,min(limit,100)) clamp and the sort, all built by the one _search_params), the same
-        relaxed plan (_relax.arun over the same search and count requests), same reader, same
-        _finish. ONLY the shared-http egress is swapped for its async form: _arxiv_get_text -> await
-        _arxiv_aget_text (both ride the SAME shared _guard: sema + pace + breaker)."""
+        """A native or windowed query: the one search ``_search_params`` builds. A plain sentence: its
+        terms ANDed, and when that answer is short, every relaxed word set in one more search (module
+        docstring). Both go through the shared arXiv guard (sema + pace + breaker). [] when the first
+        search failed (the egress noted why)."""
         terms = _relaxable_terms(query)
         if terms is None:
-            entries = _read_feed(await _arxiv_aget_text(_API, params=_search_params(query, limit)))
-            return self._finish(_as_sent(entries, query), tag=False)
-
-        async def search(ts):
-            return _read_feed(await _arxiv_aget_text(
-                _API, params=_search_params(query, limit, terms=ts)))
-
-        async def counts(ts):
-            out = {}
-            for t in ts:
-                n = _total(await _arxiv_aget_text(_API, params=_count_params(t)))
-                if n is None:
-                    return None
-                out[t] = n
-            return out
-        return self._finish(await _relax.arun(terms, search, counts,
-                                              want=min(_relax.MIN_HITS, limit)))
+            entries = await _afeed(_search_params(query, limit), limit)
+            if entries == []:
+                self._no_match([[query]])
+            return entries or []
+        asked = _relax.answerable_terms(terms)
+        if not asked:
+            diag.note("arxiv.no_match", url=_API, body=(
+                f"没有发：{_relax.tried_text([terms])} 里能配上英文题名与摘要的词不足两个（中日韩文字的词配不上）"))
+            return []
+        entries = await _afeed(_search_params(query, limit, terms=asked), limit)
+        if entries is None:
+            return []
+        for e in entries:
+            e[_MATCHED_KEY] = list(asked)
+        if len(entries) >= min(_relax.MIN_HITS, limit):
+            return entries
+        plan = await _relax.aplan(asked, leave_one_out=True)
+        if plan.sets:
+            params = dict(_search_params(query, limit, terms=asked), search_query=_or_query(plan.sets))
+            more = await _afeed(params, max(limit, _RELAX_POOL))
+            if more is None:
+                diag.note("arxiv.relax_stopped", url=_API,
+                          body=f"the relaxed search failed; word sets sent: {_relax.tried_text(plan.sets)}")
+            else:
+                have = {e.get("id") for e in entries}
+                entries = entries + _relaxed_entries([e for e in more if e.get("id") not in have], asked, plan)
+        if not entries:
+            self._no_match([asked] + plan.sets)
+        return entries[:limit]
 
     # --------------------------------------------------------------- fetch_url
     @staticmethod
     def _url_route(url: str) -> Optional[tuple]:
         """How fetch_url reads ``url``, sending nothing: ("fulltext", kind, id) for a full-text link,
         ("abstract", id) for any other arXiv paper link, None when this adapter does not read it.
-        arxiv.org/abs/<id> is the API lookup by id (abstract + metadata); arxiv.org/pdf/<id> and
+        arxiv.org/abs/<id> is the lookup by id (abstract + metadata, ``arecord``); arxiv.org/pdf/<id> and
         arxiv.org/html/<id> are the whole paper (_fetch_fulltext)."""
         host = urlparse(url).hostname or ""
         if "arxiv.org" not in host:
@@ -491,14 +567,9 @@ class ArxivAdapter(BaseAPIAdapter):
         return await self._abstract(route[1])
 
     async def _abstract(self, arxiv_id: str) -> Optional[Document]:
-        """The API's record of one id (title, authors, abstract), or None."""
-        xml = await _arxiv_aget_text(_API, params={"id_list": arxiv_id, "max_results": 1})
-        if not xml:
-            return None
-        feed = feedparser.parse(xml)
-        if not feed.entries:
-            return None
-        return self._entry_to_document(feed.entries[0])
+        """arXiv's record of one id (title, authors, abstract) from OAI-PMH, or None."""
+        entry = await arecord(arxiv_id)
+        return self._entry_to_document(entry) if entry is not None else None
 
     # ------------------------------------------------------------ full text
     # _read_pdf / _read_html download a whole file through the arXiv gate and parse it (a PDF's text, a
@@ -677,7 +748,7 @@ class ArxivAdapter(BaseAPIAdapter):
             url=entry_id,
             title=title or "(untitled)",
             content=summary,  # full abstract — no truncation
-            author=", ".join(authors[:5]) + (" et al." if len(authors) > 5 else "") or None,
+            author=author_line(authors),
             date=ArxivAdapter._dt(e.get("published_parsed")),
             tags=cats,
             metadata={

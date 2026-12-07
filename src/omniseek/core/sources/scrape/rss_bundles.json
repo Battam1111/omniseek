@@ -1,7 +1,6 @@
 [
   {
     "name": "agent_tooling_radar",
-    "explicit_only": "tooling and skill radar; monitor-style, explicit-only: kept out of the broad research sweep",
     "description": "Agent/Skill 生态雷达：Claude Code/MCP/Agent SDK 发布 + 研究加速工具(paper-qa/paper-search-mcp/context7/serena)+ eval/observability(inspect/phoenix/langfuse)发布 + awesome-lists(agent-papers/agent-skills/superpowers)+ Latent Space/Simon Willison。盯'存在哪些好工具'的信息差(2026-06-05 基线扫描产物;explicit_only,看门狗/点名才查)",
     "feeds": [
       "https://github.com/anthropics/claude-code/releases.atom",
@@ -92,16 +91,17 @@
   },
   {
     "name": "canada_ai_research",
-    "description": "加拿大 AI 研究所 + tech ecosystem：Vector / CIFAR / UWaterloo CS / Layer 6 / BetaKit / Globe and Mail Tech / Mila / UofT Schwartz Reisman (Amii 经 scrape_js_sites; IVADO 经 ivado_news 源)",
+    "description": "加拿大 AI 研究所 + tech ecosystem：Vector / CIFAR / UWaterloo CS / Layer 6 / BetaKit / Globe and Mail Tech / Mila / UofT Schwartz Reisman / RBC Borealis 研究博客 (Amii 经 scrape_canada; IVADO 经 ivado_news 源)",
     "feeds": [
-      "https://vectorinstitute.ai/feed/",
+      "https://vectorinstitute.ai/wp-json/wp/v2/posts?per_page=30&_fields=id,guid,date_gmt,link,title,excerpt",
       "https://cifar.ca/feed/",
       "https://uwaterloo.ca/computer-science/news/news.xml",
       "https://layer6.ai/feed/",
       "https://betakit.com/feed/",
       "https://www.theglobeandmail.com/arc/outboundfeeds/rss/category/business/technology/",
       "https://mila.quebec/en/rss.xml",
-      "https://srinstitute.utoronto.ca/news?format=rss"
+      "https://srinstitute.utoronto.ca/news?format=rss",
+      "https://rbcborealis.com/feed/?post_type=research-blogs"
     ],
     "cache_ttl": 7200,
     "url_pattern": null
@@ -137,8 +137,7 @@
       "https://distill.pub/rss.xml"
     ],
     "cache_ttl": 86400,
-    "url_pattern": "distill\\.pub",
-    "explicit_only": "archive: Distill.pub 2021 起无限期停更(自发 Distill Hiatus);命名 omniseek_fetch 取可解释性经典,不进广搜避免旧文混入近期论文检索"
+    "url_pattern": "distill\\.pub"
   },
   {
     "name": "frontier_labs",
@@ -182,7 +181,7 @@
   },
   {
     "name": "hk_career_research",
-    "description": "Hong Kong AI / career / 媒体信号：SCMP News + HKFP + info.gov.hk (SenseTime 经 scrape_js_sites). HK PhD 出海+本地路径专用",
+    "description": "Hong Kong AI / career / 媒体信号：SCMP News + HKFP + info.gov.hk (SenseTime 经 scrape_ml_orgs). HK PhD 出海+本地路径专用",
     "feeds": [
       "https://www.scmp.com/rss/91/feed",
       "https://hongkongfp.com/feed/",
@@ -243,7 +242,7 @@
   },
   {
     "name": "singapore_ai_research",
-    "description": "新加坡 AI 学术 + tech ecosystem：NUS News + AI Singapore + Grab Eng + Vulcan Post + Tech in Asia (A*STAR/SMU/SEA-LION 经 scrape_singapore; NTU 经 scrape_js_sites)",
+    "description": "新加坡 AI 学术 + tech ecosystem：NUS News + AI Singapore + Grab Eng + Vulcan Post + Tech in Asia (A*STAR/SMU/SEA-LION 经 scrape_singapore; NTU 经 scrape_singapore)",
     "feeds": [
       "https://news.nus.edu.sg/feed/",
       "https://aisingapore.org/feed/",
@@ -349,7 +348,6 @@
     ],
     "cache_ttl": 7200,
     "url_pattern": "higheredjobs\\.com",
-    "explicit_only": "US 高校 CS·ML 教职/博后 RSS (HigherEdJobs cat 102). JA3/TLS WAF (PerimeterX) 墙 httpx, 经 tls_impersonate (curl_cffi Chrome 指纹) 取真 feed. 命名 omniseek_fetch 用于学术 track. 2026-06-22 经 curl_cffi 复活 (此前因 JA3 墙退役)。",
     "tls_impersonate": true
   },
   {
@@ -391,5 +389,16 @@
     ],
     "cache_ttl": 7200,
     "url_pattern": "blog\\.ml\\.cmu\\.edu"
+  },
+  {
+    "name": "ml_conferences",
+    "description": "NeurIPS / ICML / ICLR 官方博客：获奖公告 (Outstanding Papers / Test of Time / Awards)、投稿与评审政策变化 (如 NeurIPS 对 AI 生成论文的处理)、注册与容量公告、keynote 名单、newsletter. 与 conference_deadlines 互补: 那个只给截稿日期, 这个给公告与政策. (2026-07 到 12 月初 feed 被反爬挡住、绕真浏览器; 2026-12-02 三家 feed 都直接回 10 条)",
+    "feeds": [
+      "https://blog.neurips.cc/feed/",
+      "https://blog.icml.cc/feed/",
+      "https://blog.iclr.cc/feed/"
+    ],
+    "cache_ttl": 21600,
+    "url_pattern": "blog\\.(neurips|icml|iclr)\\.cc"
   }
 ]

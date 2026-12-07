@@ -835,12 +835,14 @@ def _web_search_reopens() -> str:
     if state["active"] != "none":
         return f"the backend serves again now ({state['active']})"
     halves = []
+    if state["relay"]["keyed"] and state["relay"]["cooling_until"]:
+        halves.append((state["relay"]["cooling_s"], "relay", state["relay"]["cooling_until"]))
     if state["brave"]["keyed"] and state["brave"]["cooling_until"]:
         halves.append((state["brave"]["cooling_s"], "brave", state["brave"]["cooling_until"]))
     if not state["ddg"]["disabled"] and state["ddg"]["cooling_until"]:
         halves.append((state["ddg"]["cooling_s"], "ddg", state["ddg"]["cooling_until"]))
     if not halves:
-        return "no half of the backend reopens by itself (Brave unkeyed and the fallback disabled)"
+        return "no half of the backend reopens by itself (the relay and Brave unkeyed, the fallback disabled)"
     secs, half, until = min(halves)
     return f"it reopens at {until} ({half}, in {secs}s)"
 

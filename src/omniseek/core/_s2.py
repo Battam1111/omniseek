@@ -50,7 +50,7 @@ import anyio
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt
 
 from omniseek.core import _guard as _guard_mod
-from omniseek.core import _probe, diag, portal, upstreams
+from omniseek.core import _probe, diag, paging, portal, upstreams
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +262,14 @@ def _failure_text(exc: Exception) -> str:
     return _RL_TEXT if _is_rate_limit(exc) else str(exc)
 
 
+def _note_failed(label: str, exc: Exception) -> None:
+    """The failure's diagnostic: a rate limit as the 429 S2 answered, not the library's exception."""
+    if _is_rate_limit(exc):
+        diag.note(f"s2.{label}", status=429, body=_RL_TEXT)
+    else:
+        diag.note(f"s2.{label}", exc=exc)
+
+
 # The semanticscholar library turns an answered 400 / 404 into exceptions of its own that carry no
 # status (semanticscholar 0.12 ApiRequester: BadQueryParametersException, ObjectNotFoundException);
 # named here so the breaker's one rule (_guard.counts_against_upstream) sees the status S2 answered.
@@ -319,39 +327,34 @@ async def _acall(label: str, afn):
         raise
     except Exception as exc:
         _record_fail(exc)
-        diag.note(f"s2.{label}", body=_RL_TEXT if _is_rate_limit(exc) else None, exc=exc)
+        _note_failed(label, exc)
         raise
 
 
 async def _abounded(label: str, amake_iter, cap: int) -> list:
-    """Iterate a lazy ``PaginatedResults`` HARD-BOUNDED to ``cap`` items, behind the semaphore +
-    breaker, degrading to ``[]`` on any error. ``amake_iter()`` awaits the library's ASYNC call (its
-    first page); the permit + start slot are ``_guard.ahold``.
+    """Collect a lazy ``PaginatedResults`` HARD-BOUNDED to ``cap`` items, behind the semaphore +
+    breaker, degrading to ``[]`` when the first page fails. ``amake_iter()`` awaits the library's
+    ASYNC call (its first page); each later page is ``async_next_page()``. Every page is its own turn
+    at the gate (``_guard.ahold``: permit, then the 1 s start slot) and its own rate-limit retry, so
+    the pages of one call are paced like separate requests.
 
-    CRITICAL (the trap the cartographer comment documents): the semanticscholar lib's ``limit`` is
-    the PAGE SIZE, and iterating a PaginatedResults auto-fetches EVERY page. A famous seed
-    (thousands of citers) would paginate without end (observed: 358s / 3750 nodes / 429 storm /
-    dropped HTTP). So ``amake_iter`` must request a page size of ``cap`` (caller's job) AND the
-    iteration stops at ``cap`` items here (pulling one item PAST cap advanced the lazy results into
-    a needless second HTTP page that hit S2's 429), so the call is bounded no matter how cited the
-    seed is. One page, one request."""
+    The semanticscholar lib's ``limit`` is the PAGE SIZE, and iterating a PaginatedResults
+    auto-fetches EVERY page (a famous seed with thousands of citers once paged without end: 358 s,
+    3750 nodes, a 429 storm). So the pages are fetched here one by one, never by iterating: the
+    caller asks for a page of ``min(cap, the endpoint's largest page)`` and the next page is fetched
+    only while fewer than ``cap`` items are in hand, the lib reports a next page, and the caller's
+    deadline leaves room for it (``paging.room_for_another``). A later page that fails ends the
+    paging with the items already in hand."""
     try:
         _check_open()
 
-        async def _attempt():
+        async def _first():
             async with _guard.ahold(_refuse, request_s=TIMEOUT):
-                results = await amake_iter()
-                out: list = []
-                if cap > 0:
-                    async for item in results:
-                        out.append(item)
-                        if len(out) >= cap:
-                            break
-                return out
+                return await amake_iter()
 
-        out = await _aretry_rl(_attempt)
+        t0 = time.monotonic()
+        results = await _aretry_rl(_first)
         _record_ok()
-        return out
     except S2Down as exc:
         logger.warning("s2 %s skipped: %s", label, exc)
         diag.note(f"s2.{label}", exc=exc)
@@ -359,8 +362,36 @@ async def _abounded(label: str, amake_iter, cap: int) -> list:
     except Exception as exc:  # noqa: BLE001 — bounded iteration degrades to empty
         _record_fail(exc)
         logger.warning("s2 %s failed: %s", label, _failure_text(exc))
-        diag.note(f"s2.{label}", body=_RL_TEXT if _is_rate_limit(exc) else None, exc=exc)
+        _note_failed(label, exc)
         return []
+    if cap <= 0:
+        return []
+    if not hasattr(results, "async_next_page"):
+        return list(results or [])[:cap]
+
+    async def _next():
+        async with _guard.ahold(_refuse, request_s=TIMEOUT):
+            await results.async_next_page()
+
+    # _has_next_page is the lib's own test (semanticscholar 0.x PaginatedResults: the server's
+    # `next` offset or a continuation token, under its max_results).
+    while len(results.items) < cap and results._has_next_page():
+        if not paging.room_for_another(time.monotonic() - t0, _MIN_INTERVAL_S):
+            break
+        t0 = time.monotonic()
+        try:
+            _check_open()
+            await _aretry_rl(_next)
+            _record_ok()
+        except S2Down as exc:
+            diag.note(f"s2.{label}", exc=exc)
+            break
+        except Exception as exc:  # noqa: BLE001 — keep the pages already in hand
+            _record_fail(exc)
+            logger.warning("s2 %s next page failed: %s", label, _failure_text(exc))
+            _note_failed(label, exc)
+            break
+    return list(results.items)[:cap]
 
 
 # ── thin wrappers (cartographer + relations call these instead of raw client) ─
@@ -401,14 +432,29 @@ async def aget_paper(paper_id: str, fields: Optional[list[str]] = None):
     return (await afetch_paper(paper_id, fields))[0]
 
 
+async def aget_papers(paper_ids: list[str], fields: list[str]) -> Optional[list]:
+    """Many paper records in ONE call (/graph/v1/paper/batch, at most 500 ids; an id S2 does not know is left
+    out). None when S2 did not answer, [] when it knows none of them."""
+    if not paper_ids:
+        return []
+    try:
+        return await _acall("get_papers", lambda: get_client()._AsyncSemanticScholar.get_papers(
+            [norm_s2_id(x) for x in paper_ids[:500]], fields=fields))
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ in _LIB_ANSWER_STATUS:
+            return []
+        logger.warning("s2 get_papers (%d) failed: %s", len(paper_ids), _failure_text(exc))
+        return None
+
+
 async def asearch_paper(query: str, limit: int = 10, fields: Optional[list[str]] = None,
                         **kwargs) -> list:
-    """Search papers, HARD-BOUNDED to ``limit`` (page size = limit so iteration can't page through
-    every hit). Extra kwargs (year / venue / min_citation_count) pass through to the lib. Returns a
+    """Search papers, HARD-BOUNDED to ``limit`` (pages of at most 100: /graph/v1/paper/search takes
+    limit <= 100, https://api.semanticscholar.org/api-docs/graph, and the lib refuses more). Extra kwargs (year / venue / min_citation_count) pass through to the lib. Returns a
     list (degrades to [] on error). The library's own async call (the shared client's
     ``_AsyncSemanticScholar``, the object its sync methods drive through asyncio.run, so the total
     deadline of ``_bound_requests`` applies here too), awaited on the caller's loop."""
-    page = min(limit, 100)
+    page = paging.page_size(limit, 100)
     fkw = {"fields": fields} if fields else {}
     return await _abounded(
         "search_paper",
@@ -446,9 +492,10 @@ async def asnippet_search(query: str, limit: int = 20) -> list:
 
 
 async def aget_paper_references(paper_id: str, limit: int, fields: Optional[list[str]] = None) -> list:
-    """A paper's references, HARD-BOUNDED to ``limit`` (page size = limit). Returns the
+    """A paper's references, HARD-BOUNDED to ``limit`` (pages of at most 1000, the endpoint's limit:
+    https://api.semanticscholar.org/api-docs/graph, /paper/{id}/references). Returns the
     edge records (each carries ``.paper`` + ``.intents`` / ``.isInfluential``)."""
-    page = min(limit, 100)
+    page = paging.page_size(limit, 1000)
     fkw = {"fields": fields} if fields else {}
     return await _abounded("get_paper_references",
                            lambda: get_client()._AsyncSemanticScholar.get_paper_references(norm_s2_id(paper_id), limit=page, **fkw),
@@ -456,9 +503,10 @@ async def aget_paper_references(paper_id: str, limit: int, fields: Optional[list
 
 
 async def aget_paper_citations(paper_id: str, limit: int, fields: Optional[list[str]] = None) -> list:
-    """A paper's citations, HARD-BOUNDED to ``limit`` (page size = limit). Returns the
+    """A paper's citations, HARD-BOUNDED to ``limit`` (pages of at most 1000, the endpoint's limit:
+    https://api.semanticscholar.org/api-docs/graph, /paper/{id}/citations). Returns the
     edge records (each carries ``.paper`` + ``.intents`` / ``.isInfluential``)."""
-    page = min(limit, 100)
+    page = paging.page_size(limit, 1000)
     fkw = {"fields": fields} if fields else {}
     return await _abounded("get_paper_citations",
                            lambda: get_client()._AsyncSemanticScholar.get_paper_citations(norm_s2_id(paper_id), limit=page, **fkw),
@@ -505,18 +553,18 @@ async def aget_recommended_papers_from_lists(positive_paper_ids: Iterable[str],
 
 
 async def asearch_author(name: str, limit: int = 10) -> list:
-    """Search authors by name, HARD-BOUNDED to ``limit`` (page size = limit so a
-    common name can't page forever). Returns a list (degrades to [])."""
-    page = min(limit, 10)
+    """Search authors by name, HARD-BOUNDED to ``limit`` (pages of at most 1000, the endpoint's
+    limit: https://api.semanticscholar.org/api-docs/graph, /author/search). Returns a list (degrades to [])."""
+    page = paging.page_size(limit, 1000)
     return await _abounded("search_author",
                            lambda: get_client()._AsyncSemanticScholar.search_author(name, limit=page),
                            limit)
 
 
 async def aget_author_papers(author_id: str, limit: int, fields: Optional[list[str]] = None) -> list:
-    """One author's papers, HARD-BOUNDED to ``limit`` (page size = limit so a prolific
-    author can't page forever). Returns a list (degrades to [])."""
-    page = min(limit, 100)
+    """One author's papers, HARD-BOUNDED to ``limit`` (pages of at most 1000, the endpoint's limit:
+    https://api.semanticscholar.org/api-docs/graph, /author/{id}/papers). Returns a list (degrades to [])."""
+    page = paging.page_size(limit, 1000)
     fkw = {"fields": fields} if fields else {}
     return await _abounded("get_author_papers",
                            lambda: get_client()._AsyncSemanticScholar.get_author_papers(author_id, limit=page, **fkw),

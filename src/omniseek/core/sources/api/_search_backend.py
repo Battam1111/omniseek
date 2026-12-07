@@ -5,7 +5,12 @@ Reaches walled venues WITHOUT scraping them: queries a SEARCH ENGINE with a
 — reads the engine, never hits the walled site with our UA, so it sidesteps every
 robots.txt block on the target.
 
-Backend is pluggable + keyless-by-default:
+Three halves, tried in this order:
+  * relay: a self-hosted relay (upstreams.json "relay_web_search"), whose model runs the
+    native web search. Used when the relay watcher's device key
+    (where.relay_device_key) and the relay's address (SERVICES.tsv 服务/search-relay) are both
+    readable; ``site:`` / ``-site:`` become the tool's allowed / blocked domains. Up to 8 at once,
+    no pacing; 3 failures in a row cool it for 120 s. Any failure falls through to the next half.
   * Brave Search API (robust) when ``<credentials>/brave.json`` has ``api_key``;
   * else DuckDuckGo HTML (keyless, fragile — soft-rate-limits with HTTP 202, so we
     pace, retry, then break the circuit). Drop a Brave key any time to upgrade with
@@ -15,11 +20,11 @@ Backend is pluggable + keyless-by-default:
     reads it). It is in service: the host it posts to, html.duckduckgo.com, allows / in its
     robots.txt (checked 2026-09-29, see that entry's notes).
 
-Both halves are paced + circuit-broken over ONE module-global ledger; ``backend_state()`` is the pure read of it, and when neither half can
+All halves are circuit-broken over ONE module-global ledger (Brave and DDG paced too); ``backend_state()`` is the pure read of it, and when no half can
 serve, ``search_web`` raises instead of sending (a request into a cooling backend buys
 no information and only re-arms the limiter). With the fallback disabled that error is
 ``WebSearchUnavailable``: the callers answer it with an EMPTY result whose diagnostic is
-the error's message (Brave's state + the declared reason), and nothing reaches DuckDuckGo.
+the error's message (the relay's and Brave's state + the declared reason), and nothing reaches DuckDuckGo.
 """
 
 from __future__ import annotations
@@ -28,17 +33,20 @@ import asyncio
 import json
 import logging
 import math
+import re
+import sys
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
 from bs4 import BeautifulSoup
 
-from omniseek.core import _probe, diag, http, portal, upstreams
+from omniseek.core import _guard, _probe, diag, http, portal, upstreams
 from omniseek import where
 
 logger = logging.getLogger(__name__)
@@ -78,6 +86,273 @@ _DDG_SOFT_LIMIT_TRIES = 3     # consecutive HTTP 202s that trip the breaker
 # The last backend failure, one line, for backend_state() to hand the caller. A cooling backend is
 # only actionable if the caller can see WHY it is cooling.
 _last_error: Optional[str] = None
+# The half that served the last call that returned (relay / brave / ddg), for the health ping's message.
+_last_served: Optional[str] = None
+
+# ── the relay half ────────────────────────────────────────────────────────────────────────────────
+# A self-hosted relay; its model runs the route's native web search (upstreams.json
+# "relay_web_search"). Concurrency is declared there (gate.max_inflight 8, enforced by the semaphore
+# below, gate.http_gate false); no minimum interval: the request carries the batch lane, so the relay
+# itself lets interactive traffic go first. Its own breaker: _RELAY_BREAK_AFTER failures in a row cool
+# it _RELAY_COOLDOWN seconds, then the next call tries it again.
+_RELAY_UID = "relay_web_search"
+_RELAY_MODEL = "claude-haiku-5.5"
+_RELAY_ROW = "服务/search-relay"     # SERVICES.tsv row whose 怎么看活着 cell names the relay's /healthz
+_RELAY_HEALTHZ_RE = re.compile(r"https://[^\s'\"]+/healthz")
+_RELAY_MAX_INFLIGHT = int(upstreams.gate_value(_RELAY_UID, "max_inflight"))  # 8, declared
+_RELAY_MAX_TOKENS = 8192
+_RELAY_MAX_USES = 2
+_RELAY_TIMEOUT = 60.0             # one search plus a quoted sentence per result; measured 11 to 23 s with 8 at once
+_RELAY_RETRY_STATUS = (429, 503, 529)
+_RELAY_RETRY_DEFAULT_S = 5.0      # wait before the one resend when the answer carries no Retry-After
+_RELAY_RETRY_MAX_S = 20.0         # a longer Retry-After is not waited for: the call falls to Brave / DDG
+_RELAY_BREAK_AFTER = 3
+_RELAY_COOLDOWN = 120.0
+_RELAY_SNIPPET_MAX = 900          # a result may be quoted several times, about 150 characters each
+_RELAY_BASE_RETRY_S = 300.0       # an unreadable relay address is looked up again after this long
+# Search-tool error codes that are about this query, not the relay: they fall through but do not count
+# toward the breaker (one malformed query must not cool the relay for every venue).
+_RELAY_QUERY_ERRORS = ("invalid_input", "query_too_long")
+# Sites the search tool turns down with a 400 (its crawler is not let in there): 1 of the 14 asked on
+# 2026-12-01. A query for one goes to Brave / DDG at once.
+_RELAY_REFUSED_SITES = ("reddit.com",)
+_RELAY_PROMPT = (
+    "只搜这一次，搜索词照给的原文，不改写、不翻译、不加词。\n"
+    "搜索词：{terms}\n\n"
+    # The citations are what is kept (cited_text, the page's own words); the sentences are not. Measured
+    # 2026-12-01 on one query: 10 of 10 results quoted this way, 0 of 10 when asked for a line per result.
+    "搜完以后，按搜索结果的顺序逐条各写一句这一页说了什么，每一句都引用那一页的原文；没有内容可引的跳过。"
+)
+_SITE_RE = re.compile(r"(?<!\S)(-?)site:(\S+)", re.IGNORECASE)
+
+_relay_lock = threading.Lock()
+_relay_cooldown_until = 0.0       # skip the relay entirely until this wall-clock time
+_relay_consecutive_failures = 0   # failures in a row; a served call clears it
+_relay_base_cache: dict = {"t": 0.0, "url": None, "sig": None}
+_relay_sem: Optional[asyncio.Semaphore] = None
+_relay_sem_loop = None
+
+
+class _RelayFailed(Exception):
+    """The relay half could not answer this call; ``counts`` says whether it counts toward its breaker."""
+
+    def __init__(self, msg: str, counts: bool = True) -> None:
+        super().__init__(msg)
+        self.counts = counts
+
+
+def _services_reader():
+    """The resident-task table reader, scripts/services.py (the same import omniseek.core.sensor uses)."""
+    scripts_dir = Path(__file__).resolve().parents[5] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import services  # noqa: PLC0415 -- late: OmniSeek must import without it
+    return services
+
+
+def _read_relay_base() -> Optional[str]:
+    """The relay's root URL from SERVICES.tsv (服务/search-relay, 怎么看活着: its /healthz without
+    /healthz, as relay_watch.base_url reads it), or None when this deployment has no table or no such row."""
+    if where.services_table() is None:
+        return None
+    try:
+        services = _services_reader()
+        rows = services.load_table()
+        st = services.ST
+    except Exception as exc:  # noqa: BLE001 (no readable table = the relay half is not configured)
+        logger.warning("relay web search: resident-task table unreadable (%s); relay half off", exc)
+        return None
+    for row in rows:
+        if row.get(st.NAME) == _RELAY_ROW:
+            m = _RELAY_HEALTHZ_RE.search(row.get(st.ALIVE) or "")
+            return m.group(0)[:-len("/healthz")] if m else None
+    return None
+
+
+def _relay_table_sig() -> Optional[tuple]:
+    """(path, mtime_ns, size, inode) of the table _read_relay_base reads, or None when there is none to stat."""
+    if where.services_table() is None:
+        return None
+    try:
+        p = _services_reader().services_tsv_path()
+        st = p.stat()
+    except Exception:  # noqa: BLE001 (no table: _read_relay_base says why)
+        return None
+    return (str(p), st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _relay_base() -> Optional[str]:
+    """The relay's root URL, read again whenever SERVICES.tsv changes (its mtime, size or inode), so a moved relay
+    is followed without restarting OmniSeek; while unreadable, looked up again every _RELAY_BASE_RETRY_S."""
+    c = _relay_base_cache
+    sig = _relay_table_sig()
+    if c["t"] and c["sig"] == sig and (c["url"] or time.time() - c["t"] < _RELAY_BASE_RETRY_S):
+        return c["url"]
+    c["url"], c["t"], c["sig"] = _read_relay_base(), time.time(), sig
+    return c["url"]
+
+
+def _relay_key() -> Optional[str]:
+    """The relay watcher's device key (read only; never printed, logged or put in a diagnostic), or None."""
+    try:
+        path = where.relay_device_key()
+        if path is None:
+            return None
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 (absent, unreadable, not registered: the relay half is not configured)
+        return None
+    k = d.get("key") if isinstance(d, dict) else None
+    return k if isinstance(k, str) and len(k) >= 32 else None
+
+
+def _relay_expected() -> bool:
+    """Whether this deployment has a place for the relay key at all (False in the public build)."""
+    try:
+        return where.relay_device_key() is not None
+    except Exception:  # noqa: BLE001 (a table without the name: no place)
+        return False
+
+
+def _relay_creds() -> Optional[tuple[str, str]]:
+    """(root URL, key) when the relay half is configured, else None (treated like an unkeyed Brave)."""
+    key = _relay_key()
+    if not key:
+        return None
+    base = _relay_base()
+    return (base, key) if base else None
+
+
+def split_sites(query: str) -> tuple[str, list[str], list[str]]:
+    """Pure: ``site:a`` / ``-site:b`` operators out of a query -> (the rest, allowed, blocked). The search
+    tool takes one list or the other, never both, so blocked is dropped when allowed is given."""
+    allowed: list[str] = []
+    blocked: list[str] = []
+
+    def take(m: "re.Match") -> str:
+        dom = re.sub(r"^https?://", "", m.group(2).strip("\"'"), flags=re.IGNORECASE).rstrip("/")
+        target = blocked if m.group(1) else allowed
+        if dom and dom not in target:
+            target.append(dom)
+        return " "
+
+    rest = " ".join(_SITE_RE.sub(take, query or "").split())
+    return rest, allowed, ([] if allowed else blocked)
+
+
+def _url_key(url: str) -> str:
+    """A URL as the join key between the tool's results and the answer's citations: no scheme, no www., no
+    fragment, no trailing slash, host lower-cased."""
+    try:
+        p = urlsplit((url or "").strip())
+    except ValueError:
+        return (url or "").strip()
+    host = (p.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = p.path.rstrip("/")
+    return f"{host}{path}" + (f"?{p.query}" if p.query else "")
+
+
+def relay_parse(data: dict, n: int) -> tuple[list[dict], Optional[str], bool]:
+    """Pure parse of a relay /v1/messages answer -> (hits, the search tool's error code or None, searched).
+
+    title, url and page_age come from the tool's results; the snippet is the page's own words, the
+    cited_text of the citations the answer carries for that URL (several are joined, the ** marks of the
+    quoted page dropped), and stays empty when the answer cites nothing from it. What the model wrote
+    itself is not kept."""
+    hits: list[dict] = []
+    seen: set = set()
+    quotes: dict[str, list[str]] = {}
+    error: Optional[str] = None
+    searched = False
+    for block in data.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "web_search_tool_result":
+            searched = True
+            c = block.get("content")
+            if isinstance(c, dict):
+                error = str(c.get("error_code") or "error")
+                continue
+            for r in c or []:
+                if not isinstance(r, dict) or r.get("type") != "web_search_result":
+                    continue
+                url = r.get("url") or ""
+                k = _url_key(url)
+                if not url or k in seen:
+                    continue
+                seen.add(k)
+                hits.append({"title": r.get("title") or "", "url": url, "snippet": "",
+                             "page_age": r.get("page_age") or None})
+        elif kind == "text":
+            for c in block.get("citations") or []:
+                if not isinstance(c, dict):
+                    continue
+                said = str(c.get("cited_text") or "").replace("**", "").strip()
+                kept = quotes.setdefault(_url_key(str(c.get("url") or "")), [])
+                if said and said not in kept:
+                    kept.append(said)
+    for h in hits:
+        h["snippet"] = " … ".join(quotes.get(_url_key(h["url"]), []))[:_RELAY_SNIPPET_MAX]
+    return hits[:n], error, searched
+
+
+def page_date(page_age) -> Optional[datetime]:
+    """A hit's ``page_age`` as an aware UTC datetime for Document.date, or None when it cannot be read.
+    Read by normalize.to_utc, the one place a time is parsed (ISO forms, "April 30, 2025" as that day
+    00:00 UTC, "N minutes/hours/days/weeks ago")."""
+    if not isinstance(page_age, str) or not page_age.strip():
+        return None
+    from omniseek.core.normalize import to_utc
+    return to_utc(page_age)
+
+
+def _relay_slots() -> asyncio.Semaphore:
+    """The relay's in-flight limit on the running loop (one semaphore per loop: a semaphore is loop-bound)."""
+    global _relay_sem, _relay_sem_loop
+    loop = asyncio.get_running_loop()
+    if _relay_sem is None or _relay_sem_loop is not loop:
+        _relay_sem, _relay_sem_loop = asyncio.Semaphore(_RELAY_MAX_INFLIGHT), loop
+    return _relay_sem
+
+
+def _relay_ok() -> None:
+    global _relay_consecutive_failures
+    with _relay_lock:
+        _relay_consecutive_failures = 0
+
+
+def _relay_failed(exc: BaseException) -> str:
+    """Count a relay failure (when it counts), open the breaker on the _RELAY_BREAK_AFTER-th in a row,
+    record it for backend_state, and return the one-line reason."""
+    global _relay_cooldown_until, _relay_consecutive_failures
+    msg = str(exc) if isinstance(exc, _RelayFailed) else f"{type(exc).__name__}: {exc}"
+    tripped = False
+    with _relay_lock:
+        if getattr(exc, "counts", True):
+            _relay_consecutive_failures += 1
+            if _relay_consecutive_failures >= _RELAY_BREAK_AFTER:
+                _relay_cooldown_until = time.time() + _RELAY_COOLDOWN
+                _relay_consecutive_failures = 0
+                tripped = True
+        until = _relay_cooldown_until
+    if tripped:
+        msg += f"; {_RELAY_BREAK_AFTER} in a row, cooling {_RELAY_COOLDOWN:.0f}s until {_clock(until)}"
+    _fail(f"relay: {msg}")
+    return msg
+
+
+def _relay_part(keyed: bool, relay_error: Optional[str]) -> str:
+    """The relay half's state for a no-backend error: unkeyed / failed on this call / cooling."""
+    if not keyed:
+        return "relay unkeyed"
+    if relay_error:
+        return f"relay failed ({relay_error[:200]})"
+    left = _relay_cooldown_until - time.time()
+    return (f"relay until {_clock(_relay_cooldown_until)} ({math.ceil(left)}s)" if left > 0
+            else "relay unavailable")
+
 
 class _BraveUnavailable(Exception):
     """Brave key broken (401/403) or rate-limited (429): back off (then the fallback, if its
@@ -147,9 +422,13 @@ def _ddg_trip() -> RuntimeError:
     exponentially (capped), count the trip, and return the error to raise."""
     global _ddg_cooldown_until, _ddg_consecutive_trips
     with _ddg_lock:
-        cooldown = min(_DDG_COOLDOWN_BASE * 2 ** _ddg_consecutive_trips, _DDG_COOLDOWN_MAX)
-        _ddg_consecutive_trips += 1
-        _ddg_cooldown_until = time.time() + cooldown
+        now = time.time()
+        if _ddg_cooldown_until > now:  # opened by a call that ran beside this one: the same trip, not another
+            cooldown = _ddg_cooldown_until - now
+        else:
+            cooldown = min(_DDG_COOLDOWN_BASE * 2 ** _ddg_consecutive_trips, _DDG_COOLDOWN_MAX)
+            _ddg_consecutive_trips += 1
+            _ddg_cooldown_until = now + cooldown
         until = _ddg_cooldown_until
     logger.warning("ddg soft rate-limited → cooling %.0fs (trip %d)", cooldown, _ddg_consecutive_trips)
     return _fail(f"ddg soft rate-limit; cooling {cooldown:.0f}s until {_clock(until)}")
@@ -178,24 +457,34 @@ def _ddg_parse(html: str, n: int) -> list[dict]:
     return out
 
 
-def _both_cooling(key: Optional[str]) -> RuntimeError:
-    """The BOTH-HALVES-DOWN error: name each half's deadline and say plainly that nothing was sent,
-    so the caller waits the stated seconds instead of retrying into two closed circuits."""
+def _both_cooling(key: Optional[str], relay: str = "relay unkeyed", brave_error: Optional[str] = None,
+                  sent: str = "no request sent") -> RuntimeError:
+    """The error: name each half's deadline and say plainly what was sent, so the caller
+    waits the stated seconds instead of retrying into closed circuits."""
     now = time.time()
-    brave_part = (f"brave until {_clock(_brave_cooldown_until)} "
-                  f"({math.ceil(max(0.0, _brave_cooldown_until - now))}s)") if key else "brave unkeyed"
-    return _fail(f"web-search backend cooling: {brave_part}, ddg until {_clock(_ddg_cooldown_until)} "
-                 f"({math.ceil(max(0.0, _ddg_cooldown_until - now))}s); no request sent")
+    if not key:
+        brave_part = "brave unkeyed"
+    elif brave_error:
+        left = _brave_cooldown_until - now
+        brave_part = f"brave failed ({brave_error[:200]})" + (
+            f", until {_clock(_brave_cooldown_until)} ({math.ceil(left)}s)" if left > 0 else "")
+    else:
+        brave_part = (f"brave until {_clock(_brave_cooldown_until)} "
+                      f"({math.ceil(max(0.0, _brave_cooldown_until - now))}s)")
+    return _fail(f"web-search backend cooling: {relay}, {brave_part}, ddg until {_clock(_ddg_cooldown_until)} "
+                 f"({math.ceil(max(0.0, _ddg_cooldown_until - now))}s); {sent}")
 
 
 def _no_backend(key: Optional[str], ddg_off: Optional[str],
-                brave_error: Optional[str] = None) -> RuntimeError:
-    """The error for a call no half may serve. With the fallback in service it is the both-halves-
+                brave_error: Optional[str] = None, relay: str = "relay unkeyed",
+                relay_sent: bool = False) -> RuntimeError:
+    """The error for a call no half may serve. With the fallback in service it is the all-halves-
     cooling error above; with the fallback disabled by its declaration it is ``WebSearchUnavailable``,
-    naming Brave's state (unkeyed / cooling / this call's failure) and the declared reason."""
+    naming the relay's and Brave's state (unkeyed / cooling / this call's failure) and the declared reason."""
     global _last_error
     if not ddg_off:
-        return _both_cooling(key)
+        sent = ("nothing sent to DuckDuckGo" if (brave_error or relay_sent) else "no request sent")
+        return _both_cooling(key, relay, brave_error, sent)
     left = _brave_cooldown_until - time.time()
     cooling = (f"cooling {math.ceil(left)}s until {_clock(_brave_cooldown_until)}"
                if key and left > 0 else "")
@@ -205,10 +494,10 @@ def _no_backend(key: Optional[str], ddg_off: Optional[str],
         brave = f"brave failed ({brave_error[:200]})" + (f", {cooling}" if cooling else "")
     else:
         brave = f"brave {cooling or 'unavailable'}"
-    sent = "nothing sent to DuckDuckGo" if brave_error else "no request sent"
+    sent = "nothing sent to DuckDuckGo" if (brave_error or relay_sent) else "no request sent"
     # the declared reason first: a diagnostic capture keeps only the head of a long message
     _last_error = (f"web-search backend unavailable: {ddg_off} "
-                   f"(upstreams.json {_FALLBACK_UID}.disabled); {brave}; {sent}")
+                   f"(upstreams.json {_FALLBACK_UID}.disabled); {relay}; {brave}; {sent}")
     return WebSearchUnavailable(_last_error)
 
 
@@ -220,8 +509,8 @@ def search_web(query: str, n: int = 8) -> list[dict]:
 # --- the web search (one implementation; search_web above is its sync entry) ----------------------
 # The Brave 1qps rate gate (_brave_last_call + _brave_lock) reserves the slot under the lock (brief, no
 # IO) then `await anyio.sleep` OFF the lock (a sleep holding _brave_lock on the loop would freeze every
-# coroutine); the network on a shared AsyncHopClient (the redirect rule on every hop; the Brave /
-# DuckDuckGo upstreams themselves are paced by this module, gate.http_gate false, and it backs off on
+# coroutine); the network on a shared AsyncHopClient (the redirect rule on every hop; the relay, Brave and
+# DuckDuckGo upstreams themselves are limited by this module, gate.http_gate false, and it backs off on
 # Retry-After itself, upstreams.SELF_BACKOFF, so its responses are recorded with the deferral off); the
 # DDG 202 backoff via anyio.sleep. The BeautifulSoup parse is pure CPU, on the loop.
 _aclient: Optional[httpx.AsyncClient] = None
@@ -276,6 +565,63 @@ async def _abrave(query: str, n: int, key: str) -> list[dict]:
     return [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("description", "")} for x in web[:n]]
 
 
+def _relay_error_code(resp: httpx.Response) -> str:
+    """The relay's error code ({"type":"error","error":{"message":<code>}}), only the characters a code
+    has (the same reading as relay_watch.error_code); never the body text."""
+    try:
+        m = (resp.json().get("error") or {}).get("message")
+    except Exception:  # noqa: BLE001
+        return ""
+    return re.sub(r"[^a-z0-9_.]", "", str(m or "").lower())[:80]
+
+
+async def _arelay(query: str, n: int, base: str, key: str) -> list[dict]:
+    """One search through the relay: the query's ``site:`` / ``-site:`` become allowed / blocked domains,
+    the rest is the search term, sent as given. A 429 / 503 / 529 is sent once more after its Retry-After
+    (5 s when none, not waited for past _RELAY_RETRY_MAX_S). Raises _RelayFailed on any other outcome
+    than a search that ran."""
+    terms, allowed, blocked = split_sites(query)
+    tool: dict = {"type": "web_search_20250305", "name": "web_search", "max_uses": _RELAY_MAX_USES}
+    if allowed:
+        tool["allowed_domains"] = allowed
+    elif blocked:
+        tool["blocked_domains"] = blocked
+    body = {"model": _RELAY_MODEL, "max_tokens": _RELAY_MAX_TOKENS, "stream": False,
+            "messages": [{"role": "user", "content": _RELAY_PROMPT.format(terms=terms or query)}],
+            "tools": [tool]}
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json",
+               "anthropic-version": "2023-06-01", "x-relay-lane": "batch"}
+    async with _relay_slots():
+        for attempt in range(2):
+            r = await _aget_client().post(base + "/v1/messages", json=body, headers=headers,
+                                          timeout=_RELAY_TIMEOUT)
+            upstreams.observe_response(_RELAY_UID, r, defer_on_429=False)  # upstreams.SELF_BACKOFF
+            if r.status_code in _RELAY_RETRY_STATUS and attempt == 0:
+                ra = upstreams.parse_retry_after(r.headers)
+                wait = _RELAY_RETRY_DEFAULT_S if ra is None else float(ra)
+                if wait <= _RELAY_RETRY_MAX_S:
+                    await anyio.sleep(wait)
+                    continue
+            break
+    if r.status_code != 200:
+        code = _relay_error_code(r)
+        # a 400 / 404 / 410 / 422 is an answer about this request, not the relay's health (_guard's rule)
+        raise _RelayFailed(f"HTTP {r.status_code}" + (f" {code}" if code else ""),
+                           counts=_guard.counts_against_upstream(status=r.status_code))
+    try:
+        data = r.json()
+    except ValueError as exc:
+        raise _RelayFailed("answer is not JSON") from exc
+    if not isinstance(data, dict):
+        raise _RelayFailed("answer is not a JSON object")
+    hits, error, searched = relay_parse(data, n)
+    if error and not hits:
+        raise _RelayFailed(f"search tool error {error}", counts=error not in _RELAY_QUERY_ERRORS)
+    if not searched:
+        raise _RelayFailed(f"the model did not search (stop_reason {data.get('stop_reason')!s:.40})")
+    return hits
+
+
 async def _addg_gate() -> None:
     """Rate gate: serialize DDG calls ≥ _DDG_MIN_INTERVAL apart, so a concurrent venue fan-out can't
     soft-limit it. RESERVE the next slot under the lock (brief, no IO), then wait for it OFF the lock
@@ -300,6 +646,7 @@ async def _addg(query: str, n: int) -> list[dict]:
     transient = 0  # transient network faults this call
     while True:
         await _addg_gate()
+        _ddg_guard()  # again: a call beside this one may have opened the breaker while this one waited
         try:
             r = await _aget_client().post(
                 "https://html.duckduckgo.com/html/",
@@ -337,30 +684,48 @@ async def _addg(query: str, n: int) -> list[dict]:
 
 
 async def asearch_web(query: str, n: int = 8) -> list[dict]:
-    """``site:``-scoped web search → ``[{title, url, snippet}]``. Brave if keyed, else the DDG
+    """``site:``-scoped web search → ``[{title, url, snippet, page_age}]`` (page_age only from the relay;
+    None from the others). The relay if configured, else (or when it fails) Brave if keyed, else the DDG
     fallback unless its declaration disables it.
 
-    Both halves are circuit-broken, so the FIRST thing this does is read the two breakers: when
-    neither can serve it raises WITHOUT sending anything (a request into a cooling backend buys no
-    information and re-arms the limiter). ``backend_state()`` is the pure read of the same ledger.
-    With the fallback disabled, "neither can serve" means Brave is unkeyed, cooling or failing,
-    and the error is ``WebSearchUnavailable`` carrying the declared reason.
+    All halves are circuit-broken, so the FIRST thing this does is read the breakers: when none can
+    serve it raises WITHOUT sending anything (a request into a cooling backend buys no information and
+    re-arms the limiter). ``backend_state()`` is the pure read of the same ledger. With the fallback
+    disabled, "none can serve" means the relay and Brave are unkeyed, cooling or failing, and the error
+    is ``WebSearchUnavailable`` carrying the declared reason.
 
     (CN-engine backends rejected 2026-06-03: cn.bing.com IGNORES the ``site:`` operator
     → returns general web junk; Baidu blocks the bot; Sogou's xhs index is sparse. Brave
-    honors ``site:`` and is the ceiling for safe engine-read CN-walled content.)"""
-    global _brave_cooldown_until
+    honors ``site:``; the relay's search takes the site as an allowed domain.)"""
+    global _brave_cooldown_until, _last_served
+    relay = _relay_creds()
+    relay_error = None
+    refused = any(d.split("/")[0].lower().removeprefix("www.") in _RELAY_REFUSED_SITES
+                  for d in split_sites(query)[1])
+    if relay and not refused and time.time() >= _relay_cooldown_until:
+        try:
+            hits = await _arelay(query, n, *relay)
+        except Exception as exc:  # noqa: BLE001 (any relay failure falls through to Brave / DDG)
+            relay_error = _relay_failed(exc)
+            logger.warning("relay web search failed (%s) → brave/ddg", relay_error)
+        else:
+            _relay_ok()
+            _last_served = "relay"
+            return hits
+    relay_part = _relay_part(bool(relay), relay_error)
     key = _brave_key()
     now = time.time()
     brave_ok = bool(key) and now >= _brave_cooldown_until
     ddg_off = _ddg_off()
     ddg_ok = not ddg_off and now >= _ddg_cooldown_until
     if not brave_ok and not ddg_ok:
-        raise _no_backend(key, ddg_off)
+        raise _no_backend(key, ddg_off, relay=relay_part, relay_sent=bool(relay_error))
     if brave_ok:
         brave_error = None
         try:
-            return await _abrave(query, n, key)
+            hits = await _abrave(query, n, key)
+            _last_served = "brave"
+            return hits
         except _BraveUnavailable as exc:
             _brave_cooldown_until = time.time() + exc.cooldown  # circuit-breaker: stop hitting it
             _fail(f"brave: {exc}")
@@ -373,8 +738,10 @@ async def asearch_web(query: str, n: int = 8) -> list[dict]:
             logger.warning("brave search failed, %s: %s",
                            "no fallback" if ddg_off else "falling back to ddg", exc)
         if not ddg_ok:  # Brave just fell over and the fallback is cooling or disabled
-            raise _no_backend(key, ddg_off, brave_error)
-    return await _addg(query, n)
+            raise _no_backend(key, ddg_off, brave_error, relay=relay_part, relay_sent=bool(relay_error))
+    hits = await _addg(query, n)
+    _last_served = "ddg"
+    return hits
 
 
 def _cooling_until_iso(until: float) -> Optional[str]:
@@ -394,20 +761,35 @@ def backend_state() -> dict:
     another 84s" and "these venues have no such page" are opposite conclusions, and only this
     tells them apart. omniseek_search stamps this into ``_meta.web_search_backend`` when it is not nominal.
 
-    ``active`` is the half a call would use RIGHT NOW ("none" = both closed, so a call sends
-    nothing); ``cooling_s`` is the remaining seconds rounded UP, 0 when that half is open.
+    ``active`` is the half a call would try first RIGHT NOW, in the order relay, brave, ddg ("none" =
+    all closed, so a call sends nothing); ``cooling_s`` is the remaining seconds rounded UP, 0 when
+    that half is open. ``relay.keyed`` / ``brave.keyed`` say whether that half is configured.
     ``ddg.disabled`` is the declared reason the fallback is out of service (None when it serves);
-    a disabled fallback is never ``active`` and its cooldown does not decide ``nominal``."""
+    a disabled fallback is never ``active`` and its cooldown does not decide ``nominal``. In a
+    deployment that has a place for the relay key, an unkeyed relay is not nominal either: the caller
+    then reads that the calls fall to Brave / DDG and their batch rule applies."""
     now = time.time()
+    relay_left = max(0.0, _relay_cooldown_until - now)
     brave_left = max(0.0, _brave_cooldown_until - now)
     ddg_left = max(0.0, _ddg_cooldown_until - now)
+    relay_keyed = _relay_creds() is not None
     keyed = bool(_brave_key())
     ddg_off = _ddg_off()
-    active = ("brave" if (keyed and brave_left <= 0)
-              else ("ddg" if (not ddg_off and ddg_left <= 0) else "none"))
+    if relay_keyed and relay_left <= 0:
+        active = "relay"
+    elif keyed and brave_left <= 0:
+        active = "brave"
+    elif not ddg_off and ddg_left <= 0:
+        active = "ddg"
+    else:
+        active = "none"
     return {
-        "nominal": active != "none" and brave_left <= 0 and (bool(ddg_off) or ddg_left <= 0),
+        "nominal": (active != "none" and relay_left <= 0 and brave_left <= 0
+                    and (bool(ddg_off) or ddg_left <= 0)
+                    and (relay_keyed or not _relay_expected())),
         "active": active,
+        "relay": {"keyed": relay_keyed, "cooling_s": math.ceil(relay_left),
+                  "cooling_until": _cooling_until_iso(_relay_cooldown_until)},
         "brave": {"keyed": keyed, "cooling_s": math.ceil(brave_left),
                   "cooling_until": _cooling_until_iso(_brave_cooldown_until)},
         "ddg": {"cooling_s": math.ceil(ddg_left),
@@ -450,14 +832,14 @@ async def _aping() -> tuple[Optional[bool], str]:
     state = backend_state()
     if state["active"] == "none":
         ddg_off = state["ddg"].get("disabled")
-        if ddg_off and not state["brave"]["keyed"]:
-            # Not a cooldown: no engine this eye may use until a Brave key is configured (or the
+        if ddg_off and not state["brave"]["keyed"] and not state["relay"]["keyed"]:
+            # Not a cooldown: no engine this eye may use until the relay or Brave is keyed (or the
             # declaration enables a fallback). Down, and cached like any real probe result.
-            ok, msg = False, (f"no web-search backend: brave unkeyed; {ddg_off} "
+            ok, msg = False, (f"no web-search backend: relay unkeyed, brave unkeyed; {ddg_off} "
                               f"(upstreams.json {_FALLBACK_UID}.disabled)")
             _ping.update(t=now, ok=ok, msg=msg, noted=[])
             return ok, msg
-        # A probe must not spend the very thing it is checking: both halves are closed, so send
+        # A probe must not spend the very thing it is checking: every half is closed, so send
         # NOTHING. None (not verified), deliberately: a cooldown is a transient state that
         # self-heals, a False here would let the watchdog mark all ten venues down and HIDE them
         # for a blip, and a True would claim a check nobody ran. None moves no
@@ -465,13 +847,14 @@ async def _aping() -> tuple[Optional[bool], str]:
         # after the cooldown sees the truth.
         ddg_part = (f"ddg disabled: {ddg_off}" if ddg_off
                     else f"ddg {state['ddg']['cooling_s']}s")
-        return None, _probe.breaker_open(f"web-search backend cooling: brave "
+        return None, _probe.breaker_open(f"web-search backend cooling: relay "
+                                         f"{state['relay']['cooling_s']}s / brave "
                                          f"{state['brave']['cooling_s']}s / {ddg_part}; will self-heal")
-    backend = "brave" if _brave_key() else "ddg"
+    backend = state["active"]
     with _probe.watching() as led, diag.tap() as noted:
         try:
             await asearch_web("site:example.com test", n=1)  # reachable if no exception (empty is fine)
-            ok, msg = True, f"OK ({backend} backend)"
+            ok, msg = True, f"OK ({_last_served or backend} backend)"
         except Exception as exc:  # noqa: BLE001
             ok, msg = False, f"{backend}: {type(exc).__name__}: {exc}"
             if _probe.says_rate_limited(str(exc)):

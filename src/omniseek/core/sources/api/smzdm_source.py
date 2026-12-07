@@ -18,11 +18,13 @@ import re
 from datetime import datetime, timezone
 from typing import Optional
 
-from omniseek.core import http
+from omniseek.core import http, paging
 from omniseek.core.normalize import Document, jsonsafe, mk_signal
 from omniseek.core.sources.api._base import BaseAPIAdapter
 
 _LIST = "https://api.smzdm.com/v1/list"
+# The list's largest page: 100 (probed 2026-12-01: limit 50 gave 50, 100 and 200 gave 100); offset pages on.
+_PAGE_MAX = 100
 _PRICE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(万)?元")
 
 
@@ -53,7 +55,6 @@ class SmzdmAdapter(BaseAPIAdapter):
     name = "smzdm"
     description = ("什么值得买 好价爆料：按关键词取新品的优惠帖，每条带价格、商城（京东、天猫、抖音商城等）、发帖时间、"
                    "是否已过期、值与评论数、链接。一个商品的历次爆料可当价格走势看；不是官方实时价，也没有登录后才有的历史价曲线。")
-    explicit_only = "shopping prices on request only (an unofficial app list endpoint; upstream gate smzdm_api)"
     kind = "lookup"
     domains = ["shopping"]
     regions = ["cn"]
@@ -62,18 +63,22 @@ class SmzdmAdapter(BaseAPIAdapter):
     rank_locally = True   # the list mixes in loosely related posts (a camera bag for 「RX 6600」); BM25 drops them
     license = "upstreams:smzdm_api"
 
-    def _url(self, query: str, limit: int) -> tuple[str, dict]:
-        return _LIST, {"keyword": query, "type": "good_price", "offset": 0, "limit": max(1, min(int(limit), 50))}
+    def _url(self, query: str, limit: int, offset: int = 0) -> tuple[str, dict]:
+        return _LIST, {"keyword": query, "type": "good_price", "offset": offset,
+                       "limit": paging.page_size(limit, _PAGE_MAX)}
 
     def _raw_fetch(self, query: str, limit: int) -> list:
-        url, params = self._url(query, limit)
-        resp = http.get(url, params=params, timeout=15)
-        if resp is None:
-            raise RuntimeError("smzdm list: request failed")
-        rows = list_rows(resp.json())
-        if rows is None:
-            raise RuntimeError("smzdm list: not a successful list answer")
-        return rows
+        def _page(index: int, n: int) -> list:
+            url, params = self._url(query, n, index * n)
+            resp = http.get(url, params=params, timeout=15)
+            if resp is None:
+                raise RuntimeError("smzdm list: request failed")
+            rows = list_rows(resp.json())
+            if rows is None:
+                raise RuntimeError("smzdm list: not a successful list answer")
+            return rows
+        return paging.numbered(_page, limit, _PAGE_MAX, label=self.name,
+                               key=lambda r: r.get("article_id")) or []
 
     def _to_document(self, raw) -> Optional[Document]:
         url, title = raw.get("article_url"), raw.get("article_title")

@@ -34,6 +34,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from typing import Any, Optional
 from urllib.parse import urljoin, urlsplit
 
@@ -42,6 +43,7 @@ import httpx
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_fixed, wait_random
 
 from omniseek.core import _guard, _netguard, _probe, cache, diag, portal, upstreams
+from omniseek.core import backup_route as _backup_route
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +71,15 @@ if importlib.util.find_spec("sniffio") is None:
 # reserved start.
 _guard.register_unsent(httpx.ConnectError, httpx.ConnectTimeout)
 
+# How a diag record of a request the gate turned away (nothing sent) begins; an adapter that reads the
+# records of its own request tells "not sent" from "sent and failed" by it.
+GATE_NOT_SENT = "declared upstream gate, request not sent"
+
 
 def _gate_note(method: str, url: str, exc: BaseException) -> None:
     logger.info("http.%s: %s", method.lower(), exc)
     diag.note(f"http.{method.lower()}", method=method, url=url, status=None,
-              body=f"declared upstream gate, request not sent: {exc}")
+              body=f"{GATE_NOT_SENT}: {exc}")
 
 
 # ONE CONNECTION AT A TIME (arXiv's terms: "limit requests to a single connection at a time"). The
@@ -268,6 +274,17 @@ def _with_connection_close(url: str, headers: dict) -> dict:
 
 USER_AGENT = "Mozilla/5.0 (compatible; omniseek/0.1)"
 DEFAULT_TIMEOUT = 20
+
+
+def patient(timeout: int) -> int:
+    """``timeout``, or what is left of the caller's deadline when that is longer, for a source whose ONE
+    request is all it has (no second address to fall back to): a caller that named it waits 45 s, and a
+    request ended at 15 s answered nothing (zenodo 2026-12-02: 8 to 60 s a request, half of them ended).
+    The broad sweep's deadline is shorter than any of these timeouts, so it waits as it did."""
+    until = _guard.current_deadline()
+    return timeout if until is None else max(timeout, int(until - time.monotonic()))
+
+
 MAX_BYTES = 30 * 1024 * 1024  # 30MB hard cap on a single response body — a feed/JSON
                               # bigger than this is almost certainly a hijack/misconfig;
                               # stream + abort rather than buffer it all and OOM the daemon.
@@ -299,6 +316,15 @@ def _transient_retry(retry_transient: bool, url: str) -> dict:
         before_sleep=lambda state: diag.note("http.retry_transient", url=url, exc=state.outcome.exception()),
         reraise=True,
     )
+
+
+async def _connected(send: Any, url: str) -> Any:
+    """``send()``, once more when the connection was never made (nothing went out): the retry the shared
+    helpers have, for a module's own client. letpub.com.cn drops one handshake in three through our egress
+    (12-02: 5 s, then SSL EOF; the next one answers in 0.4 s), and nsfc_awards answered nothing on those."""
+    async def once() -> Any:
+        return await send()   # a lambda's coroutine is not awaited by tenacity itself
+    return await AsyncRetrying(sleep=anyio.sleep, **_transient_retry(True, url))(once)
 
 
 def _is_transient_connect_error(exc: BaseException) -> bool:
@@ -506,7 +532,7 @@ def _direct_failed(method: str, url: str, *, resp: Optional[httpx.Response] = No
                    exc: Optional[BaseException] = None) -> None:
     try:
         if exc is not None:
-            body = (f"declared upstream gate, request not sent: {exc}"
+            body = (f"{GATE_NOT_SENT}: {exc}"
                     if isinstance(exc, upstreams.UpstreamBusy) else None)
             diag.note("http.direct", method=method, url=url, exc=None if body else exc, body=body,
                       tap_only=True)
@@ -517,7 +543,7 @@ def _direct_failed(method: str, url: str, *, resp: Optional[httpx.Response] = No
             except httpx.ResponseNotRead:   # a stream the caller reads itself: the status alone
                 body = None
             diag.note("http.direct", method=req.method, url=str(req.url), status=resp.status_code,
-                      body=body, tap_only=True)
+                      body=body, tap_only=True, retry_after=diag.retry_after_of(resp.headers))
     except Exception:  # noqa: BLE001 (the record must never break the request it describes)
         pass
 
@@ -536,8 +562,8 @@ async def adirect(method: str, url: str, *, client: Optional[httpx.AsyncClient] 
     ua = next((v for k, v in headers.items() if str(k).lower() == "user-agent"), None)
     own = client is None
     if own:
-        c = httpx.AsyncClient(event_hooks=ahop_hooks(ua), verify=_shared_ssl(),
-                              timeout=DEFAULT_TIMEOUT if timeout is _UNSET else timeout)
+        c = _backup_route.install(httpx.AsyncClient(event_hooks=ahop_hooks(ua), verify=_shared_ssl(),
+                                                   timeout=DEFAULT_TIMEOUT if timeout is _UNSET else timeout))
     else:
         c = client
         if timeout is not _UNSET:
@@ -547,7 +573,7 @@ async def adirect(method: str, url: str, *, client: Optional[httpx.AsyncClient] 
             await gates.enter(url)
             token = _hops_var.set(gates)
             try:
-                r = await c.request(method, url, follow_redirects=follow_redirects, **kwargs)
+                r = await _connected(lambda: c.request(method, url, follow_redirects=follow_redirects, **kwargs), url)
             finally:
                 _hops_var.reset(token)
         upstreams.observe_response(str(r.url), r)
@@ -606,13 +632,17 @@ def _ua_in(headers: Any) -> Optional[str]:
 
 class AsyncHopClient(httpx.AsyncClient):
     """``httpx.AsyncClient`` under the one redirect rule (see above); same constructor and methods,
-    plus ``defer_on_429`` (False only for a module listed in upstreams.SELF_BACKOFF)."""
+    plus ``defer_on_429`` (False only for a module listed in upstreams.SELF_BACKOFF) and
+    ``backup_route`` (the airport-down backup route of eye.backup_route behind its default transport;
+    False for a large download, which does not take it)."""
 
     def __init__(self, *args: Any, event_hooks: Optional[dict] = None, defer_on_429: bool = True,
-                 **kwargs: Any) -> None:
+                 backup_route: bool = True, **kwargs: Any) -> None:
         self._defer_on_429 = defer_on_429
         hooks = ahop_hooks(_ua_in(kwargs.get("headers")), defer_on_429=defer_on_429)
         super().__init__(*args, event_hooks=_hooks_with(hooks, event_hooks), **kwargs)
+        if backup_route and "transport" not in kwargs:
+            _backup_route.install(self)
 
     def _record(self, request: httpx.Request, resp: httpx.Response) -> httpx.Response:
         # the final response, on its own host (a no-op when the response hook has recorded it)
@@ -629,7 +659,7 @@ class AsyncHopClient(httpx.AsyncClient):
         token = _hops_var.set(gates)
         try:
             await gates.enter(str(request.url))
-            resp = await super().send(request, **kwargs)
+            resp = await _connected(lambda: super(AsyncHopClient, self).send(request, **kwargs), str(request.url))
         except BaseException as exc:
             await gates._abort(exc)
             if isinstance(exc, Exception):
@@ -650,8 +680,9 @@ async def adirect_stream(method: str, url: str, *, cookies: Any = None, timeout:
                          **kwargs: Any):
     """``httpx.stream`` under the redirect rule: a one-off ``AsyncHopClient`` (``cookies`` and
     ``timeout`` belong to the client, everything else to the request); the response's gates are held
-    until the body is read or the block ends."""
-    async with AsyncHopClient(cookies=cookies, timeout=timeout) as c:
+    until the body is read or the block ends. A streamed download is a large one: it does not take the
+    airport-down backup route (eye.backup_route)."""
+    async with AsyncHopClient(cookies=cookies, timeout=timeout, backup_route=False) as c:
         async with c.stream(method, url, **kwargs) as resp:
             yield resp
 
@@ -683,14 +714,17 @@ _REDIRECT_STATUS = (301, 302, 303, 307, 308)
 
 
 async def _acurl_hops(creq, method: str, url: str, gates: "upstreams.AsyncHopGates", *,
-                      headers: Optional[dict], max_redirects: int = _CURL_MAX_REDIRECTS, **kw: Any):
+                      headers: Optional[dict], max_redirects: int = _CURL_MAX_REDIRECTS,
+                      backup: bool = False, **kw: Any):
     """Send ``method url`` through the libcurl tier, following redirects HOP BY HOP (curl's own
     following is off), so every hop gets the SSRF check, the redirect rule (``gates``: same host
     continues, another host lets go and takes its own gates) and its host's declared User-Agent.
     301/302/303 turn a non-GET into GET without a body (what browsers do); 307/308 keep both.
     Credentials are not carried to another host. Returns the final response (the caller closes it).
     The gates are held by the calling task; libcurl blocks, so each hop's request (and the SSRF check's
-    DNS lookup) runs on the IO lane, in a copy of this context (the holds' progress renewal sees them)."""
+    DNS lookup) runs on the IO lane, in a copy of this context (the holds' progress renewal sees them).
+    ``backup``: a hop that could not connect while the airport is down is sent once more through the
+    backup route (eye.backup_route.curl_send); only for a small request, never a stream."""
     method = method.upper()
     base_headers = dict(headers) if headers else None
     host0 = urlsplit(url).hostname
@@ -705,9 +739,12 @@ async def _acurl_hops(creq, method: str, url: str, gates: "upstreams.AsyncHopGat
         holds = _guard.active_handles()
         await _guard.adepart(holds)   # the departure spacing of its gates, as the httpx request hook does
         _guard.renew_handles(holds)   # this hop goes out (libcurl reports no "request written" moment)
-        r = await anyio.to_thread.run_sync(
-            functools.partial(creq.request, method, url, impersonate="chrome", headers=hop_headers,
-                              allow_redirects=False, **kw), limiter=portal.IO_LANE)
+        send = functools.partial(creq.request, method, url, impersonate="chrome", headers=hop_headers,
+                                 allow_redirects=False, **kw)
+        if backup:
+            send = functools.partial(_backup_route.curl_send, url,
+                                     lambda proxy, send=send: send(proxy=proxy) if proxy else send())
+        r = await anyio.to_thread.run_sync(send, limiter=portal.IO_LANE)
         _guard.renew_handles(holds)   # its response is back (for a stream: the headers)
         upstreams.observe(url, r.headers, r.status_code)
         loc = r.headers.get("location") if r.status_code in _REDIRECT_STATUS else None
@@ -783,10 +820,16 @@ async def adownload_to_file(url: str, dest: str, *, max_bytes: int,
         raise RuntimeError(f"curl_cffi unavailable: {exc}") from exc
     # Declared gates of every hop (UpstreamBusy is a RuntimeError, raised before that hop is sent),
     # held by this task until the file is written; the body is read on the IO lane (libcurl blocks).
-    async with upstreams.ahop_gates(request_s=_timeout_s(timeout)) as gates:
-        r = await _acurl_hops(_creq, "GET", url, gates, headers=headers, timeout=timeout, stream=True)
-        return await anyio.to_thread.run_sync(
-            functools.partial(_write_download, r, url, dest, max_bytes, info), limiter=portal.IO_LANE)
+    # A large download does not take the airport-down backup route (eye.backup_route): while the airport
+    # is down its failure says so.
+    try:
+        async with upstreams.ahop_gates(request_s=_timeout_s(timeout)) as gates:
+            r = await _acurl_hops(_creq, "GET", url, gates, headers=headers, timeout=timeout, stream=True)
+            return await anyio.to_thread.run_sync(
+                functools.partial(_write_download, r, url, dest, max_bytes, info), limiter=portal.IO_LANE)
+    except Exception as exc:
+        await anyio.to_thread.run_sync(_backup_route.annotate, exc, limiter=portal.IO_LANE)
+        raise
 
 
 def _write_download(r: Any, url: str, dest: str, max_bytes: int, info: Optional[dict]) -> int:
@@ -887,7 +930,7 @@ async def _aimpersonated_request(method: str, url: str, *, timeout: int = DEFAUL
         # declared User-Agent on every hop; UpstreamBusy -> the except below -> None.
         async with upstreams.ahop_gates(request_s=_timeout_s(timeout), check_host=check_host) as gates:
             r = await _acurl_hops(_creq, method, url, gates, headers=headers, timeout=timeout,
-                                  json=json_body, default_headers=browser_headers)
+                                  json=json_body, default_headers=browser_headers, backup=True)
         r.raise_for_status()
         # DECODED-bytes cap (curl_cffi returns already-decoded content). The curl_cffi streaming API
         # (stream=True + iter_content) is not exercisable in this build (curl_cffi is not importable in the
@@ -916,7 +959,8 @@ async def _aimpersonated_request(method: str, url: str, *, timeout: int = DEFAUL
         _resp = getattr(exc, "response", None)
         _st = getattr(_resp, "status_code", None)
         diag.note(f"http.impersonated_{method.lower()}", method=method, url=url,
-                  status=_st if isinstance(_st, int) and _st > 0 else None, exc=exc)
+                  status=_st if isinstance(_st, int) and _st > 0 else None, exc=exc,
+                  retry_after=diag.retry_after_of(getattr(_resp, "headers", None)))
         return None
 
 
@@ -976,14 +1020,20 @@ def _aget_client() -> httpx.AsyncClient:
                 # auto-detection (allow_env_proxies = trust_env AND transport is None). This is HARMLESS
                 # for the current deployment, which egresses via transparent fake-IP TUN (verified 2026-07:
                 # no *_proxy env on OmniSeek-http process, empty scutil --proxies, utun interfaces present),
-                # so httpx never used a proxy anyway. If this eye is ever moved to a PROXY-based egress
+                # so httpx never used a proxy anyway. The one proxied route it has is the airport-down
+                # backup route below, built that way (eye.backup_route). If this eye is ever moved to a PROXY-based egress
                 # (HTTP_PROXY / system proxy), restore proxy support by passing proxy= to the wrapped
                 # AsyncHTTPTransport (or mounts= of AsyncSSRFGuardTransport-wrapped proxied transports) so
                 # the SSRF guard still wraps the proxied connection.
+                # THE BACKUP ROUTE (eye.backup_route) sits between the SSRF guard and the real
+                # transport: while the airport is down, a request that could not connect is sent once
+                # more through egress2's mixed port, proxied on a transport of its own, so the guard
+                # checks that attempt like the first.
                 _aclient = httpx.AsyncClient(
-                    transport=safeurl.AsyncSSRFGuardTransport(_awrapped),
+                    transport=safeurl.AsyncSSRFGuardTransport(_backup_route.wrap(_awrapped)),
                     # one-connection hosts (see _one_connection_transport): their own transport
-                    mounts={f"all://{h}": safeurl.AsyncSSRFGuardTransport(_one_connection_transport())
+                    mounts={f"all://{h}": safeurl.AsyncSSRFGuardTransport(
+                                _backup_route.wrap(_one_connection_transport(), one_connection=True))
                             for h in upstreams.single_connection_hosts()},
                     # every hop: the redirect rule (declared gates) and the declared User-Agent
                     event_hooks={"request": [_aapply_hop_gates, _aapply_declared_user_agent,
@@ -1103,7 +1153,8 @@ async def _arequest_capped(method: str, url: str, *, timeout: int, headers: dict
             except Exception:  # noqa: BLE001
                 bd = None
         _probe.note_error_body(st, bd, where=url)
-        diag.note(f"http.{method.lower()}", method=method, url=url, status=st, body=bd, exc=exc)
+        diag.note(f"http.{method.lower()}", method=method, url=url, status=st, body=bd, exc=exc,
+                  retry_after=diag.retry_after_of(getattr(getattr(exc, "response", None), "headers", None)))
         return None
     finally:
         _count_unreached(deferred)   # no answer from either tier: counted as the hop gates count it

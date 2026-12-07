@@ -48,13 +48,15 @@ import anyio
 
 from omniseek.core import _openalex as oa
 from omniseek.core import _s2
-from omniseek.core import cache, portal
+from omniseek.core import cache, paging, portal
 
 logger = logging.getLogger(__name__)
 
 _AUTHOR_SELECT = "id,display_name,works_count,cited_by_count,last_known_institutions,affiliations"
 _WORKS_SELECT = "id,title,publication_year,authorships"
-_MAX_WORKS = 200  # OpenAlex per-page hard max; one author's neighborhood in one call
+# One author's neighborhood: the newest this many works, oa.PAGE_MAX a call; an author with fewer costs fewer calls
+# (200 in one call until 2026-12-01, OpenAlex's legacy page size, which left out a prolific author's older coauthors).
+_MAX_WORKS = 1000
 
 # Cache TTLs (the same disk cache + idiom the sibling cartographer.py uses for identically-shaped
 # graph work). Relations re-fetches OpenAlex/S2 LIVE against the shared metered key on every call —
@@ -85,7 +87,7 @@ from omniseek.core.recall import graph  # noqa: E402 — the graph write verb + 
 # graph data must stay within that union. relations owns the PERSON layer the cartographer
 # deferred (phase 3 taps table row): person/institution nodes, and the coauthored / affiliated / same_as
 # edges from the three clean-structured layers. THE MINT RULE (design "Mint the product"): a tap
-# mints what its tool RETURNS, never its internal fetch material — coauthors pulls up to 200 works
+# mints what its tool RETURNS, never its internal fetch material — coauthors pulls up to _MAX_WORKS works
 # per author as COUNTING material and mints none of it; the returned top_coauthors / bridges /
 # pairwise edges (the product) are what mint. same_as here is the A-tier name_match candidate from
 # resolve_identity's likely_same_person groups (the agent ratifies via omniseek_ruling); institution
@@ -533,11 +535,14 @@ async def _aoa_author_works(author_id: str, fresh: bool = False) -> list[dict]:
         cached = await _cache_get(key)
         if cached is not None:
             return cached
-    data = await oa.aget_json("/works", {"filter": f"author.id:{author_id}",
-                                         "sort": "publication_date:desc",
-                                         "per-page": _MAX_WORKS, "select": _WORKS_SELECT})
+    async def _page(index: int, n: int) -> list:
+        data = await oa.aget_json("/works", {"filter": f"author.id:{author_id}",
+                                             "sort": "publication_date:desc",
+                                             "per-page": n, "page": index + 1, "select": _WORKS_SELECT})
+        return data.get("results") or []
     works = []
-    for w in (data.get("results") or []):
+    for w in (await paging.anumbered(_page, _MAX_WORKS, oa.PAGE_MAX, label="relations author works",
+                                     key=lambda w: w.get("id")) or []):
         ids, names = [], {}
         for a in (w.get("authorships") or []):
             au = a.get("author") or {}
@@ -624,7 +629,7 @@ async def _aresolve_one(token: str, hint: str, source: str, paper: str = "", fre
 
 
 async def acoauthors(authors: list[str], source: str = "openalex", hints: Optional[list[str]] = None,
-                     papers: Optional[list[str]] = None, per_author_works: int = 200,
+                     papers: Optional[list[str]] = None, per_author_works: int = _MAX_WORKS,
                      fresh: bool = False) -> dict:
     """Co-authorship layer. Pass names and/or ids (single source per call — OpenAlex 'A…'
     ids and S2 numeric ids do not mix in one graph).

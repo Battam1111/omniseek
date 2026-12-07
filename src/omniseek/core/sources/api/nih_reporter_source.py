@@ -24,8 +24,8 @@ which is why this is a thin coded adapter rather than a declarative config row.
 A thin BaseScrapeAdapter subclass: the cache check / atomic set_docs / self-
 registration ritual lives in the base; this declares its facets and fills the two
 hooks. rank stays default-False (the endpoint returns its own relevance order for
-advanced_text_search). explicit_only: US-only federal biomedical grants are a
-named, deliberate drill (by topic / PI / organization), not broad-fan-out fodder.
+advanced_text_search). US-only federal biomedical grants, searched by topic / PI / organization;
+in the broad sweep.
 
 Recon trail: the sandbox DNS-blackholes api.reporter.nih.gov, so field names are
 from the spec/probe handed to the source-builder; OmniSeek host live-verifies the
@@ -57,8 +57,6 @@ class NIHReporterAdapter(BaseScrapeAdapter):
     domains = ["funding"]
     regions = ["us"]
     modes = ["STRUCTURE"]
-    explicit_only = ("nih_reporter: US-only federal biomedical grants, a named drill "
-                     "(by topic / PI / organization), not broad-fan-out fodder")
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
         # Async ``_raw_fetch``: BYTE-FAITHFUL mirror — same URL, same body, same timeout, same

@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 # PROVISIONAL. Transcriptions the whole machine runs at once, counting download, decode and recognition.
 # Derivation: recognition is the expensive stage and runs one at a time (one worker per eye process,
 # and the inference lock below makes it one per machine): a second recognition would add a second
-# worker of up to its cap (5376 MB, 7168 for diarization; CAPS_DEFAULT), while the machine budget (the 10-11 memory readings, section 3.2: 16384
+# worker of up to its cap (7168 MB for either model family; CAPS_DEFAULT), while the machine budget (the 10-11 memory readings, section 3.2: 16384
 # MB minus 7875 wired at p50, the 15% free reserve 2458 and 9 Copilot workers at 504 MB) leaves 1515 MB
 # at p50, less than one worker. With recognition serial, more transcriptions in flight cannot finish
 # sooner; they only hold disk (a bilibili slice downloads the whole audio, up to 500 MB, plus a 16 kHz
@@ -68,7 +68,8 @@ MAX_SEGMENTS_DEFAULT = 2
 # docs/speech-worker for 11-10):
 #   SenseVoice (flat and segments): loaded 2874 MB (2843 on 11-10), largest generate peak 5225 MB (10 min
 #     clip; 30 and 87 min clips peaked lower; 4227 on 11-10 in the worker), so TRANSIENT 5225 - 2874 = 2351
-#     MB; the peak rounded up to 256 MB is the cap: 5376.
+#     MB. The cap is 7168, the same as diarization's: on 12-01 15:58 one bilibili transcription with 0
+#     jobs ahead of it reached 5837 MB and was killed at the old cap of 5376 (the 5225 peak rounded up).
 #   Diarization (Paraformer-zh + cam++ + ct-punc + fsmn-vad, batch DIAR_BATCH_S = 30): loaded 5105 MB (its
 #     load itself peaks at 6334), job peaks 6372 MB (10 min) and 6864 MB (30 min), so TRANSIENT 6864 - 5105
 #     = 1759 MB; the cap is 6864 rounded up: 7168. PROVISIONAL: it grows about 25 MB per audio minute
@@ -76,7 +77,7 @@ MAX_SEGMENTS_DEFAULT = 2
 #     stopped with an error asking for a shorter slice. The 87 min run was not made (resource rule).
 # Calibration: every job logs the worker's peak and every kill its footprint; a family whose jobs keep
 # ending in "over its memory cap" on slices of 30 min or less needs its cap read again.
-CAPS_DEFAULT = {"sv": (5376, 2351), "diar": (7168, 1759)}
+CAPS_DEFAULT = {"sv": (7168, 2351), "diar": (7168, 1759)}
 _CAP_ENV = {"sv": "OMNISEEK_ASR_WORKER_CAP_MB", "diar": "OMNISEEK_ASR_DIAR_CAP_MB"}
 # PROVISIONAL. A job's time limit is START_ALLOWANCE_S plus the audio length times RTF_LIMIT. Derivation:
 # a cold worker spent 26 s importing torch and funasr and 6 to 14 s loading SenseVoice (the 10-11 memory

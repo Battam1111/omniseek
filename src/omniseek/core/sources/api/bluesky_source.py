@@ -21,7 +21,7 @@ from atproto import AsyncClient, models
 from atproto_client.client.session import Session
 from atproto_client.models.utils import get_model_as_dict, get_or_create
 
-from omniseek.core import _probe, auth, cache, http, upstreams
+from omniseek.core import _probe, auth, backup_route, cache, http, paging, upstreams
 from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
 from omniseek import where
 from omniseek.core.sources._base import SourceBase
@@ -81,11 +81,18 @@ def _xrpc_url(pds_endpoint: str, nsid: str) -> str:
     return f"{base}/{nsid}"
 
 
-def _search_params(query: str, limit: int) -> dict:
+# searchPosts takes limit 1 to 100 and pages with the answer's `cursor` (the lexicon
+# app.bsky.feed.searchPosts, https://docs.bsky.app/docs/api/app-bsky-feed-search-posts).
+_PAGE_MAX = 100
+
+
+def _search_params(query: str, limit: int, cursor: Optional[str] = None) -> dict:
     """searchPosts query parameters exactly as atproto sends them (its Params model, lexicon defaults
     such as sort=latest included)."""
-    return get_model_as_dict(get_or_create({"q": query, "limit": min(limit, 100)},
-                                           models.AppBskyFeedSearchPosts.Params))
+    raw = {"q": query, "limit": paging.page_size(limit, _PAGE_MAX)}
+    if cursor:
+        raw["cursor"] = cursor
+    return get_model_as_dict(get_or_create(raw, models.AppBskyFeedSearchPosts.Params))
 
 
 def _xrpc_response(exc):
@@ -118,10 +125,12 @@ class BlueskyAdapter(SourceBase):
         """atproto (0.0.65) sends through an httpx.AsyncClient it keeps at ``client.request._client``:
         give it the lease renewal by progress (the request sent, its headers and each block of its body
         renew the Bluesky gate's lease, design decisions of 2026-09-29 on section 17.5, item 2, and on
-        a review finding) and read its timeout for the lease. None when
+        a review finding), put the airport-down backup route behind it (eye.backup_route), and read its
+        timeout for the lease. None when
         the library keeps it elsewhere: then the permit has no lease and is held until given back."""
         try:
             hc = client.request._client
+            backup_route.install(hc)
             hooks = dict(hc.event_hooks)
             for kind, extra in http.aprogress_hooks().items():   # sent, headers, every block of the body
                 hooks[kind] = list(hooks.get(kind, [])) + extra
@@ -162,7 +171,7 @@ class BlueskyAdapter(SourceBase):
         return self._client
 
     async def asearch(self, query: str, limit: int = 10) -> list[Document]:
-        """The search itself is one XRPC GET (searchPosts) sent with the kept session's access token
+        """Each page of the search is one XRPC GET (searchPosts, cursor paging) sent with the kept session's access token
         through http.aget, under the declared Bluesky gate, and the answer is parsed into the atproto
         model the client's own ``search_posts`` returns. The session is the atproto client's own (login
         and token refresh are atproto's), so no second session exists to rotate tokens against it; its
@@ -174,12 +183,12 @@ class BlueskyAdapter(SourceBase):
 
         key = cache.make_key("bluesky", "search", query, limit)
 
-        async def _aget() -> Optional[list[Document]]:
+        async def _page(cursor: Optional[str], n: int) -> paging.PageResult:
             try:
                 async with upstreams.ahold("bluesky", request_s=self._request_s):
                     resp = await http.aget(
                         _xrpc_url(session.pds_endpoint, "app.bsky.feed.searchPosts"),
-                        params=_search_params(query, limit),
+                        params=_search_params(query, n, cursor),
                         headers={"Authorization": f"Bearer {session.access_jwt}"},
                         timeout=self._request_s or http.DEFAULT_TIMEOUT)
                 if resp is None:
@@ -188,15 +197,20 @@ class BlueskyAdapter(SourceBase):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Bluesky search failed: %s", exc)
                 return None  # a failure: not cached
+            return list(response.posts or []), getattr(response, "cursor", None)
 
-            docs = self._posts_to_documents(response, limit)
-            return docs
+        async def _aget() -> Optional[list[Document]]:
+            posts = await paging.apages(_page, limit, _PAGE_MAX, label="bluesky",
+                                        key=lambda p: getattr(p, "uri", None))
+            if posts is None:
+                return None
+            return self._posts_to_documents(posts, limit)
 
         return await self._acached(key, lambda docs: 900 if docs else 300, _aget)
 
-    def _posts_to_documents(self, response, limit: int) -> list[Document]:
+    def _posts_to_documents(self, posts: list, limit: int) -> list[Document]:
         docs: list[Document] = []
-        for post in (response.posts or [])[:limit]:
+        for post in (posts or [])[:limit]:
             try:
                 docs.append(self._post_to_document(post))
             except Exception as exc:  # noqa: BLE001

@@ -16,7 +16,8 @@ Acquisition (OmniSeek's bulk-file pattern, shared via _bulk_funding):
 
 Structure verified live 2026-06-22 (5 sheets; G&A_S&B = 38 cols incl. ApplicationTitle/Abstract/
 Keywords; row1 = Nemer / University of Ottawa). Empty cells arrive as None or the literal "None"
-string — both normalized to "". explicit_only: a named-query lookup like sshrc_awards / nsf_awards.
+string — both normalized to "". In the broad sweep like sshrc_awards / nsf_awards: the bulk file is
+cached for the month, so a query is a local keyword filter.
 """
 
 from __future__ import annotations
@@ -74,7 +75,6 @@ class CIHRGrantsAdapter(BulkFundingBase):
         "不覆盖的. 开放数据为逐年 bulk XLSX (FY2025-26 ~12MB, 无查询 API; openpyxl 解析). 逐笔奖助: 获奖人 + "
         "机构/系 + 金额(CAD) + program + 主题/类别 + 标题/摘要/关键词. 仅收 AI/ML/NLP 相关切片. 命名钻取 (omniseek_search 单源 raw)."
     )
-    explicit_only = "CIHR 加拿大健康经费 临床-AI/NLP 切片 (bulk XLSX, 命名钻取 (omniseek_search 单源 raw)); 月级刷新"
     domains = ["funding"]
     regions = ["ca"]
     modes = ["STRUCTURE"]

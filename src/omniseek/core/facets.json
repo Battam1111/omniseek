@@ -80,7 +80,6 @@
   "scrape_singapore": {"domains": ["news", "immigration"], "regions": ["sg"], "modes": ["RECALL", "MONITOR"]},
   "scrape_canada": {"domains": ["news", "papers"], "regions": ["ca"], "modes": ["RECALL", "MONITOR"]},
   "scrape_hongkong": {"domains": ["news"], "regions": ["hk"], "modes": ["RECALL", "MONITOR"]},
-  "scrape_js_sites": {"domains": ["news"], "modes": ["UNWALL", "RECALL", "MONITOR"]},
 
   "reddit": {"kind": "lookup", "domains": ["community"], "modes": ["STRUCTURE", "MONITOR"]},
   "bluesky": {"kind": "lookup", "domains": ["social"], "modes": ["UNWALL", "MONITOR"]},

@@ -155,7 +155,7 @@ def _search_row_to_doc(r: dict) -> Optional[Document]:
 
 
 def _compact_comments(comments) -> list[dict]:
-    """The community threads folded to a compact, agent-facing shape: {title, body[:300], upvotes,
+    """The community threads folded to a compact, agent-facing shape: {title, body, upvotes,
     author}. Only well-formed dicts survive."""
     compact: list[dict] = []
     for c in comments or []:
@@ -165,7 +165,7 @@ def _compact_comments(comments) -> list[dict]:
         uname = author.get("username") if isinstance(author, dict) else None
         compact.append({
             "title": c.get("title"),
-            "body": (c.get("body") or "")[:300],
+            "body": c.get("body") or "",
             "upvotes": c.get("upvotes"),
             "author": uname,
         })

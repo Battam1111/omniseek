@@ -35,6 +35,19 @@ ingest kept the cache warm at every health round (ingest at :06 of 01/07/13/19h,
 streak. One read is the 4 pages of the list; the health round's read refills the cache the next
 ingest then reads, so the daily request count stays where it was. A 429 is not verified (None) with
 the time the quota resets (``X-RateLimit-Reset`` / ``Retry-After``).
+
+Per-benchmark scores (read in the OpenAPI spec, 2026-12-07): the Pro shape's ``evaluations`` carries
+``terminalbench_hard``, ``terminalbench_v2_1``, ``terminalbench_v4_0``, ``terminalbench_v4_1`` and
+``terminalbench_science`` among the per-benchmark fields, each documented "Pro tier only. Omitted on
+Free tier"; ``/api/v2/language/models`` and ``/api/v2/language/agents/coding`` (the coding-agents board
+with its per-benchmark scores) are "Pro+ only" (a Free key gets 403). With the Free key OmniSeek holds,
+no benchmark score is in any answer, so none is decoded here. Terminal-Bench's own boards are the
+``terminal_bench`` source.
+
+Speed: the spec says every ``performance`` field (the median tok/s and TTFT across providers) returns
+null from 2026-12-10 and points to ``performance_v3`` (headline means). The slim row takes the
+``performance_v3`` mean when the answer has it, else the ``performance`` median, and names which in
+``speed_basis``.
 """
 
 from __future__ import annotations
@@ -75,6 +88,10 @@ _EVAL_KEYS = ("artificial_analysis_intelligence_index",
 # other eval keys than the retired v2/data rows did).
 _CACHE_PARTS = ("llm_leaderboard", "models", "free")
 _UPSTREAM = "artificial_analysis"  # its entry in upstreams.json (the rate-limit readings live there)
+
+
+def _first(*vals):
+    return next((v for v in vals if v is not None), None)
 
 
 class ModelsUnavailable(RuntimeError):
@@ -128,6 +145,7 @@ class LLMLeaderboardAdapter(SourceBase):
         "(金融会计/战略运营/法律/医疗/工程/经济), $/1M tokens, tok/s, 发布日期). "
         "领域脉搏的结构化层: 空 query=按智能指数排序; 关键词过滤模型/厂商 "
         "('claude' / 'deepseek' / 'openai'). 新模型上榜=watchtower 新条目. "
+        "不含分项基准 (免费档不给; Terminal-Bench 分数用 terminal_bench 源). "
         "Data by Artificial Analysis (attribution required)"
     )
 
@@ -172,13 +190,18 @@ class LLMLeaderboardAdapter(SourceBase):
             ev = m.get("evaluations") or {}
             pr = m.get("pricing") or {}
             perf = m.get("performance") or {}
+            v3 = m.get("performance_v3") or {}
             slim.append({
                 "name": m.get("name"),
                 "slug": m.get("slug"),
                 "creator": ((m.get("model_creator") or {}).get("name")) or "",
                 "release_date": m.get("release_date"),
-                "tps": perf.get("median_output_tokens_per_second"),
-                "ttft": perf.get("median_time_to_first_token_seconds"),
+                "tps": _first(v3.get("mean_output_tokens_per_second"),
+                              perf.get("median_output_tokens_per_second")),
+                "ttft": _first(v3.get("mean_time_to_first_token_seconds"),
+                               perf.get("median_time_to_first_token_seconds")),
+                "speed_basis": ("performance_v3 mean" if v3.get("mean_output_tokens_per_second") is not None
+                                else "performance median"),
                 "price_in": pr.get("price_1m_input_tokens"),
                 "price_out": pr.get("price_1m_output_tokens"),
                 "evals": {k: ev.get(k) for k in _EVAL_KEYS if ev.get(k) is not None},
@@ -268,6 +291,7 @@ class LLMLeaderboardAdapter(SourceBase):
                       "release_date": m.get("release_date"), "evals": ev,
                       "price_1m_in": m.get("price_in"), "price_1m_out": m.get("price_out"),
                       "tokens_per_second": m.get("tps"), "ttft_seconds": m.get("ttft"),
+                      "speed_basis": m.get("speed_basis"),
                       "attribution": "Artificial Analysis (artificialanalysis.ai)"},
         )
 

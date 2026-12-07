@@ -40,13 +40,14 @@ import logging
 import os
 import re
 import tempfile
+import threading
 from bisect import bisect_right
 from io import BytesIO
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
-from omniseek.core import _netguard, _optdep, cache, http, portal, safeurl, upstreams
+from omniseek.core import _netguard, _optdep, backup_route, cache, http, portal, safeurl, upstreams
 from omniseek import where
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,17 @@ _SHEET_COLS = 4
 _SHEET_CELL = 260                   # thumbnail box (px)
 _SHEET_PAD = 8
 _SHEET_LABEL = 18                   # caption strip height under each thumbnail (px)
+# In-band size cap for one omniseek_view reply. The laptop / work-PC bridge (omo_mcp_bridge.py)
+# reads the entry's reply through the MCP Python SDK client (mcp 2.3.0), which refuses any one SSE event above
+# httpx2's DEFAULT_MAX_EVENT_SIZE_BYTES = 1 MiB ("Server-sent event exceeded the 1048576 byte limit"), and one
+# tool reply is one event. Images travel as base64 (4/3 of the PNG bytes); the text blocks and the JSON-RPC
+# envelope get the 64 KiB reserve (a 300-entry manifest is ~25 KB).
+_IN_BAND_MAX = 1 << 20
+_IN_BAND_RESERVE = 64 << 10
+_IN_BAND_IMAGES = _IN_BAND_MAX - _IN_BAND_RESERVE
+_FIT_ROUNDS = 6                     # binary-search rounds for the scale (precision (1 - min) / 2**6, about 1.4%)
+_FIT_MIN_SCALE = 0.1                # below a tenth of each side a figure is unreadable; leave images out instead
+_FIT_JPEG_QUALITY = 88              # high enough that text in screenshots stays legible
 # OCR (omniseek_read_document ocr=True) — text-in-pixels (scanned pages, baked-in labels, HEX codes).
 _OCR_MAX_IMAGES = 60                # OCR is per-image work; cap per document for sanity
 _OCR_MAX_DIM = 1800                 # downscale before OCR (speed; OCR gains nothing from huge images)
@@ -169,14 +181,17 @@ def _resolve_local(path: str) -> Path:
 
 
 def _window(text: str, start_char: int, max_chars: int) -> tuple[str, bool]:
-    """(chunk, truncated) — mechanical windowing for big docs. When the cut lands mid-stream, snap
+    """(chunk, truncated) — mechanical windowing for big docs. A window holds at most ``max_chars``
+    characters and at most the answer's body budget in UTF-8 bytes (``body_cap``: a caller's tool
+    channel may otherwise cut the middle out unseen). When the cut lands mid-stream, snap
     back to the last newline within a bounded lookback so a page ends on a line boundary (not
     mid-row/mid-word); returned length stays EXACT so ``start_char += returned_chars`` paginates
     losslessly. No newline in range -> raw cut (never regresses, never empties)."""
+    from omniseek.core import body_cap
     _SNAP_LOOKBACK = 400
     start = max(int(start_char or 0), 0)
     n = max(int(max_chars or 0), 1)
-    end = start + n
+    end = start + max(body_cap.fit_chars(text[start:start + n]), 1)
     if end < len(text):                          # only snap when actually truncating
         lo = max(start + 1, end - _SNAP_LOOKBACK)  # start+1 clamp: chunk is NEVER empty (no paging stall)
         nl = text.rfind("\n", lo, end)
@@ -272,8 +287,10 @@ def grep_text(text: str, grep, start_char: int = 0, max_chars: int = 24000, cont
     match carries its ``start`` / ``end`` character offsets in the FULL text (``text[start:end]`` is
     exactly its ``text``) and the terms it hit. ``hits`` = sentences a term occurrence starts in,
     ``occurrences`` = total term occurrences. Matches whose first hit sentence starts before
-    ``start_char`` are skipped; the returned matches stop once their text passes ``max_chars``
-    (at least one is always returned); then ``truncated`` is true and ``next_start_char`` is where
+    ``start_char`` are skipped, except the one ``start_char`` falls inside, which comes back from
+    ``start_char`` on; the returned matches stop once their text passes ``max_chars`` or the answer's
+    body budget in UTF-8 bytes (``body_cap``; at least one match is always returned, itself cut to the
+    budget when it alone is over); then ``truncated`` is true and ``next_start_char`` is where
     to re-call to page on. Context 1 = one sentence each side: enough to read the hit in place,
     the least that does. hits, occurrences and each match's terms all follow the same rule."""
     case, word = _flag(grep_case), _flag(grep_word)
@@ -296,20 +313,32 @@ def grep_text(text: str, grep, start_char: int = 0, max_chars: int = 24000, cont
             groups[-1][1] = max(groups[-1][1], hi)
         else:
             groups.append([lo, hi, i])
+    from omniseek.core import body_cap
     first = max(int(start_char or 0), 0)
     budget = max(int(max_chars or 0), 1)
-    matches, used, truncated, next_start = [], 0, False, None
+    byte_budget = body_cap.budget()
+    matches, used, used_bytes, truncated, next_start = [], 0, 0, False, None
     for lo, hi, h in groups:
-        if spans[h][0] < first:
-            continue
         a, b = spans[lo][0], spans[hi][1]
-        if matches and used + (b - a) > budget:
-            truncated, next_start = True, spans[h][0]
-            break
+        if spans[h][0] < first:
+            if b <= first:
+                continue
+            a = first  # the match a previous page cut short: go on from where it stopped
         chunk = text[a:b]
+        size = body_cap.utf8_len(chunk)
+        if matches and (used + (b - a) > budget or used_bytes + size > byte_budget):
+            truncated, next_start = True, max(spans[h][0], a)
+            break
+        if size > byte_budget:
+            chunk = chunk[:max(body_cap.fit_chars(chunk, byte_budget), 1)]
+            b = a + len(chunk)
+            truncated, next_start = True, b
         matches.append({"start": a, "end": b, "text": chunk,
                         "terms": [t for t, p in zip(terms, pats) if p.search(chunk)]})
         used += b - a
+        used_bytes += body_cap.utf8_len(chunk)
+        if next_start is not None:
+            break
     out = {"terms": terms, "hits": len(hit_idx), "occurrences": occurrences, "matches": matches,
            "returned_matches": len(matches), "truncated": truncated}
     if next_start is not None:
@@ -696,15 +725,18 @@ def read_document(src: str, start_char: int = 0, max_chars: int = 24000,
             tq = {"text_quality": rec["text_quality"]} if rec.get("text_quality") else {}
             return {"source": src, "format": fmt, "cached": was_cached, **tq, **lv}
         text, truncated = _window(rec["_full_text"], start_char, max_chars)
+        nxt = {"next_start_char": max(int(start_char or 0), 0) + len(text)} if truncated else {}
         return {"source": src, "total_chars": len(rec["_full_text"]), "returned_chars": len(text),
-                "start_char": int(start_char or 0), "truncated": truncated, "cached": was_cached,
+                "start_char": int(start_char or 0), "truncated": truncated, **nxt, "cached": was_cached,
                 **rest, "text": text}
     except Exception as exc:  # noqa: BLE001
         logger.warning("docreader failed %s: %s", src, exc)
         gone = _dns_absent(src, exc) if "://" in src else None
         if gone:
             return {"source": src, "error": gone}
-        return {"source": src, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        why = f"{type(exc).__name__}: {str(exc)[:300]}"
+        # a document download does not take the airport-down backup route (eye.backup_route)
+        return {"source": src, "error": backup_route.with_reason(why, exc) if "://" in src else why}
     finally:
         if tmp is not None:
             try:
@@ -842,27 +874,115 @@ def _iter_images(path: Path, fmt: str, sel_sections, sel_names):
 
 
 def _pil_open_rgb(data: bytes):
-    """Open bytes → a PIL image in a PNG/montage-safe mode (CMYK/P/LA normalized)."""
+    """Open bytes → a plain 8-bit RGB PIL image with no embedded colour profile.
+
+    Every image omniseek_view delivers passes through here, so this is where the in-band form is fixed:
+    the Copilot client drops an MCP image it cannot take with 「MCP image omitted because its data was
+    invalid or its MIME type unsupported」. arXiv figures saved as RGBA PNG with an iCCP chunk were
+    dropped that way (2204.01691v2 intro.png, vfs_llm_all.png on 2026-11-30) while RGB PNGs without a
+    profile from the same call went through. So transparency (RGBA, LA, P with a tRNS) is flattened
+    onto white, palette / 16-bit / CMYK / grey become RGB, and an ICC profile is applied (to sRGB) and
+    not carried along (PIL's PNG writer would otherwise copy ``im.info["icc_profile"]`` back out)."""
     from PIL import Image as PILImage
     im = PILImage.open(BytesIO(data))
-    if im.mode not in ("RGB", "RGBA", "L"):
+    im.load()
+    icc = im.info.get("icc_profile")
+    if im.mode == "P":
+        im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+    elif im.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
+        # 16-bit / 32-bit grey: scale to 8 bits by the image's own range (a plain convert clips at 255).
+        lo, hi = im.getextrema()
+        im = im.point(lambda v, lo=lo, span=(hi - lo) or 1: (v - lo) * 255.0 / span).convert("L")
+    if im.mode in ("RGBA", "LA", "PA") or (im.mode in ("RGB", "L") and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        flat = PILImage.new("RGB", rgba.size, "white")
+        flat.paste(rgba, mask=rgba.getchannel("A"))
+        im = flat
+    elif im.mode != "RGB":
         im = im.convert("RGB")
+    if icc:
+        try:
+            from PIL import ImageCms
+            im = ImageCms.profileToProfile(im, ImageCms.ImageCmsProfile(BytesIO(icc)),
+                                           ImageCms.createProfile("sRGB"), outputMode="RGB")
+        except Exception as exc:  # noqa: BLE001  an unreadable profile: keep the pixels as they are
+            logger.debug("omniseek_view: icc profile not applied: %s", exc)
+    im.info = {}
     return im
+
+
+# The Referer an image fetch sends. In this order: the page the image was read on (omniseek_read remembers it,
+# remember_image_pages below); else a per-host rule (the host itself or any subdomain of it); else none.
+# WeChat's image CDN (mmbiz.qpic.cn, the images of every 公众号 article) answers a foreign Referer with
+# HTTP 200 and its own 140x140 JPEG 「此图片来自微信公众平台 未经允许不可引用」, never an error, so the view
+# looked like it worked; with the article site as Referer (or none) it serves the real image (checked
+# 2026-11-29 on a 机器之心 article image: xiaohongshu Referer 2090 B placeholder JPEG, mp.weixin.qq.com
+# Referer and no Referer the same 5100 B PNG). The xiaohongshu Referer used to be the default for every
+# other host too, and foreign hosts refuse it: developer.qcloudimg.com, xtechcon-static.oss-cn-chengdu
+# .aliyuncs.com and i1.hdslb.com all answered 403 with it and 200 with no Referer or with their article
+# page (checked 2026-12-01), so a host without a rule now goes without one.
+_XHS_REFERER = "https://www.xiaohongshu.com/"   # rednotecdn / xhscdn serve only with it
+_IMAGE_REFERERS = (("qpic.cn", "https://mp.weixin.qq.com/"),
+                   ("xhscdn.com", _XHS_REFERER), ("rednotecdn.com", _XHS_REFERER),
+                   ("xiaohongshu.com", _XHS_REFERER))
+
+# Image URL → the page it was read on, filled by omniseek_read; bounded, oldest out first. One eye process serves
+# both omniseek_read and omniseek_view, so a view after a read of the same article finds the page here.
+_IMAGE_PAGES_MAX = 4096
+_image_pages: "dict[str, str]" = {}
+_image_pages_lock = threading.Lock()
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)")
+
+
+def remember_image_pages(page_url: str, content: str = "", media=()) -> None:
+    """Record ``page_url`` as the page of every image in ``media`` and every markdown image in ``content``."""
+    if not page_url or not str(page_url).startswith("http"):
+        return
+    urls = [str(u) for u in (media or ()) if str(u).startswith("http")]
+    urls += _MD_IMAGE_RE.findall(content or "")
+    if not urls:
+        return
+    with _image_pages_lock:
+        for u in urls:
+            _image_pages.pop(u, None)
+            _image_pages[u] = page_url
+        while len(_image_pages) > _IMAGE_PAGES_MAX:
+            _image_pages.pop(next(iter(_image_pages)))
+
+
+def _image_referer(url: str) -> Optional[str]:
+    with _image_pages_lock:
+        page = _image_pages.get(url)
+    if page:
+        return page
+    host = (urlparse(url).hostname or "").lower()
+    for suffix, referer in _IMAGE_REFERERS:
+        if host == suffix or host.endswith("." + suffix):
+            return referer
+    return None
+
+
+def _retry_referer(url: str, first: Optional[str]) -> Optional[str]:
+    """The Referer of the one retry after a 403: none when the first try sent one, else the image site's
+    own homepage (some hotlink rules admit only their own site)."""
+    if first:
+        return None
+    p = urlparse(url)
+    return f"{p.scheme}://{p.hostname}/"
 
 
 def view_image_urls(urls, max_images: int = 8, max_dim: int = _VIEW_MAX_DIM) -> dict:
     """Download arbitrary image URLs → downscaled PNG bytes for IN-BAND delivery (server.py wraps
     them as MCP Image content). The URL counterpart of view_images (which works off a parsed
     document file): for SEEING the post images OmniSeek surfaces in a doc's `media` field
-    (xiaohongshu / zhihu / etc. — where the 干货 often lives) WITHOUT a download/scp dance.
-    Browser-ish headers + a Referer so image CDNs (rednotecdn / xhscdn) serve us. Returns
+    (xiaohongshu / zhihu / WeChat articles / etc. — where the 干货 often lives) WITHOUT a download/scp
+    dance. Browser-ish headers + the Referer each image wants (_image_referer); a 403 is tried once more
+    with the other Referer (_retry_referer). Returns
     {"images": [{url, data:bytes, format} | {url, error}], "count": N_ok}."""
     items = urls if isinstance(urls, (list, tuple)) else re.split(r"[\s,]+", str(urls or "").strip())
     items = [u for u in (str(x).strip() for x in items) if u.startswith("http")][:max_images]
     if not items:
         return {"images": [], "count": 0, "error": "no image urls given"}
-    hdrs = {"User-Agent": _UA, "Referer": "https://www.xiaohongshu.com/",
-            "Accept": "image/avif,image/webp,image/*,*/*"}
     out: list[dict] = []
     for u in items:
         # SSRF guard: this fetch takes AGENT-controlled URLs and returns the bytes IN-BAND, so an
@@ -873,14 +993,28 @@ def view_image_urls(urls, max_images: int = 8, max_dim: int = _VIEW_MAX_DIM) -> 
             out.append({"url": u, "error": f"refused: {_blk}"})
             continue
         try:
-            status, content = portal.call(_afetch_image, u, hdrs)
+            referer = _image_referer(u)
+            status, content = portal.call(_afetch_image, u, _image_headers(referer))
+            tried = [referer]
+            if status == 403:
+                referer = _retry_referer(u, referer)
+                status, content = portal.call(_afetch_image, u, _image_headers(referer))
+                tried.append(referer)
             if status == 200 and len(content) > 500:
                 out.append({"url": u, "data": _downscale_png(content, max_dim), "format": "png"})
             else:
-                out.append({"url": u, "error": f"HTTP {status} ({len(content)}B)"})
-        except Exception as exc:  # noqa: BLE001
-            out.append({"url": u, "error": f"{type(exc).__name__}: {str(exc)[:80]}"})
+                sent = " / ".join(f"Referer {r}" if r else "no Referer" for r in tried)
+                out.append({"url": u, "error": f"HTTP {status} ({len(content)}B; tried {sent})"})
+        except Exception as exc:  # noqa: BLE001 (an image does not take the airport-down backup route)
+            out.append({"url": u, "error": backup_route.with_reason(f"{type(exc).__name__}: {str(exc)[:80]}", exc)})
     return {"images": out, "count": sum(1 for o in out if o.get("data"))}
+
+
+def _image_headers(referer: Optional[str]) -> dict:
+    hdrs = {"User-Agent": _UA, "Accept": "image/avif,image/webp,image/*,*/*"}
+    if referer:
+        hdrs["Referer"] = referer
+    return hdrs
 
 
 async def _afetch_image(u: str, hdrs: dict) -> tuple[int, bytes]:
@@ -910,6 +1044,71 @@ def _downscale_png(data: bytes, max_dim: int = _VIEW_MAX_DIM) -> bytes:
     buf = BytesIO()
     im.save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _b64_len(n: int) -> int:
+    return 4 * ((n + 2) // 3)
+
+
+def _encode_scaled(data: bytes, scale: float) -> tuple:
+    """Re-encode at ``scale`` of each side (never upscale) as PNG and as JPEG, keep the smaller:
+    (bytes, "png" | "jpeg"). Photos and screenshots of photos shrink several-fold as JPEG; line art
+    usually stays PNG."""
+    from PIL import Image as PILImage
+    im = _pil_open_rgb(data)
+    w, h = im.size
+    size = (max(1, int(w * scale)), max(1, int(h * scale)))
+    if scale < 1 and size != im.size:
+        im = im.resize(size, PILImage.LANCZOS)
+    png = BytesIO()
+    im.save(png, format="PNG", optimize=True)
+    jpg = BytesIO()
+    im.save(jpg, format="JPEG", quality=_FIT_JPEG_QUALITY, optimize=True)
+    return (jpg.getvalue(), "jpeg") if jpg.tell() < png.tell() else (png.getvalue(), "png")
+
+
+def fit_in_band(images: list, budget: int = _IN_BAND_IMAGES) -> tuple:
+    """Fit PNG blobs into one in-band reply (``_IN_BAND_IMAGES`` bytes of base64 by default).
+
+    Returns ``(kept, scale, left_out)``: kept is [(bytes, "png" | "jpeg")] in input order, scale the
+    side factor used (1.0 = full size), left_out the 0-based input positions that did not fit.
+    Under budget: untouched PNGs. Over: each image re-encoded as the smaller of PNG and JPEG at full
+    size; still over, the largest common scale that fits, binary-searched over [_FIT_MIN_SCALE, 1] in
+    ``_FIT_ROUNDS`` rounds (PNG line art does not shrink in proportion to pixel count, so the scale is
+    searched, not derived); at the smallest scale whatever still does not fit is left out from the end."""
+    if not images or sum(_b64_len(len(b)) for b in images) <= budget:
+        return [(b, "png") for b in images], 1.0, []
+
+    def at(scale):
+        out = [_encode_scaled(b, scale) for b in images]
+        return out, sum(_b64_len(len(d)) for d, _f in out)
+    try:
+        best, total = at(1.0)
+        if total <= budget:
+            return best, 1.0, []
+        lo, hi, best = _FIT_MIN_SCALE, 1.0, None
+        for _ in range(_FIT_ROUNDS):
+            mid = (lo + hi) / 2
+            out, total = at(mid)
+            if total <= budget:
+                best, lo = (out, mid), mid
+            else:
+                hi = mid
+        if best is not None:
+            return best[0], best[1], []
+        out, _total = at(_FIT_MIN_SCALE)
+        scale = _FIT_MIN_SCALE
+    except Exception as exc:  # noqa: BLE001  an unreadable blob: keep the originals, cut by count below
+        logger.warning("omniseek_view downscale failed: %s", exc)
+        out, scale = [(b, "png") for b in images], 1.0
+    kept, used = [], 0
+    for d, f in out:
+        n = _b64_len(len(d))
+        if used + n > budget:
+            break
+        kept.append((d, f))
+        used += n
+    return kept, scale, list(range(len(kept), len(images)))
 
 
 def _get_ocr():
@@ -1080,7 +1279,8 @@ def view_images(src: str, sections=None, names=None, max_images: int = _VIEW_FUL
                 "manifest": manifest, "total_images": total, "shown": len(images), "note": note}
     except Exception as exc:  # noqa: BLE001
         logger.warning("docreader view_images failed %s: %s", src, exc)
-        return {"source": src, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        why = f"{type(exc).__name__}: {str(exc)[:300]}"
+        return {"source": src, "error": backup_route.with_reason(why, exc) if "://" in src else why}
     finally:
         if tmp is not None:
             try:

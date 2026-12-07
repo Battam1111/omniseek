@@ -47,7 +47,7 @@ import httpx
 
 import anyio
 
-from omniseek.core import _probe, cache, diag, fetcher
+from omniseek.core import _probe, cache, diag, fetcher, paging
 from omniseek.core.sources._base import SourceBase
 from omniseek.core.normalize import Document, jsonsafe
 
@@ -55,6 +55,9 @@ logger = logging.getLogger(__name__)
 
 API_BASE = "https://jobs.bytedance.com/api/v1"
 TIMEOUT = 20
+# /search/job/posts publishes no largest limit; probed 2026-12-01 on the whole campus set (6549 posts):
+# limit 100, 200, 500, 1000 and 3000 each came back whole, so the page is the largest measured.
+_PAGE_MAX = 3000
 
 # Full Chrome UA — short "Mozilla/5.0" triggers WAF 405.
 USER_AGENT = (
@@ -101,7 +104,6 @@ def _places_in(query: str, meta: dict) -> tuple[list[str], list[str], str]:
 class BytedanceSeedAdapter(SourceBase):
     name = "bytedance_seed"
     needs_credentials = False
-    explicit_only = "walled 招聘源(字节校招);命名钻取 (omniseek_search 单源 raw) 才调,不进广搜"
     description = (
         "字节跳动 Top Seed 校招 + 实习：大模型 / 前沿技术 PhD 人才招聘 "
         "(httpx 直连 jobs.bytedance.com JSON API, 无需 CDP/auth/sign)"
@@ -235,12 +237,11 @@ class BytedanceSeedAdapter(SourceBase):
         # a place in the query is the portal's city filter, not a keyword (「香港」 as a keyword matched
         # nothing in Top Seed and read as a silent 0)
         codes, places, keyword = _places_in(query or "", self._fetch_filters_meta())
-        posts = self._search_posts(
-            keyword=keyword,
-            subject_ids=subject_ids,
-            limit=min(limit * 3, 100),  # over-fetch then filter for relevance
-            location_codes=codes,
-        )
+        # over-fetch (three times limit) then filter for relevance, in pages of offset/limit
+        posts = paging.numbered(
+            lambda index, n: self._search_posts(keyword=keyword, subject_ids=subject_ids, limit=n,
+                                                offset=index * n, location_codes=codes),
+            max(1, limit * 3), _PAGE_MAX, label="bytedance_seed", key=lambda p: p.get("id"))
         if posts is None:
             return []   # failed and noted; not cached
         if not posts:

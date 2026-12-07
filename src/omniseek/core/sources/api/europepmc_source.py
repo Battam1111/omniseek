@@ -63,10 +63,9 @@ ARTICLE_URL = "https://europepmc.org/article/{source}/{id}"
 logger = logging.getLogger(__name__)
 
 _MAX_FULLTEXT = 3
-# Cap the inlined full-text body so one large article cannot dominate the payload;
-# the agent can omniseek_read the article for the whole thing. (The true length is
-# implicit in the content itself; this is a defensive ceiling, not a truncation flag.)
-_BODY_CAP = 20000
+# The inlined full-text body is whole up to OmniSeek's one ceiling for a page of text, the same
+# number as web_fallback._MAX_CHARS (a pathological payload stays sane); a real article is far below it.
+_BODY_CAP = 1_000_000
 
 
 class EuropePMCAdapter(BaseScrapeAdapter):
@@ -95,7 +94,7 @@ class EuropePMCAdapter(BaseScrapeAdapter):
                 "resultType": "core",
                 "pageSize": max(1, int(limit)),
             },
-            timeout=20,
+            timeout=http.patient(20),
         )
 
     async def _ato_documents(self, raw: Any, query: str, limit: int) -> list[Document]:

@@ -138,8 +138,12 @@ def rate_knob(name: str, default: Any) -> Any:
 
 def remember_walled_retrievals() -> bool:
     """Whether the graph may accrue THIN document rows (title + url only, never content) for
-    docs from WALLED / circumvention-tier sources — OFF by default. What an operator's own
-    logged-in account has retrieved is operator PRIVACY: non-walled retrievals become perception
-    history freely, but walled ones are remembered only on this explicit opt-in (the same shape as
-    the ``walled.enabled`` gate: a boolean the deployer must set). Absent / non-True -> False."""
-    return _section("walled").get("remember_retrievals", False) is True
+    docs from WALLED / circumvention-tier sources. A boolean ``walled.remember_retrievals`` in the
+    profile decides. Without one, the default follows the deployment: ON where OmniSeek runs with a
+    parts table (``where.has_table()``: the owner's own deployment, where the recall index stays on
+    the host: no backup or mirror takes ``index.db``), OFF in the public build, where what a
+    deployer's logged-in account retrieved is remembered only on this explicit opt-in."""
+    v = _section("walled").get("remember_retrievals")
+    if isinstance(v, bool):
+        return v
+    return where.has_table()

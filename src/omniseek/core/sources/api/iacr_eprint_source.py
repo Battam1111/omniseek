@@ -17,10 +17,15 @@ So a search is answered locally:
      fetched at most once a day (the operator's rule, ``LISTING_TTL``) and cached for every query;
   2. the query is scored with OmniSeek's shared BM25 (``relevance.field_scores``, title 3x, authors
      1x) over the papers whose title or authors hold a query term;
-  3. each returned paper's abstract, category, dates and licence come from OAI-PMH ``GetRecord``
-     (one small XML answer per paper, cached a day by the same rule). A paper whose record cannot be
-     had in time comes back with its title and authors only, its content left empty (nothing to
-     check is said as such, not filled with a placeholder).
+  3. each returned paper's abstract, category, dates and licence come from a local store of every
+     paper's OAI-PMH record (``records`` in ``<state>/iacr_eprint.db``): the whole archive once
+     (``ListRecords``, 500 papers a page), then once a day only what changed since (``from=``, one page),
+     both by the cache warmer (``awarm``), so a search sends nothing. A paper the store does not hold yet
+     (posted since the last harvest) is asked with ``GetRecord``, cached a day by the same rule; one whose
+     record cannot be had in time comes back with its title and authors only, its content left empty
+     (nothing to check is said as such, not filled with a placeholder). Until 2026-12-02 every returned
+     paper was its own ``GetRecord``, one after the other behind the one-request gate: 17 to 35 s of a
+     broad sweep.
 
 Full text: the official PDFs refuse programs (403 or a challenge page, brain note
 finding-eprint-blocks-automated-fulltext-2026-10-18) and robots.txt forbids them, so this source never
@@ -32,8 +37,10 @@ the official abstract page (``url``) as the project rule says.
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import re
+import sqlite3
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -43,6 +50,7 @@ from urllib.parse import quote, urlparse
 
 import anyio
 
+from omniseek import where
 from omniseek.core import _guard, cache, diag, http, portal, relevance
 from omniseek.core.normalize import Document, html_fragment_text, to_utc
 from omniseek.core.sources._base import SourceBase, aparse
@@ -56,6 +64,9 @@ MIRROR = "https://eprint.iacr.asia"
 # "Users should set their readers to refresh no more than once a day." (eprint.iacr.org/rss/)
 LISTING_TTL = 86400
 RECORD_TTL = 86400
+HARVEST_EVERY_S = 86400
+TOKEN_VALID_S = 3000        # a resumption token is good for an hour (its expirationDate, 2026-12-02)
+PAGE_RETRY_S = (5, 20)      # pauses before a page is asked again
 LISTING_TIMEOUT = 60   # one page of about 6.6 MB
 RECORD_TIMEOUT = 15
 # Cloudflare in front of ePrint answers 403 to a User-Agent holding "OAI-PMH" (2026-10-20, HEAD probes).
@@ -87,18 +98,35 @@ def parse_listing(page: str) -> list[list[str]]:
 
 
 def parse_record(xml_text: str) -> Optional[dict]:
-    """One OAI-PMH ``GetRecord`` (oai_dc) answer -> the fields the documents use; ``{"id",
-    "withdrawn": True}`` for a withdrawn paper (its header says ``status="deleted"``); None when the
-    answer holds no record (an OAI error such as idDoesNotExist, or not XML)."""
+    """One OAI-PMH ``GetRecord`` (oai_dc) answer -> its record (``_record``); None when the answer holds
+    none (an OAI error such as idDoesNotExist, or not XML)."""
     try:
-        root = ET.fromstring(xml_text)
+        el = ET.fromstring(xml_text).find(".//oai:record", _NS)
     except ET.ParseError:
         return None
-    header = root.find(".//oai:record/oai:header", _NS)
+    return None if el is None else _record(el)
+
+
+def parse_records(xml_text: str) -> tuple[list[dict], str, str]:
+    """One ``ListRecords`` page -> (its records, the resumption token of the next page or "", the
+    answer's date). Raises on an answer that is neither a page nor "nothing changed" (noRecordsMatch)."""
+    root = ET.fromstring(xml_text)
+    err = root.find("oai:error", _NS)
+    if err is not None and err.get("code") != "noRecordsMatch":
+        raise ValueError(f"OAI error {err.get('code')}: {(err.text or '').strip()[:200]}")
+    recs = [r for r in map(_record, root.iterfind(".//oai:record", _NS)) if r]
+    return (recs, (root.findtext(".//oai:resumptionToken", "", _NS) or "").strip(),
+            (root.findtext("oai:responseDate", "", _NS) or "").strip())
+
+
+def _record(el: ET.Element) -> Optional[dict]:
+    """One OAI-PMH record -> the fields the documents use; ``{"id", "withdrawn": True}`` for a withdrawn
+    paper (its header says ``status="deleted"``); None when it names no paper."""
+    header = el.find("oai:header", _NS)
     if header is not None and header.get("status") == "deleted":
         ident = (header.findtext("oai:identifier", "", _NS) or "").strip()
         return {"id": ident.rsplit(":", 1)[-1], "withdrawn": True}
-    dc = root.find(".//oai:metadata/{http://www.openarchives.org/OAI/2.0/oai_dc/}dc", _NS)
+    dc = el.find("oai:metadata/{http://www.openarchives.org/OAI/2.0/oai_dc/}dc", _NS)
     if dc is None:
         return None
 
@@ -154,6 +182,49 @@ def _new_listing(rows: list[list[str]], status: int) -> Optional[dict]:
                   exc=RuntimeError("listing page parsed to no rows (page layout changed?)"))
         return None
     return {"fetched": datetime.now(timezone.utc).isoformat(timespec="seconds"), "rows": rows}
+
+
+# ── the record store ─────────────────────────────────────────────────────────────────────────────
+def _store() -> sqlite3.Connection:
+    con = sqlite3.connect(where.state() / "iacr_eprint.db", timeout=5.0)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, rec TEXT NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+    return con
+
+
+def stored_records(pids: list) -> dict:
+    """{paper id: its record} for those the store holds; {} when it cannot be read."""
+    try:
+        con = _store()
+        try:
+            rows = con.execute(f"SELECT id, rec FROM records WHERE id IN ({','.join('?' * len(pids))})",
+                               list(pids)).fetchall()
+        finally:
+            con.close()
+        return {pid: json.loads(rec) for pid, rec in rows}
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        logger.warning("iacr_eprint: record store unreadable: %s", exc)
+        return {}
+
+
+def _store_meta() -> dict:
+    con = _store()
+    try:
+        return dict(con.execute("SELECT k, v FROM meta").fetchall())
+    finally:
+        con.close()
+
+
+def _store_write(recs: list, meta: Optional[dict] = None) -> None:
+    con = _store()
+    try:
+        with con:
+            con.executemany("INSERT OR REPLACE INTO records(id, rec) VALUES(?, ?)",
+                            [(r["id"], json.dumps(r, ensure_ascii=False)) for r in recs])
+            con.executemany("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", list((meta or {}).items()))
+    finally:
+        con.close()
 
 
 def _record_key(pid: str) -> str:
@@ -262,6 +333,59 @@ class IACREprintAdapter(SourceBase):
         ranked.sort(key=lambda sk: (-sk[0], cand[sk[1]]))
         return [rows[cand[k]] for _s, k in ranked[:limit]]
 
+    async def _aharvest(self) -> Optional[int]:
+        """Bring the record store up to date when the last harvest is a day old: every paper when there is
+        none yet, else those changed since (from= that harvest's date). The number of records written, None
+        when nothing was due. Raises when a page cannot be had; the records read so far stay, and the next
+        call goes on from that page while its token is valid (an hour), else asks the range again."""
+        meta = await anyio.to_thread.run_sync(_store_meta, limiter=portal.IO_LANE)
+        now = time.time()
+        if now - float(meta.get("at") or 0) < HARVEST_EVERY_S:
+            return None
+        n, until, token = 0, "", ""
+        if meta.get("token") and now - float(meta.get("token_at") or 0) < TOKEN_VALID_S:
+            token, until = meta["token"], meta.get("token_until") or ""
+        while True:
+            if token:
+                url = f"{OAI_URL}?verb=ListRecords&resumptionToken={quote(token, safe='')}"
+            else:
+                url = f"{OAI_URL}?verb=ListRecords&metadataPrefix=oai_dc"
+                if meta.get("until"):
+                    url += f"&from={meta['until'][:10]}"
+            recs, token, stamp = await self._alist_page(url)
+            until = until or stamp
+            mark = ({"token": token, "token_at": str(time.time()), "token_until": until} if token else
+                    {"token": "", "until": until, "at": str(now)})
+            await anyio.to_thread.run_sync(_store_write, recs, mark, limiter=portal.IO_LANE)
+            n += len(recs)
+            if not token:
+                return n
+
+    @staticmethod
+    async def _alist_page(url: str) -> tuple[list[dict], str, str]:
+        """One ListRecords page (``parse_records``), asked again after a pause when the connection broke
+        (2026-12-02: page 55 of the first harvest ended in the middle of its body)."""
+        for pause in (*PAGE_RETRY_S, None):
+            try:
+                resp = await http.adirect("GET", url, headers={"User-Agent": USER_AGENT},
+                                          timeout=LISTING_TIMEOUT, follow_redirects=True)
+                resp.raise_for_status()
+                return await aparse(len(resp.content), parse_records, resp.text)
+            except Exception as exc:  # noqa: BLE001 -- the last try raises
+                if pause is None:
+                    raise
+                logger.info("iacr_eprint: ListRecords page failed (%s), again in %ds", exc, pause)
+                await anyio.sleep(pause)
+        raise AssertionError("unreachable")
+
+    async def awarm(self) -> int:
+        """What the cache warmer runs for this source: the daily listing and the daily harvest."""
+        listing = await self._alisting()
+        n = await self._aharvest()
+        if n is not None:
+            logger.info("iacr_eprint: harvested %d records", n)
+        return len((listing or {}).get("rows") or [])
+
     async def _arecord(self, pid: str) -> Optional[dict]:
         """Async twin of ``_record`` (same key, same deadline rule, same parse)."""
         key = _record_key(pid)
@@ -317,9 +441,11 @@ class IACREprintAdapter(SourceBase):
         if not listing or limit <= 0:
             return []
         ranked = await portal.run_cpu(_worker_rank, listing, query or "")
+        stored = await anyio.to_thread.run_sync(stored_records, [r[0] for r in ranked[:2 * limit]],
+                                                limiter=portal.IO_LANE)
         docs = []
         for pid, title, authors in ranked:
-            rec = await self._arecord(pid)
+            rec = stored.get(pid) or await self._arecord(pid)
             if rec and rec.get("withdrawn"):
                 continue
             docs.append(self._to_doc(pid, title, authors, rec))

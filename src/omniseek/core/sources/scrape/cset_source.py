@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from omniseek.core import http, relevance
+from omniseek.core import http, paging, relevance
 from omniseek.core.normalize import Document, html_fragment_text, jsonsafe, to_utc
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
@@ -40,6 +40,7 @@ TIMEOUT = 15
 # miss CSET's own on-topic reports while returning off-topic recent posts (proven in a live
 # WebSearch head-to-head). Pull a WIDE candidate pool, then re-rank locally with OmniSeek's
 # shared BM25 scorer and cap to the caller's limit (see _to_documents).
+# Also the page: 30 with _embed is 2.6 MB in 9.8 s, 100 is 8.2 MB in 26.9 s, past TIMEOUT (2026-12-01).
 _CANDIDATE_POOL = 30
 
 
@@ -55,13 +56,14 @@ class CSETAdapter(BaseScrapeAdapter):
     modes = ["STRUCTURE", "RECALL"]
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
-        # Byte-faithful async replacement of the deleted sync ``_raw_fetch`` (11-04, this is the only one now): same URL/params/timeout, only the shared-http
-        # egress swaps get_json -> aget_json (single call, so a single mirror).
-        return await http.aget_json(
-            API_URL,
-            params={"search": query, "per_page": max(limit, _CANDIDATE_POOL), "_embed": "1"},
-            timeout=TIMEOUT,
-        )
+        async def _page(index: int, n: int) -> Optional[list]:
+            data = await http.aget_json(
+                API_URL, params={"search": query, "per_page": n, "page": index + 1, "_embed": "1"}, timeout=TIMEOUT)
+            return data if isinstance(data, list) else None
+
+        # One page (the candidate pool) unless more is asked for; then page on (paging.py).
+        return await paging.anumbered(_page, max(limit, _CANDIDATE_POOL), _CANDIDATE_POOL, label="cset",
+                                      key=lambda p: p.get("id") if isinstance(p, dict) else None)
 
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:
         if not isinstance(raw, list):

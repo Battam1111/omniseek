@@ -19,12 +19,16 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
+from omniseek.core import paging
 from omniseek.core.normalize import Document, mk_signal
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 logger = logging.getLogger(__name__)
 
 _SEARCH = "https://api.juejin.cn/search_api/v1/search"
+# Juejin's largest search page: 20 (probed 2026-12-01: limit 50, 100 and 200 each gave 20). The
+# answer's `cursor` ("20_<id>") and `has_more` page on; a cursor typed by hand is refused (err_no 2).
+_PAGE_MAX = 20
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 
@@ -80,7 +84,6 @@ class JuejinAdapter(BaseScrapeAdapter):
         "of CN dev深度 articles: title / brief / author / 赞(digg) / 看(views). OmniSeek's source for "
         "Chinese dev/tech writing (前端/后端/AI工程/架构) that web search can't rank or structure. No login."
     )
-    explicit_only = "Chinese dev articles (Juejin); name it for 中文技术/开发 topic search"
     kind = "lookup"
     domains = ["community"]
     regions = ["cn"]
@@ -91,24 +94,28 @@ class JuejinAdapter(BaseScrapeAdapter):
     def _raw_fetch(self, query: str, limit: int):
         if not _DEPS_OK:
             return None
-        try:
-            r = _creq.post(_SEARCH, params={"aid": "2608", "uuid": "0"},
-                           json={"id_type": 2, "cursor": "0", "limit": min(limit, 20),
-                                 "key_word": query or "", "search_type": 0},
-                           headers={"user-agent": _UA, "referer": "https://juejin.cn/",
-                                    "content-type": "application/json"},
-                           impersonate="chrome", timeout=15)
-            if r.status_code != 200:  # an error answer is a failure, not an empty search (or a cached [])
-                logger.warning("juejin: HTTP %s", r.status_code)
+
+        def _page(cursor: str, n: int):
+            try:
+                r = _creq.post(_SEARCH, params={"aid": "2608", "uuid": "0"},
+                               json={"id_type": 2, "cursor": cursor, "limit": n,
+                                     "key_word": query or "", "search_type": 0},
+                               headers={"user-agent": _UA, "referer": "https://juejin.cn/",
+                                        "content-type": "application/json"},
+                               impersonate="chrome", timeout=15)
+                if r.status_code != 200:  # an error answer is a failure, not an empty search (or a cached [])
+                    logger.warning("juejin: HTTP %s", r.status_code)
+                    return None
+                j = r.json()
+                if j.get("err_no") not in (0, None):
+                    logger.warning("juejin err_no=%s msg=%s", j.get("err_no"), j.get("err_msg"))
+                    return None
+                return (j.get("data") or []), (j.get("cursor") if j.get("has_more") else None)
+            except Exception as exc:  # noqa: BLE001 — failure → None → [] (adapter contract)
+                logger.warning("juejin fetch failed: %s", exc)
                 return None
-            j = r.json()
-            if j.get("err_no") not in (0, None):
-                logger.warning("juejin err_no=%s msg=%s", j.get("err_no"), j.get("err_msg"))
-                return None
-            return j.get("data") or []
-        except Exception as exc:  # noqa: BLE001 — failure → None → [] (adapter contract)
-            logger.warning("juejin fetch failed: %s", exc)
-            return None
+        return paging.pages(_page, limit, _PAGE_MAX, first="0", label="juejin",
+                           key=lambda it: ((it.get("result_model") or {}).get("article_info") or {}).get("article_id"))
 
     def _to_documents(self, raw, query, limit) -> list[Document]:
         return [d for it in raw[:limit] if (d := _article_to_doc(it.get("result_model") or {}))]

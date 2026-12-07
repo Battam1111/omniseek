@@ -324,7 +324,7 @@ def _sensor_window(sources: Optional[list[str]]) -> int:
         return 0
 
 
-async def arun_sensor(sensor: Sensor, store: SensorStore, limit: int = 15) -> dict:
+async def arun_sensor(sensor: Sensor, store: SensorStore, limit: int = 50) -> dict:
     """Execute one sensor: search -> diff baseline -> update. Returns a summary dict.
 
     Awaited on the service's loop: the ranked search directly, the store write on the IO lane. The
@@ -334,7 +334,7 @@ async def arun_sensor(sensor: Sensor, store: SensorStore, limit: int = 15) -> di
     from datetime import datetime, timezone
 
     # A source that lists a personal feed (cubox, github_starred) declares ``sensor_window``: how many
-    # items one run must see so a busy day is not cut at the default limit of 15 (a cut item would be
+    # items one run must see so a busy day is not cut at the default limit (a cut item would be
     # missed for good once it scrolls out of the source's lookback). Sources without it keep the old
     # call exactly.
     window = _sensor_window(sensor.sources)
@@ -516,8 +516,10 @@ def due_sensors(store: SensorStore, now: float, schedules: Optional[dict] = None
 # sensor: 种类 内部调度, 标签或单元 omniseek.core.sensor:<id>, 何时跑 "眼内部调度 <spec>"; its 归谁 only says
 # who is responsible and is never read to pick the row.
 # The table is read with the deployment's own reader (scripts/services.py), never a second parser.
-# A stored definition the table does not list is kept but never runs. The table being unreadable
-# stops this round loudly (see scheduler_tick_for_sensors).
+# A stored definition the table does not list is kept but never runs. Every good read of the table
+# saves its {sensor: schedule} map beside the sensor store (TABLE_LASTGOOD_NAME); while the table is
+# unreadable the sensors run on the last good map, loudly (see scheduler_tick_for_sensors); only with
+# no good map ever saved does the round stop.
 # Without a table (sensor_table_path() is None) every stored sensor runs on its own ``schedule``,
 # the reader is never imported and nothing about a table is logged or pushed.
 
@@ -526,10 +528,12 @@ _DEFAULT_SENSOR_TABLE: Optional[Path] = where.services_table()
 TABLE_WHEN_PREFIX = "眼内部调度"
 TABLE_ALERT_COOLDOWN_S = 6 * 3600
 _table_alert_last: dict[str, float] = {}
+TABLE_LASTGOOD_NAME = "sensor-table-lastgood.json"   # beside the sensor store, in OmniSeek's state dir
 
 
 class SensorTableError(RuntimeError):
-    """The resident-task table could not be used, so no sensor ran this round."""
+    """The resident-task table could not be used: this round ran on the last good map, or ran
+    nothing when no good map was ever saved."""
 
 
 def sensor_table_path(table_path=None) -> Optional[Path]:
@@ -658,6 +662,48 @@ def _table_alert(key: str, title: str, body: str, now: Optional[float] = None) -
         log.debug("sensor table alert swallowed (%s)", exc)
 
 
+def _lastgood_path(store: SensorStore) -> Path:
+    return store.path.parent / TABLE_LASTGOOD_NAME
+
+
+def _save_lastgood(store: SensorStore, schedules: dict, shown: str, now: float | None = None) -> None:
+    """Save the {sensor id: schedule} map of a good table read (atomic: tmp + rename). Best-effort:
+    a failed write is logged and never stops the tick."""
+    now = time.time() if now is None else now
+    data = {"saved_at": now, "saved_at_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+            "table": shown, "schedules": {sid: asdict(sc) for sid, sc in sorted(schedules.items())}}
+    path = _lastgood_path(store)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(path)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("sensor table: could not save the last good map to %s (%s)", path, exc)
+
+
+def _load_lastgood(store: SensorStore) -> tuple[str, dict] | None:
+    """(when it was saved, {sensor id: jobs.Schedule}) from the last good table read, or None when
+    there is none or it cannot be read."""
+    # imported here: jobs reaches back into sensor when it registers rows
+    from omniseek.core import jobs
+
+    path = _lastgood_path(store)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        schedules = {}
+        for sid, d in raw["schedules"].items():
+            d = dict(d)
+            d["times"] = tuple(tuple(t) for t in d.get("times") or ())
+            schedules[sid] = jobs.Schedule(**d)
+        return str(raw.get("saved_at_text") or raw["saved_at"]), schedules
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("sensor table: the last good map %s cannot be read (%s)", path, exc)
+        return None
+
+
 def scheduler_tick(store: SensorStore, schedules: Optional[dict] = None) -> dict:
     """Run every DUE sensor serially via ``arun_sensor`` (through ``portal.run``: the tick is a
     thread), each wrapped in try/except so one failing
@@ -699,12 +745,14 @@ def scheduler_tick_for_sensors(table_path=None) -> dict:
 
     With a table, which sensors run and when comes from it (table_sensor_schedules): a
     stored sensor the table does not list never runs; a sensor row whose 何时跑 cannot be read, or
-    one naming a sensor with no stored definition, is skipped and pushed once per 6h. When the
-    table as a whole cannot be used (missing file, missing column, bad row shape, no row of OmniSeek,
-    reader not loadable) NO sensor runs this round, the reason is logged and pushed once per 6h,
-    and SensorTableError is raised so the job registry records the "sensors" row as failed (the
-    in-process analog of the table checker's exit code 2). Never an unnoticed full run, never an
-    unnoticed stop.
+    one naming a sensor with no stored definition, is skipped and pushed once per 6h. Every good
+    read saves its {sensor: schedule} map beside the sensor store (TABLE_LASTGOOD_NAME, atomic).
+    When the table as a whole cannot be used (missing file, missing column, bad row shape, no row of
+    OmniSeek, reader not loadable) the sensors run on the last good map, the reason is logged and
+    pushed once per 6h (the push names when that map was read), and SensorTableError is raised so the
+    job registry records the "sensors" row as failed (the in-process analog of the table checker's
+    exit code 2). Only when no good map was ever saved does NO sensor run this round (same log, push
+    and error). Never an unnoticed full run, never an unnoticed stop.
 
     Due sensors run serially, a failing sensor is isolated, and Bark-on-new stays inside
     arun_sensor/_bark_new_results. The WRITES_ENABLED + double-start guards live on
@@ -713,16 +761,26 @@ def scheduler_tick_for_sensors(table_path=None) -> dict:
     if path is None:
         return scheduler_tick(SensorStore())
     shown = str(table_path) if table_path is not None else "SERVICES.tsv"
+    store = SensorStore()
     try:
         shown = str(_services().services_tsv_path(path))
         schedules, problems = table_sensor_schedules(path)
     except Exception as exc:  # noqa: BLE001 -- TableError, or the reader itself not loadable
-        msg = (f"眼的 sensor 这一轮一个都没跑：常驻任务表 {shown} 用不了（{exc}）。"
-               f"修好表，或用环境变量 OMNISEEK_SERVICES_TSV 指向一份好表；修好后下一轮自动恢复。")
+        lastgood = _load_lastgood(store)
+        if lastgood is None:
+            msg = (f"眼的 sensor 这一轮一个都没跑：常驻任务表 {shown} 用不了（{exc}），也没有存下过好的表。"
+                   f"修好表，或用环境变量 OMNISEEK_SERVICES_TSV 指向一份好表；修好后下一轮自动恢复。")
+            log.error("%s", msg)
+            _table_alert("table_unusable", "眼 sensor 停了：常驻任务表用不了", msg)
+            raise SensorTableError(msg) from exc
+        saved_at, schedules = lastgood
+        msg = (f"眼的 sensor 照 {saved_at} 那份好的表在跑：常驻任务表 {shown} 用不了（{exc}）。"
+               f"修好表，或用环境变量 OMNISEEK_SERVICES_TSV 指向一份好表；修好后下一轮自动照新表。")
         log.error("%s", msg)
-        _table_alert("table_unusable", "眼 sensor 停了：常驻任务表用不了", msg)
-        raise SensorTableError(msg) from exc
-    store = SensorStore()
+        _table_alert("table_unusable", "眼 sensor：常驻任务表用不了，照上一份好的表在跑", msg)
+        out = scheduler_tick(store, schedules)
+        raise SensorTableError(f"{msg}（这一轮跑了 {len(out['ran'])} 个，失败 {len(out['failed'])} 个）") from exc
+    _save_lastgood(store, schedules, shown)
     defined = {raw["id"] for raw in store.list_all()}
     for sid in sorted(set(schedules) - defined):
         problems.append(f"表上有 {sid}，眼里没有这个 sensor 的定义，跑不了")

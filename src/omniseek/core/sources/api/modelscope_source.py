@@ -14,7 +14,7 @@ Access via the public Hub API (no token for read):
 The model listing is a PUT with a JSON body (an API quirk), so this is a coded adapter on the
 ``http.aput_json`` helper. The model-page url is constructed from Path + Name.
 
-backend="modelscope" (its own upstream). explicit_only: a named model drill.
+backend="modelscope" (its own upstream). A model search, in the broad sweep.
 
 Recon trail: brain note eye-free-api-probe-round3-2026-06-21 (live-probed keyless 200).
 """
@@ -24,11 +24,16 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from omniseek.core import http
+from omniseek.core import http, paging
 from omniseek.core.normalize import Document, jsonsafe, mk_signal
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 API_URL = "https://www.modelscope.cn/api/v1/models"  # no trailing slash (avoids the 307)
+# The model list's largest page the API keeps to: 50. Probed 2026-12-01: PageSize 100 to 1000 answered
+# 100 models in one round and 50 in the next (PageSize 10 then also answered 50), and PageNumber 2 at
+# PageSize 100 came back as the PageSize-50 page 2, so a page above 50 can skip models. PageSize 50
+# answered 50 with disjoint pages every time; PageNumber (1-based) pages on.
+_PAGE_MAX = 50
 MODEL_URL = "https://www.modelscope.cn/models/{path}/{name}"
 
 
@@ -43,20 +48,24 @@ class ModelScopeAdapter(BaseScrapeAdapter):
     kind = "lookup"
     domains = ["models"]
     modes = ["STRUCTURE"]
-    explicit_only = ("modelscope: a named China-model drill (search the ModelScope hub); not "
-                     "broad-fan-out fodder")
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
-        """Async ``_raw_fetch``: byte-faithful mirror -- same PUT, same body, same timeout;
-        only the shared-http egress swaps to its async twin (the deleted sync http.put_json -> await http.aput_json)."""
-        body: dict[str, Any] = {
-            "PageNumber": 1,
-            "PageSize": max(1, min(int(limit), 50)),
-            "SortBy": "DownloadsCount",
-        }
-        if query and query.strip():
-            body["Name"] = query.strip()
-        return await http.aput_json(API_URL, json=body, timeout=20)
+        """The model list (PUT), paged by PageNumber; ``{"Data": {"Models": [...]}}`` or None."""
+        async def _page(index: int, n: int) -> Optional[list]:
+            body: dict[str, Any] = {
+                "PageNumber": index + 1,
+                "PageSize": n,
+                "SortBy": "DownloadsCount",
+            }
+            if query and query.strip():
+                body["Name"] = query.strip()
+            raw = await http.aput_json(API_URL, json=body, timeout=20)
+            if not isinstance(raw, dict):
+                return None
+            return ((raw.get("Data") or {}).get("Models")) or []
+        models = await paging.anumbered(_page, limit, _PAGE_MAX, label=self.name,
+                                         key=lambda m: (m.get("Path"), m.get("Name")))
+        return None if models is None else {"Data": {"Models": models}}
 
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:
         if not isinstance(raw, dict):

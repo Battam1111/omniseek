@@ -294,8 +294,8 @@ def _pick_state_note(note_state, note_id: Optional[str]) -> Optional[dict]:
     return note
 
 
-def _state_note_from_html(html: str, note_id: Optional[str]) -> Optional[dict]:
-    """The note object from the page HTML's own ``window.__INITIAL_STATE__`` script, or None."""
+def _state_from_html(html: str) -> dict | None:
+    """The page HTML's own ``window.__INITIAL_STATE__`` as a dict, or None."""
     m = _STATE_RE.search(html or "")
     if not m:
         return None
@@ -303,7 +303,190 @@ def _state_note_from_html(html: str, note_id: Optional[str]) -> Optional[dict]:
         state = json.loads(_js_state_to_json(m.group(1)))
     except ValueError:
         return None
-    return _pick_state_note(state.get("note") if isinstance(state, dict) else None, note_id)
+    return state if isinstance(state, dict) else None
+
+
+def _state_note_from_html(html: str, note_id: str | None) -> dict | None:
+    """The note object from the page HTML's own ``window.__INITIAL_STATE__`` script, or None."""
+    state = _state_from_html(html)
+    return _pick_state_note(state.get("note") if state else None, note_id)
+
+
+# ── authors and profile pages ──────────────────────────────────────────────────────────────────
+# A user id is 24 hex characters, like a note id. Profile links are built on rednote.com, where the
+# 小号's session lives (a xiaohongshu.com profile link is read there too, see _read_url). A profile
+# link carries the xsec_token the platform handed out with the author when there was one; the
+# xsec_source names where it came from, as the front end's own links do.
+_PROFILE_PATH_RE = re.compile(r"^/user/profile/([0-9a-f]{24})/?$")
+_PROFILE_HREF_RE = re.compile(r"/user/profile/([0-9a-f]{24})")
+
+
+def _profile_url(user_id, token=None, source: str = "") -> str | None:
+    if not isinstance(user_id, str) or not user_id:
+        return None
+    url = f"https://www.rednote.com/user/profile/{user_id}"
+    if isinstance(token, str) and token:
+        url += f"?xsec_token={token}" + (f"&xsec_source={source}" if source else "")
+    return url
+
+
+def _author_fields(user, source: str = "") -> dict:
+    """``author`` / ``author_id`` / ``author_url`` from a user object of either spelling: the search
+    answer's snake_case (nickname / nick_name, user_id, xsec_token) or the page state's camelCase
+    (nickname / nickName, userId, xsecToken). Missing ones are None."""
+    user = user if isinstance(user, dict) else {}
+    uid = user.get("user_id") or user.get("userId")
+    uid = uid if isinstance(uid, str) and uid else None
+    return {"author": user.get("nickname") or user.get("nick_name") or user.get("nickName") or None,
+            "author_id": uid,
+            "author_url": _profile_url(uid, user.get("xsec_token") or user.get("xsecToken"), source)}
+
+
+def _profile_user_id(url: str) -> str | None:
+    """The user id of a rednote.com / xiaohongshu.com profile link, else None."""
+    try:
+        parts = urlparse(url or "")
+    except Exception:  # noqa: BLE001
+        return None
+    host = parts.hostname or ""
+    if "rednote.com" not in host and not host.endswith("xiaohongshu.com"):
+        return None
+    m = _PROFILE_PATH_RE.match(parts.path or "")
+    return m.group(1) if m else None
+
+
+def _unref(v):
+    """A Vue ref as the page state may carry it ({_rawValue / _value: ...}) -> its value."""
+    while isinstance(v, dict) and ("_rawValue" in v or "_value" in v):
+        v = v.get("_rawValue", v.get("_value"))
+    return v
+
+
+# Where a profile's numbers sit: state.user.userPageData.interactions, one entry per number, keyed by
+# ``type`` (the visible ``name`` is the fallback, in either interface language, then the position:
+# the platform lists them follows, fans, interaction, as MediaCrawler and Spider_XHS read them).
+_INTERACTION_KEYS = {
+    "following": ("follows", ("关注", "following"), 0),
+    "followers": ("fans", ("粉丝", "followers"), 1),
+    "likes_and_collects": ("interaction", ("获赞与收藏", "likes & collects", "likes and collects"), 2),
+}
+_NOTE_COUNT_KEYS = (("likes", ("liked_count", "likedCount")),
+                    ("collects", ("collected_count", "collectedCount")),
+                    ("comments", ("comment_count", "commentCount")),
+                    ("shares", ("shared_count", "sharedCount", "share_count", "shareCount")))
+_COUNT_LABELS = {"likes": "赞", "collects": "收藏", "comments": "评论", "shares": "分享"}
+_USER_POSTED_PATH = "/api/sns/web/v1/user_posted"
+_PROFILE_NOTE_CAP = 200          # the list stops at this many notes
+# The flow's own time, counted from its start: cdp_call(timeout=110) also covers connecting to the
+# browser (up to 10 s) and closing the tab, so the flow stops scrolling at 88 s and still returns.
+_PROFILE_FLOW_BUDGET_S = 88.0
+_PROFILE_IDLE_SCREENS = 4        # screens in a row at the page bottom with no new note = the end
+_AT_BOTTOM_JS = ("()=>{const e=document.scrollingElement||document.documentElement;"
+                 "return e.scrollTop+window.innerHeight>=e.scrollHeight-200;}")
+# Answers of user_posted that are the platform's rate / risk verdict on the account: they trip the
+# same 6 h backoff as a login wall (HTTP 461; code 300011 account abnormal, 300012 IP blocked,
+# 300013 too frequent, 300015 browser abnormal, as MediaCrawler and Spider_XHS read them).
+_RISK_CODES = {300011, 300012, 300013, 300015}
+
+
+def _profile_basics(state: dict | None) -> dict:
+    """state.user -> {nickname, desc, following, followers, likes_and_collects}; the numbers as ints
+    (None when the page did not give one), plus the page's own text of each number."""
+    user = _unref((state or {}).get("user")) if isinstance(state, dict) else None
+    upd = _unref(user.get("userPageData")) if isinstance(user, dict) else None
+    upd = upd if isinstance(upd, dict) else {}
+    basic = _unref(upd.get("basicInfo") or upd.get("basic_info"))
+    basic = basic if isinstance(basic, dict) else {}
+    out: dict = {"nickname": basic.get("nickname") or basic.get("nickName") or None,
+                 "desc": (basic.get("desc") or "").strip() or None}
+    raw: dict = {}
+    entries = [e for e in (_unref(upd.get("interactions")) or []) if isinstance(e, dict)]
+    typed = any(e.get("type") or e.get("name") for e in entries)
+    for key, (typ, names, pos) in _INTERACTION_KEYS.items():
+        hit = next((e for e in entries if e.get("type") == typ), None) or \
+            next((e for e in entries if str(e.get("name") or "").strip().lower() in names), None)
+        if hit is None and not typed and len(entries) == len(_INTERACTION_KEYS):
+            hit = entries[pos]
+        cnt = hit.get("count") if hit else None
+        raw[key] = None if cnt is None else str(cnt)
+        out[key] = _parse_count(cnt)
+    out["counts_as_shown"] = raw
+    return out
+
+
+def _profile_state_notes(state: dict | None) -> tuple[list, bool | None]:
+    """The posted notes the page shipped in its state (state.user.notes[0], the 笔记 tab) and that
+    tab's hasMore (state.user.noteQueries[0]), or ([], None)."""
+    user = _unref((state or {}).get("user")) if isinstance(state, dict) else None
+    if not isinstance(user, dict):
+        return [], None
+    tabs = _unref(user.get("notes"))
+    first = _unref(tabs[0]) if isinstance(tabs, list) and tabs else None
+    queries = _unref(user.get("noteQueries"))
+    q0 = _unref(queries[0]) if isinstance(queries, list) and queries else None
+    more = q0.get("hasMore") if isinstance(q0, dict) and "hasMore" in q0 else None
+    return ([n for n in first if isinstance(n, dict)] if isinstance(first, list) else []), \
+        (bool(more) if more is not None else None)
+
+
+def _fmt_time(v) -> str | None:
+    """A publish time the platform gives as epoch milliseconds or seconds -> YYYY-MM-DD (China time)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+        return None
+    secs = v / 1000.0 if v > 1e11 else float(v)
+    try:
+        return time.strftime("%Y-%m-%d", time.gmtime(secs + 8 * 3600))
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
+def _profile_note(raw) -> dict | None:
+    """One profile note card, from the page state (camelCase, card under noteCard) or a user_posted
+    answer (snake_case, flat) -> {id, title, url, type, likes, collects, comments, shares, time}.
+    A count the card does not carry is None; nothing is guessed."""
+    if not isinstance(raw, dict):
+        return None
+    card = _unref(raw.get("noteCard") or raw.get("note_card"))
+    card = card if isinstance(card, dict) else raw
+    nid = card.get("noteId") or card.get("note_id") or raw.get("id") or raw.get("note_id")
+    if not isinstance(nid, str) or not re.fullmatch(r"[0-9a-f]{24}", nid):
+        return None
+    token = card.get("xsecToken") or card.get("xsec_token") or raw.get("xsecToken") or raw.get("xsec_token")
+    url = f"https://www.rednote.com/explore/{nid}"
+    if isinstance(token, str) and token:
+        url += f"?xsec_token={token}&xsec_source=pc_user"
+    inter = card.get("interactInfo") or card.get("interact_info") or {}
+    inter = inter if isinstance(inter, dict) else {}
+    note = {"id": nid, "title": (card.get("displayTitle") or card.get("display_title") or "").strip(),
+            "url": url, "type": card.get("type")}
+    for key, names in _NOTE_COUNT_KEYS:
+        vals = [inter.get(n) for n in names if inter.get(n) not in (None, "")]
+        note[key] = _parse_count(vals[0]) if vals else None
+    tval = next((card.get(k) for k in ("time", "publishTime", "publish_time", "lastUpdateTime",
+                                       "last_update_time") if card.get(k)), None)
+    note["time"] = _fmt_time(tval)
+    note["sticky"] = bool(inter.get("sticky")) or None
+    return note
+
+
+def _profile_note_line(i: int, n: dict) -> str:
+    counts = " · ".join(f"{_COUNT_LABELS[k]} {n[k]}" for k, _ in _NOTE_COUNT_KEYS if n.get(k) is not None)
+    parts = [f"{i}. {n.get('title') or '(无标题)'}" + ("（置顶）" if n.get("sticky") else "")]
+    if counts:
+        parts.append(counts)
+    if n.get("time"):
+        parts.append(n["time"])
+    parts.append(n["url"])
+    return " | ".join(parts)
+
+
+_PROFILE_STOP_TEXT = {
+    "end": "平台说没有更多了",
+    "cap": f"满 {_PROFILE_NOTE_CAP} 条停",
+    "no_new": f"翻到底后连续 {_PROFILE_IDLE_SCREENS} 屏没有新笔记",
+    "time": "翻页时间用完",
+    "refused": "翻页接口回了拒绝",
+}
 
 
 # The DOM fallback (no initial state): large note-CDN images, split by where they sit. An image
@@ -559,8 +742,8 @@ def _json_item_to_document(item: dict) -> Optional[Document]:
     token = item.get("xsec_token") or ""
     # Same tokened search_result URL the DOM path picks (detail body is gated behind the token).
     url = f"https://www.rednote.com/search_result/{note_id}?xsec_token={token}&xsec_source="
-    user = nc.get("user") or {}
-    author = user.get("nickname") or user.get("nick_name")
+    who = _author_fields(nc.get("user"), "pc_search")
+    author = who["author"]
     # interact_info carries FOUR counts, not one. Verified live 2026-07-25 against the real
     # /search/notes payload: {liked_count, comment_count, collected_count, shared_count, ...}. Only
     # liked_count was ever read, so the card exposed likes as if they were the whole picture while the
@@ -590,7 +773,7 @@ def _json_item_to_document(item: dict) -> Optional[Document]:
             **mk_signal('collects', collects, kind='engagement', by='xiaohongshu/collected_count'),
             **mk_signal('shares', shares, kind='engagement', by='xiaohongshu/shared_count'),
         },
-        metadata={"read_hint": _card_hint(comments),
+        metadata={"read_hint": _card_hint(comments), **who,
                   "time_hint": time_hint, "like_count": score, "comment_count": comments,
                   "collected_count": collects, "shared_count": shares,
                   # This doc is a CARD, not the note: full=True cannot conjure a body the
@@ -629,6 +812,7 @@ _CAMEL_CARD_KEYS = {"displayTitle": "display_title", "interactInfo": "interact_i
 _CAMEL_COUNT_KEYS = {"likedCount": "liked_count", "commentCount": "comment_count",
                      "collectedCount": "collected_count"}
 _CAMEL_COVER_KEYS = {"urlDefault": "url_default", "urlPre": "url_pre"}
+_CAMEL_USER_KEYS = {"userId": "user_id", "nickName": "nick_name", "xsecToken": "xsec_token"}
 
 
 def _rename(d: dict, table: dict) -> dict:
@@ -650,7 +834,7 @@ def _snake_search_item(item: dict) -> dict:
         if isinstance(nc.get("cover"), dict):
             nc["cover"] = _rename(nc["cover"], _CAMEL_COVER_KEYS)
         if isinstance(nc.get("user"), dict):
-            nc["user"] = dict(nc["user"])
+            nc["user"] = _rename(nc["user"], _CAMEL_USER_KEYS)
         out["note_card"] = nc
     return out
 
@@ -1072,7 +1256,8 @@ def _login_wall(page) -> bool:
 def _login_marks(page) -> dict:
     """What _login_wall read, for the login-verdict record (omniseek.core.login_log): whether a login
     overlay is visible, the real search box's placeholder (the site's own words: "搜索小红书" logged in,
-    "登录探索更多内容" a guest) and the page's path."""
+    "登录探索更多内容" a guest) and the page's path (key "page", as xianyu writes it: the callers pass
+    these as keywords beside their own path=, the code path that made the verdict)."""
     from urllib.parse import urlsplit
     marks: dict = {"login_overlay": _login_overlay(page), "search_placeholder": None}
     try:
@@ -1082,7 +1267,7 @@ def _login_marks(page) -> dict:
     except Exception:  # noqa: BLE001
         pass
     try:
-        marks["path"] = urlsplit(page.url or "").path
+        marks["page"] = urlsplit(page.url or "").path
     except Exception:  # noqa: BLE001
         pass
     return marks
@@ -1276,7 +1461,9 @@ class XiaohongshuAdapter(SourceBase):
     name = "xiaohongshu"
     needs_credentials = False  # Login via VNC into persistent Chrome
     explicit_only = "sealed / CDP (isolated 9223 Chrome, account-rate-sensitive)"
-    description = "小红书: first-hand PhD daily life + real experience sharing (CDP session)"
+    description = ("小红书: first-hand PhD daily life + real experience sharing (CDP session); cards and notes "
+                   "name their author (metadata.author_id / author_url), and omniseek_read on a /user/profile/<id> "
+                   "link returns that author's numbers and posted notes")
     # fetch_url scrolls + expands a FULL comment thread (where the 经验 lives) — that legitimately
     # outlasts the 30s default fetch_url cap, so declare a larger budget (fetcher honours it; the
     # cdp_call timeout below stays under this so CDP cleans up before the bound fires).
@@ -1461,13 +1648,13 @@ class XiaohongshuAdapter(SourceBase):
             answers = [{k: r.get(k) for k in ("v", "status", "code", "success", "msg", "items") if k in r}
                        for r in responses[-3:]]
             login_log.record("xiaohongshu", "out" if status == "login" else "in", by="adapter",
-                             path="search", search_notes_answers=answers, **marks)
+                             path="search", search_notes_answers=answers, marks=marks)
         if status == "login":
             _trip_backoff("login wall during search")
             logger.warning("Xiaohongshu login wall — re-login needed in CDP Chrome")
             # THE key legibility fix: a logged-out 小号 session looked identical to a query miss.
             diag.note("xiaohongshu.login_wall",
-                      body="小号 logged OUT of the isolated 9223 CDP Chrome — re-login via VNC required. "
+                      body="小号 logged OUT of the isolated 9223 CDP Chrome — re-login required (QR via login_qr, or VNC). "
                            "xiaohongshu data path is DARK until then (this is NOT a query miss / empty result).")
             return []
         if status == "nav":
@@ -1550,7 +1737,182 @@ class XiaohongshuAdapter(SourceBase):
                 logger.warning("xiaohongshu freq gate: %s — skipping live fetch_url", why)
                 diag.note("xiaohongshu.gate", body=f"live slot unavailable: {why} (returned None — not a missing note)")
                 return None
+            profile_id = _profile_user_id(url)
+            if profile_id:
+                return self._fetch_profile_live(url, profile_id)
             return self._fetch_url_live(url)
+
+    def _fetch_profile_live(self, url: str, user_id: str) -> Document | None:
+        """Read one author's profile page (``/user/profile/<id>`` on either host) while holding the
+        single 小号 slot: nickname, bio, the three numbers, and the posted notes, one card per line.
+
+        The page is opened on rednote.com (the 小号's session; a xiaohongshu.com link is moved there
+        with its query, like a note link, and falls back to xiaohongshu.com only at the network
+        layer). The profile and the first notes come from the page's own ``__INITIAL_STATE__`` (in
+        the page HTML, see _state_from_html); the rest of the list from the page's own user_posted
+        answers while the flow scrolls like a reader. Nothing is forged and nothing is clicked.
+        Scrolling stops when the platform says there are no more notes, at _PROFILE_NOTE_CAP notes,
+        after _PROFILE_IDLE_SCREENS screens at the bottom with nothing new, when _PROFILE_FLOW_BUDGET_S runs out,
+        or when a user_posted answer refuses; the document says which. A login wall, a captcha page
+        or a risk answer (_RISK_CODES, HTTP 461) trips the same 6 h backoff as the note read."""
+        parsed = urlparse(url)
+        nav_url = f"https://www.rednote.com/user/profile/{user_id}" + (f"?{parsed.query}" if parsed.query else "")
+        posted: list = []          # note cards from user_posted answers (appended by the listener)
+        answers: dict = {"n": 0, "has_more": None, "refused": None, "risk": False}
+        marks: dict = {}
+
+        def _on_resp(resp):
+            try:
+                if urlparse(resp.url or "").path != _USER_POSTED_PATH or resp.request.method == "OPTIONS":
+                    return
+                answers["n"] += 1
+                try:
+                    payload = resp.json()
+                except Exception:  # noqa: BLE001 (an unreadable answer adds nothing)
+                    payload = None
+                payload = payload if isinstance(payload, dict) else {}
+                code = payload.get("code")
+                if resp.status == 461 or code in _RISK_CODES or (payload and payload.get("success") is False):
+                    answers["refused"] = f"HTTP {resp.status}, code {code}, msg {str(payload.get('msg'))[:60]!r}"
+                    answers["risk"] = answers["risk"] or resp.status == 461 or code in _RISK_CODES
+                    return
+                data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+                posted.extend(n for n in (data.get("notes") or []) if isinstance(n, dict))
+                if "has_more" in data:
+                    answers["has_more"] = bool(data["has_more"])
+            except Exception as exc:  # noqa: BLE001 (one unparseable answer never breaks the read)
+                logger.debug("xiaohongshu profile: unreadable user_posted answer: %s", exc)
+
+        def _flow(page):
+            deadline = time.monotonic() + _PROFILE_FLOW_BUDGET_S
+            page.on("response", _on_resp)
+            _goto_note_dual_host(page, nav_url)
+            _human.read_dwell()
+            landed = _refused_landing(page.url)
+            if landed:
+                return ("refused", landed, None)
+            if "captcha" in urlparse(page.url or "").path:
+                return ("captcha", page.url, None)
+            html = page.content()
+            state = _state_from_html(html)
+            basics = _profile_basics(state)
+            if not basics.get("nickname"):
+                if _login_wall(page):
+                    if (urlparse(page.url or "").hostname or "").endswith("xiaohongshu.com"):
+                        return ("guest_wall", None, None)
+                    marks.update(_login_marks(page))
+                    return ("login", None, None)
+                return ("empty", None, None)
+            state_notes, state_more = _profile_state_notes(state)
+
+            def _ids() -> set:
+                return {n["id"] for n in (_profile_note(x) for x in state_notes + list(posted)) if n}
+
+            stop, idle = "", 0
+            while True:
+                have = len(_ids())
+                if have >= _PROFILE_NOTE_CAP:
+                    stop = "cap"
+                elif answers["refused"]:
+                    stop = "refused"
+                elif answers["has_more"] is False or (answers["n"] == 0 and state_more is False):
+                    stop = "end"
+                elif idle >= _PROFILE_IDLE_SCREENS:
+                    stop = "no_new"
+                elif time.monotonic() >= deadline:
+                    stop = "time"
+                if stop:
+                    break
+                _human.scroll_like_reading(page, screens=1)
+                try:
+                    at_bottom = bool(page.evaluate(_AT_BOTTOM_JS))
+                except Exception:  # noqa: BLE001 (unknown position: count the screen as idle)
+                    at_bottom = True
+                idle = idle + 1 if (len(_ids()) == have and at_bottom) else 0
+                if idle:
+                    # at the bottom with nothing new yet: give the next user_posted answer time to land
+                    # (page.wait_for_timeout lets the response listener run; time.sleep would not)
+                    page.wait_for_timeout(random.uniform(700, 1300))
+            return ("ok", html, {"state": state, "state_notes": state_notes, "stop": stop,
+                                 "host": urlparse(page.url or "").hostname or ""})
+
+        try:
+            status, html, got = cdp_call(_human.fast(_flow), initial_url=None, timeout=110, cdp_url=_XHS_CDP_URL)
+            _note_cdp_result(True)
+        except Exception as exc:  # noqa: BLE001
+            if not isinstance(exc, CacheOnlyMiss):
+                _note_cdp_result(False)
+            logger.warning("Xiaohongshu profile read failed: %s", exc)
+            diag.note("xiaohongshu.cdp", exc=exc, body="CDP profile flow raised (9223 Chrome wedged / timeout?)")
+            return None
+
+        if status in ("login", "captcha") or answers["risk"]:
+            from omniseek.core import login_log
+            why = {"login": "login wall", "captcha": "captcha page"}.get(status, "user_posted risk answer")
+            if status == "login":
+                login_log.record("xiaohongshu", "out", by="adapter", path="profile", marks=marks)
+            _trip_backoff(f"{why} during profile read")
+            diag.note("xiaohongshu.login_wall" if status == "login" else "xiaohongshu.risk", url=url,
+                      body=(f"profile read hit a {why}"
+                            + (f" ({answers['refused']})" if answers["refused"] else "")
+                            + "; live 小号 calls paused 6 h. A login wall needs a re-login (QR via login_qr, or VNC)."))
+            if status != "ok":
+                return None
+        if status == "guest_wall":
+            diag.note("xiaohongshu.guest_wall", url=url,
+                      body="the profile page landed on xiaohongshu.com and was shown to a GUEST behind a "
+                           "login wall (rednote.com unreachable); nothing charged to the 小号")
+            return None
+        if status == "refused":
+            diag.note("xiaohongshu.refused", url=url, body=_refused_reason(html))
+            return None
+        if status != "ok":
+            diag.note("xiaohongshu.empty_profile", url=url,
+                      body="profile page opened, logged in, but its state carried no user (nickname): the "
+                           "user may not exist, or state.user.userPageData moved")
+            return None
+
+        basics = _profile_basics(got["state"])
+        notes: list = []
+        seen: set = set()
+        for raw in list(got["state_notes"]) + list(posted):
+            n = _profile_note(raw)
+            if n and n["id"] not in seen:
+                seen.add(n["id"])
+                notes.append(n)
+        notes = notes[:_PROFILE_NOTE_CAP]
+        stop = got["stop"]
+        stop_text = _PROFILE_STOP_TEXT.get(stop, stop) + (f"（{answers['refused']}）" if stop == "refused" else "")
+        nick = basics["nickname"]
+        shown = basics["counts_as_shown"]
+        lines = [f"小红书用户 {nick}（编号 {user_id}）"]
+        if basics["desc"]:
+            lines.append(f"简介：{basics['desc']}")
+        lines.append("关注 {} · 粉丝 {} · 获赞与收藏 {}".format(
+            *(shown.get(k) if shown.get(k) is not None else "（页面没给）"
+              for k in ("following", "followers", "likes_and_collects"))))
+        lines.append(f"\n笔记 {len(notes)} 条（{stop_text}；每行：标题 | 页面给了的数 | 发布时间 | 链接）：")
+        lines += [_profile_note_line(i, n) for i, n in enumerate(notes, 1)]
+        return Document(
+            source="xiaohongshu",
+            source_id=user_id,
+            url=url,
+            title=f"{nick} 的小红书主页",
+            content="\n".join(lines),
+            author=nick,
+            metadata={"kind": "profile", "author": nick, "author_id": user_id,
+                      "author_url": _profile_url(user_id), "desc": basics["desc"],
+                      "following": basics["following"], "followers": basics["followers"],
+                      "likes_and_collects": basics["likes_and_collects"],
+                      "counts_as_shown": shown, "note_count": len(notes), "notes": notes,
+                      "notes_stop": stop, "notes_stop_text": stop_text,
+                      "notes_complete": stop == "end",
+                      # xiaohongshu.com = the network-layer fallback, a guest view (first notes only)
+                      "read_on": got["host"],
+                      "notes_harvest": {"from_state": len(got["state_notes"]),
+                                        "user_posted_answers": answers["n"],
+                                        "from_user_posted": len(posted)}},
+        )
 
     def _fetch_url_live(self, url: str) -> Optional[Document]:
         """Live (CDP) half of fetch_url(), run while holding the single 小号 slot (see
@@ -1734,10 +2096,11 @@ class XiaohongshuAdapter(SourceBase):
 
         if status == "login":
             from omniseek.core import login_log
-            login_log.record("xiaohongshu", "out", by="adapter", path="fetch_url", **fetch_marks)
+            login_log.record("xiaohongshu", "out", by="adapter", path="fetch_url", marks=fetch_marks)
             _trip_backoff("login wall during fetch_url")
             diag.note("xiaohongshu.login_wall",
-                      body="小号 logged OUT of the 9223 CDP Chrome — re-login via VNC required (note body unreadable until then)")
+                      body="小号 logged OUT of the 9223 CDP Chrome — re-login required (QR via login_qr, or VNC; "
+                           "note body unreadable until then)")
             return None
         if status == "guest_wall":
             diag.note("xiaohongshu.guest_wall", url=url,
@@ -1776,6 +2139,16 @@ class XiaohongshuAdapter(SourceBase):
         state_note = _state_note_from_html(html, nav_note_id)
         state_video = bool(state_note) and state_note.get("type") == "video"
         state_images = _image_urls(state_note.get("imageList")) if state_note else []
+        # The author: the note state's user (nickname, userId, xsecToken), else the page's author link.
+        who = _author_fields(state_note.get("user") if state_note else None, "pc_note")
+        if not who["author_id"]:
+            a_el = soup.select_one(".author-wrapper a[href*='/user/profile/'], "
+                                   ".author-container a[href*='/user/profile/'], .author a[href*='/user/profile/']")
+            m_a = _PROFILE_HREF_RE.search(a_el.get("href") or "") if a_el else None
+            if m_a:
+                who["author_id"], who["author_url"] = m_a.group(1), _profile_url(m_a.group(1))
+        author = who["author"] or author
+        who["author"] = author
         if state_images and not state_video:
             images, media_source = state_images, "initial_state"
         else:
@@ -1849,7 +2222,7 @@ class XiaohongshuAdapter(SourceBase):
             metadata={"comments": comments, "comment_count": len(comments),
                       "comments_declared": declared, "comment_media": comment_media,
                       "comment_harvest": cdata.get("harvest") or {},
-                      "media_source": media_source,
+                      "media_source": media_source, **who,
                       **video_metadata(video_url, video_src, has_player=is_video)},
         )
 
@@ -1899,6 +2272,15 @@ class XiaohongshuAdapter(SourceBase):
         # Author from .name
         author_el = card.select_one(".name")
         author = author_el.get_text(strip=True) if author_el else None
+        # The author link (a.author, /user/profile/<id>?xsec_token=...), kept with its query.
+        author_a = card.select_one("a[href*='/user/profile/']")
+        author_href = (author_a.get("href") or "").replace("&amp;", "&") if author_a else ""
+        m_a = _PROFILE_HREF_RE.search(author_href)
+        author_id = m_a.group(1) if m_a else None
+        author_url = None
+        if author_id:
+            query = urlparse(author_href).query
+            author_url = _profile_url(author_id) + (f"?{query}" if "xsec_token=" in query else "")
 
         # Like count from .count
         score = None
@@ -1932,6 +2314,7 @@ class XiaohongshuAdapter(SourceBase):
             # card shows a like count only), and reporting 0 would read as "no discussion" on exactly
             # the notes worth opening. The JSON path above carries the real number; this one says so.
             metadata={"read_hint": _card_hint(None),   # the DOM card exposes only .count (likes)
+                      "author": author, "author_id": author_id, "author_url": author_url,
                       "time_hint": time_hint, "like_count": score, "comment_count": None,
                       "body_needs_read": True},
         )

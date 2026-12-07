@@ -59,12 +59,15 @@ _token: Optional[anyio.lowlevel.EventLoopToken] = None
 # GIL only between waits, so the ceiling stays 256.
 # Mixed (a legacy sync source's whole .search: waits on the network AND parses) stays on
 # fetcher._LEGACY_LIMITER.
-# PROC_LANE_TOKENS is PROVISIONAL (a replay picked it from 2 and 4); the
-# live probe on the host machine settles it.
-PROC_LANE_TOKENS = 2
+# PROC_LANE_TOKENS is PROVISIONAL: 4 since 2026-12-01 (was 2; a replay picked 2 over 4 for 0.35 GB less
+# memory). In the week to 12-01, 59 calls were not started because no lane
+# slot came before the caller's deadline ("process lane: no start before the caller's deadline"), and
+# the machine had about 4.8 GiB more than when 2 was picked; memguard's lines count the 2 more workers
+# (2 x 340 MB). Calibration: those log lines and memguard's workers_mb.
+PROC_LANE_TOKENS = 4
 PROC_LANE = anyio.CapacityLimiter(PROC_LANE_TOKENS)
 # anyio's to_process pickles a call's arguments BEFORE it waits for its limiter, so every call queued
-# behind the lane's two slots held a second, pickled copy of its input (a parse call: the whole answer
+# behind the lane's slots held a second, pickled copy of its input (a parse call: the whole answer
 # body) for as long as it waited. run_cpu takes a PROC_LANE slot first and only
 # then hands the call to to_process, under this inner limiter of the same size, which therefore never
 # makes anyone wait: what waits is the call, not its pickle.
@@ -120,7 +123,7 @@ async def run_cpu(fn: Callable[..., Any], *args: Any, cancellable: bool = False)
     # The caller's deadline (the gates' one, _guard.deadline_until: a fan-out source, a URL read, a
     # health probe) holds here too: a call still waiting for a slot when it comes is not started
     # (GateBusy, the gates' own sentence). Without it a burst of broad searches left hundreds of parse
-    # calls queued behind the lane's two workers for minutes after their callers had answered, each
+    # calls queued behind the lane's workers (two then) for minutes after their callers had answered, each
     # holding its input (the replay of 11-17's burst: 400 to 550 queued 70 s after the last answer,
     # the footprint held at 4.6 to 5 GB by them). Work outside a deadline (the ranking, a graph build)
     # waits; the ranking bounds itself (rank.amerge_rank's timeout).

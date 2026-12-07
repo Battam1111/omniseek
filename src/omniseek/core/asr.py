@@ -43,7 +43,7 @@ from urllib.parse import urlencode, urlparse
 
 import anyio
 
-from omniseek.core import _netguard, _optdep, asr_sched, cache, http, portal
+from omniseek.core import _netguard, _optdep, asr_sched, backup_route, cache, http, portal
 from omniseek import asr_worker as _worker, where
 
 logger = logging.getLogger(__name__)
@@ -358,7 +358,8 @@ async def abilibili_playurl(url: str) -> Optional[dict]:
         c.cookies.set(name, val, domain=".bilibili.com")
 
     try:
-        async with http.AsyncHopClient(headers=base_headers, follow_redirects=True, timeout=30) as c:
+        async with http.AsyncHopClient(headers=base_headers, follow_redirects=True, timeout=30,
+                                       backup_route=False) as c:   # transcription: not on the backup route
             # b23.tv (or any non-BV URL) -> follow to the real video page for its BVID
             if bvid is None:
                 r = await c.get(url)
@@ -823,14 +824,16 @@ def _transcribe_uncached(url, language, start_s, dur_s, segments, diarize, speak
         if _host_is("xiaoyuzhoufm.com"):
             au, meta = _xiaoyuzhou_audio(url)
             if not au:
-                return {"url": url, "error": "could not resolve 小宇宙 audio", "transcript": ""}
+                return {"url": url, "error": backup_route.with_reason("could not resolve 小宇宙 audio"),
+                        "transcript": ""}
             wav = _decode_to_wav(au, start_s, dur_s, t)
         elif _host_is("bilibili.com") or _host_is("b23.tv"):
             ytmp, meta = _bilibili_audio(url, t)  # own activated session — yt-dlp 412s on bilibili
             if t.cancelled.is_set():
                 raise asr_sched.Cancelled()
             if not ytmp:
-                return {"url": url, "error": "could not resolve bilibili audio (anti-crawler 412?)", "transcript": ""}
+                return {"url": url, "transcript": "",
+                        "error": backup_route.with_reason("could not resolve bilibili audio (anti-crawler 412?)")}
             wav = _decode_to_wav(ytmp, start_s, dur_s, t)
         elif url.lower().split("?")[0].endswith(_AUDIO_EXT):
             meta = {"source": "audio"}
@@ -839,9 +842,9 @@ def _transcribe_uncached(url, language, start_s, dur_s, segments, diarize, speak
             ytmp, meta = _ytdlp_download(url, t)
             if not ytmp:
                 why = (meta or {}).get("error")
-                return {"url": url, "transcript": "",
-                        "error": f"could not resolve audio for {host or url}: {why}" if why
-                        else f"could not resolve audio for {host or url} (no audio stream found)"}
+                return {"url": url, "transcript": "", "error": backup_route.with_reason(
+                    f"could not resolve audio for {host or url}: {why}" if why
+                    else f"could not resolve audio for {host or url} (no audio stream found)")}
             wav = _decode_to_wav(ytmp, start_s, dur_s, t)
         _rm(ytmp)   # the decoded wav is all recognition needs; give the download's disk back now
         ytmp = None
@@ -860,9 +863,10 @@ def _transcribe_uncached(url, language, start_s, dur_s, segments, diarize, speak
     except asr_sched.JobError as exc:
         logger.warning("asr failed %s: %s", url, exc)
         return {"url": url, "error": str(exc), "transcript": ""}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 (audio does not take the airport-down backup route, eye.backup_route)
         logger.warning("asr failed %s: %s", url, exc)
-        return {"url": url, "error": f"{type(exc).__name__}: {str(exc)[:200]}", "transcript": ""}
+        return {"url": url, "error": backup_route.with_reason(f"{type(exc).__name__}: {str(exc)[:200]}", exc),
+                "transcript": ""}
     finally:
         _rm(wav)
         _rm(ytmp)

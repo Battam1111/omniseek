@@ -22,14 +22,18 @@ from __future__ import annotations
 from typing import Optional
 from urllib.parse import urlencode
 
-from omniseek.core import auth, http
-from omniseek.core.normalize import Document, to_utc
+from omniseek.core import auth, http, paging
+from omniseek.core.normalize import Document, author_line, to_utc
 from omniseek.core.sources.api._base import BaseAPIAdapter
 
 # Crossref's "polite pool" courtesy contact (NOT a credential / not auth): a working mailto gets the
 # eye into Crossref's faster, monitored request pool. The address is the DEPLOYER's, host-injected via
 # auth.contact_email() (<credentials>/contact.json or OMNISEEK_CONTACT_EMAIL), never in-tree.
 _ENDPOINT = "https://api.crossref.org/works"
+# Crossref's largest page: rows up to 1000
+# (https://www.crossref.org/documentation/retrieve-metadata/rest-api/tips-for-using-the-crossref-rest-api/);
+# pages go on by offset (the first 10,000 results).
+_PAGE_MAX = 1000
 
 
 class CrossrefRetractionsAdapter(BaseAPIAdapter):
@@ -53,21 +57,26 @@ class CrossrefRetractionsAdapter(BaseAPIAdapter):
 
     async def _araw_fetch(self, query: str, limit: int) -> list:
         """Async ``_raw_fetch``: BYTE-FAITHFUL mirror — same URL/params/headers, same isinstance
-        guard + None/[] contract; ONLY the shared-http egress is swapped (http.get_json -> await
-        http.aget_json). Single get_json call, so nothing else changes."""
-        params = {
-            "filter": "update-type:retraction",
-            "rows": max(1, min(limit, 50)),
-            "sort": "created", "order": "desc",
-            "mailto": auth.contact_email(),
-        }
-        if (query or "").strip():
-            params["query"] = query.strip()  # server-side full-text filter within the retraction set
-        url = f"{_ENDPOINT}?{urlencode(params)}"
-        data = await http.aget_json(url, headers={"User-Agent": f"OmniSeek/1.0 (mailto:{auth.contact_email()})"})
-        if not isinstance(data, dict):
-            return []
-        return ((data.get("message") or {}).get("items")) or []
+        guard + None/[] contract; the shared-http egress is http.aget_json, one call per page
+        (``paging.anumbered``: more than one page only when ``limit`` exceeds 1000)."""
+        async def _page(index: int, n: int) -> Optional[list]:
+            params = {
+                "filter": "update-type:retraction",
+                "rows": n,
+                "sort": "created", "order": "desc",
+                "mailto": auth.contact_email(),
+            }
+            if index:
+                params["offset"] = index * n
+            if (query or "").strip():
+                params["query"] = query.strip()  # server-side full-text filter within the retraction set
+            url = f"{_ENDPOINT}?{urlencode(params)}"
+            data = await http.aget_json(url, headers={"User-Agent": f"OmniSeek/1.0 (mailto:{auth.contact_email()})"})
+            if not isinstance(data, dict):
+                return None
+            return ((data.get("message") or {}).get("items")) or []
+        return (await paging.anumbered(_page, limit, _PAGE_MAX, label=self.name,
+                                           key=lambda x: x.get("DOI"))) or []
 
     def _to_document(self, raw) -> Optional[Document]:
         if not isinstance(raw, dict):
@@ -91,8 +100,8 @@ class CrossrefRetractionsAdapter(BaseAPIAdapter):
         date = to_utc(created) if isinstance(created, str) else None
         authors = raw.get("author") or []
         names = [f"{a.get('given', '')} {a.get('family', '')}".strip()
-                 for a in authors[:6] if isinstance(a, dict)]
-        author = ", ".join(n for n in names if n) or (publisher or None)
+                 for a in authors if isinstance(a, dict)]
+        author = author_line(names) or (publisher or None)
         url = (raw.get("URL") or (f"https://doi.org/{doi}" if doi else "")).strip()
         content = (f"撤稿通知. 被撤论文 DOI: {retracted_doi or 'n/a'}. "
                    f"期刊: {journal or 'n/a'}. 出版商: {publisher or 'n/a'}.")

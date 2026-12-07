@@ -32,7 +32,9 @@ ROUNDS_JSON = "https://www.canada.ca/content/dam/ircc/documents/json/ee_rounds_1
 ROUNDS_PAGE = ("https://www.canada.ca/en/immigration-refugees-citizenship/services/"
                "immigrate-canada/express-entry/submit-profile/rounds-invitations.html")
 CACHE_TTL = 14400  # 4h: draws land roughly biweekly; the watchtower polls 6-hourly
-MAX_ROUNDS = 30    # most-recent N exposed as documents (full history in the JSON)
+# The short names people search by: the category line carries them, so a query of one matches its draws.
+_SHORT = {"canadian experience class": "CEC", "provincial nominee": "PNP", "federal skilled worker": "FSW",
+          "federal skilled trades": "FST", "french": "FR"}
 
 _HREF_RE = re.compile(r"href='([^']+)'")
 
@@ -66,12 +68,12 @@ class IRCCEERoundsAdapter(SourceBase):
     )
 
     def _rounds(self) -> list[dict]:
-        key = cache.make_key("ircc_ee_rounds", "rounds", "v1")
+        key = cache.make_key("ircc_ee_rounds", "rounds", "v2")
         cached = cache.get_once(key)
         if cached is not None:
             return cached
         try:
-            rounds = _fetch_rounds_json()[:MAX_ROUNDS]
+            rounds = _fetch_rounds_json()
         except Exception as exc:  # noqa: BLE001
             logger.warning("ircc_ee_rounds: fetch failed: %s", exc)
             return []
@@ -97,7 +99,7 @@ class IRCCEERoundsAdapter(SourceBase):
             return False, f"CDP unavailable: {exc}"
         if not alive:
             return False, f"CDP down: {msg}"
-        cached = cache.get(cache.make_key("ircc_ee_rounds", "rounds", "v1"))
+        cached = cache.get(cache.make_key("ircc_ee_rounds", "rounds", "v2"))
         n = len(cached) if cached else 0
         if n:
             return None, f"not probed (CDP up; {n} rounds cached; the IRCC site is not asked)"
@@ -115,8 +117,9 @@ class IRCCEERoundsAdapter(SourceBase):
         m = _HREF_RE.search(r.get("drawNumberURL") or "")
         url = ("https://www.canada.ca" + m.group(1)) if m else ROUNDS_PAGE
 
+        short = [s for k, s in _SHORT.items() if k in name.lower()]
         parts = [
-            f"Category: {name}",
+            f"Category: {name}" + (f" ({', '.join(short)})" if short else ""),
             f"CRS cut-off: {crs}  ·  Invitations: {size}",
             f"Draw date: {r.get('drawDateFull') or r.get('drawDate') or '?'}"
             + (f"  ·  Tie-break: {r['drawCutOff']}" if r.get("drawCutOff") else ""),

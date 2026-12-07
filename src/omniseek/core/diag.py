@@ -110,7 +110,7 @@ def _redact_text(text: Optional[str]) -> Optional[str]:
 def note(helper: str, *, url: Optional[str] = None, status: Optional[int] = None,
          body: Optional[object] = None, exc: Optional[BaseException] = None,
          final: bool = False, headers: Optional[dict] = None, method: Optional[str] = None,
-         tap_only: bool = False) -> None:
+         tap_only: bool = False, retry_after: Optional[str] = None) -> None:
     """Append ONE failure record to the active trace (a no-op when capture is OFF).
 
     Called ONLY from the failure branches of the shared egress helpers (never the success
@@ -139,7 +139,10 @@ def note(helper: str, *, url: Optional[str] = None, status: Optional[int] = None
     ``tap_only=True`` gives the record to the open taps only, not to the armed trace: the egress layer a
     module drives itself (``http.adirect``, ``http.AsyncHopClient``) records every failed request this
     way, so a failing health probe leaves the address and method for the exit-node sweep, while a named
-    drill's diagnostic and an ``omniseek_read`` reason keep coming from the module's own notes."""
+    drill's diagnostic and an ``omniseek_read`` reason keep coming from the module's own notes.
+
+    ``retry_after`` is the error answer's Retry-After header as the upstream sent it (``retry_after_of``
+    reads it off the response headers); the record carries it as ``retry_after``."""
     try:
         trace = None if tap_only else _trace_var.get()
         taps = [t for t in (_tap_var.get() or ()) if final or len(t) < _MAX_CAPTURES]
@@ -164,6 +167,8 @@ def note(helper: str, *, url: Optional[str] = None, status: Optional[int] = None
             rec["exc"] = (_redact_text(f"{type(exc).__name__}: {exc}") or "")[:_MAX_BODY]
         if method and str(method).upper() != "GET":
             rec["method"] = str(method).upper()
+        if retry_after:
+            rec["retry_after"] = str(retry_after)[:100]
         if final:
             rec["final"] = True
         if headers:
@@ -220,6 +225,66 @@ def drain() -> list:
         return list(trace) if trace else []
     except Exception:  # noqa: BLE001
         return []
+
+
+def retry_after_of(headers: object) -> Optional[str]:
+    """The Retry-After header of a response, verbatim (seconds or an HTTP date), or None. Never raises."""
+    try:
+        v = headers.get("Retry-After") if headers is not None else None  # type: ignore[attr-defined]
+        if v is None:
+            return None
+        return str(v).strip() or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# The egress layers whose records are a request the upstream answered with an error or that never got
+# an answer: the shared http helpers and the direct layer ("http.get", "http.direct",
+# "http.impersonated_get", ...) and the curl_cffi entry point ("curl.get"). "http.retry_transient" is
+# a retried attempt (the last attempt's failure is noted on its own) and "http.curl_tier_retry" a
+# request the libcurl tier served.
+_UPSTREAM_LAYERS = ("http.", "curl.")
+_NOT_UPSTREAM = frozenset({"http.retry_transient", "http.curl_tier_retry"})
+_UPSTREAM_HEAD = 200   # characters of the error text kept as the upstream's head
+
+
+def upstream_failure(records: Optional[list]) -> Optional[dict]:
+    """The last failed request of one run as the egress layer recorded it: an answer of 400 or more,
+    or an exception with no answer (a connection that could not be made, a timeout). ``records`` are
+    what ``note`` made (a ``tap`` of the run). A gate that sent nothing, an SSRF refusal and a 2xx whose
+    body would not parse are not upstream failures. Returns ``{helper, status?, method?, url, retry_after?,
+    head?, record}`` (``url`` without its query string, ``head`` the first characters of the error body,
+    else of the exception; ``record`` the note itself), or None. Never raises."""
+    try:
+        for rec in reversed(records or []):
+            if not isinstance(rec, dict):
+                continue
+            helper = str(rec.get("helper") or "")
+            if not helper.startswith(_UPSTREAM_LAYERS) or helper in _NOT_UPSTREAM:
+                continue
+            status = rec.get("status")
+            if isinstance(status, int) and status >= 400:
+                pass
+            elif status is None and rec.get("exc"):
+                pass
+            else:
+                continue
+            url = str(rec.get("url") or "")
+            out: dict = {"helper": helper, "url": url.split("?", 1)[0].split("#", 1)[0]}
+            if status is not None:
+                out["status"] = status
+            if rec.get("method"):
+                out["method"] = rec["method"]
+            if rec.get("retry_after"):
+                out["retry_after"] = rec["retry_after"]
+            head = str(rec.get("body") or rec.get("exc") or "").strip()
+            if head:
+                out["head"] = head[:_UPSTREAM_HEAD] + ("…" if len(head) > _UPSTREAM_HEAD else "")
+            out["record"] = rec
+            return out
+        return None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def failure_reason(captures: list, *, fallback: str) -> str:

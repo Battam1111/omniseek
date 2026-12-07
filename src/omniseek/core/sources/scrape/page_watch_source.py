@@ -39,6 +39,8 @@ _DATA = Path(__file__).with_name("page_watch.json")
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0 Safari/537.36"
 TIMEOUT = 25
 CACHE_TTL = 21600  # 6h, the watchtower cadence
+# The page text a document carries: whole up to the same ceiling as web_fallback._MAX_CHARS.
+_MAX_CHARS = 1_000_000
 
 
 def _strip_to_text(html: str) -> str:
@@ -162,7 +164,7 @@ class PageWatchAdapter(SourceBase):
             source_id=f"{row['name']}:{fp}",
             url=row["url"],
             title=f"{row['label']} · 内容指纹 {fp}",
-            content=(text[:1200] + ("…" if len(text) > 1200 else "")
+            content=(text[:_MAX_CHARS] + ("…" if len(text) > _MAX_CHARS else "")
                      + "\n\n(此文档代表该页当前内容版本; 指纹变化 = 页面已被改动, 打开 URL 看现行规则)"),
             tags=["page-watch"] + (row.get("regions") or []),
             metadata={"page": row["name"], "fingerprint": fp, "chars": len(text),

@@ -61,14 +61,18 @@ from urllib.parse import urlencode, urlparse
 import anyio
 import httpx
 
-from omniseek.core import _guard, _probe, auth, cache, diag, fetcher, http, portal, upstreams
-from omniseek.core.normalize import Document, jsonsafe
+from omniseek.core import _guard, _probe, auth, cache, diag, fetcher, http, paging, portal, upstreams
+from omniseek.core.normalize import Document, author_line, jsonsafe
 from omniseek import where
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
 
 API_BASE = "https://api2.openreview.net"
+# OpenReview's largest page for /notes and /notes/search: 1000 (openreview-py pages its own reads in
+# batches of 1000; probed 2026-12-01 on /notes/search: limit=1000 gave 1000 notes, limit=1001 also
+# 1000, offset=100 gave the next 100 with no overlap).
+_PAGE_MAX = 1000
 # OpenReview runs TWO live backends and a forum lives on exactly ONE of them: api2 (v2) holds the
 # newer venues, api (v1) still serves everything from roughly pre-2023. Measured 2026-07-25 with the
 # adapter's own auth: BrnlCSqO6n (ICLR 2026) -> 30 notes on v2 / 0 on v1; qGvMv3undNJ (NeurIPS 2021)
@@ -404,28 +408,36 @@ class OpenReviewAdapter(SourceBase):
         key = cache.make_key("openreview", "search_forum", venueid or "-", terms, limit)
 
         async def _aget() -> Optional[list[Document]]:
-            if venueid and not terms:
-                # Venue browse: newest notes of one venue (needs the logged-in session).
-                data = await self._aapi_get(
-                    "/notes",
-                    {"content.venueid": venueid, "limit": min(limit, 100), "sort": "cdate:desc"},
-                )
-            else:
-                # OpenReview v2 search. `source: "forum"` keeps the hits to papers (submissions and
-                # records). Without it the default mixes in replies (reviews, comments), which carry no
-                # title and map to empty docs: measured 2026-10-04 on a credit-assignment query, 2 of 8
-                # hits had a title by default and 8 of 8 with "forum". Accepted values are forum, reply
-                # and all; any other value is a 400. An empty term is a 400 too. A paper's reviews stay
-                # reachable via `reviews:`.
-                params = {"term": terms, "limit": min(limit, 100), "source": "forum"}
-                if venueid:
-                    params["group"] = venueid
-                data = await self._asearch_notes(params)
-            if not data or "notes" not in data:
-                return None  # a failure: not cached
+            async def _page(index: int, n: int) -> Optional[list]:
+                if venueid and not terms:
+                    # Venue browse: newest notes of one venue (needs the logged-in session).
+                    params = {"content.venueid": venueid, "limit": n, "sort": "cdate:desc"}
+                    if index:
+                        params["offset"] = index * n
+                    data = await self._aapi_get("/notes", params)
+                else:
+                    # OpenReview v2 search. `source: "forum"` keeps the hits to papers (submissions and
+                    # records). Without it the default mixes in replies (reviews, comments), which carry no
+                    # title and map to empty docs: measured 2026-10-04 on a credit-assignment query, 2 of 8
+                    # hits had a title by default and 8 of 8 with "forum". Accepted values are forum, reply
+                    # and all; any other value is a 400. An empty term is a 400 too. A paper's reviews stay
+                    # reachable via `reviews:`.
+                    params = {"term": terms, "limit": n, "source": "forum"}
+                    if index:
+                        params["offset"] = index * n
+                    if venueid:
+                        params["group"] = venueid
+                    data = await self._asearch_notes(params)
+                if not data or "notes" not in data:
+                    return None  # a failure: not cached
+                return data["notes"]
 
+            notes = await paging.anumbered(_page, limit, _PAGE_MAX, label="openreview",
+                                             key=lambda x: x.get("id"))
+            if notes is None:
+                return None
             docs: list[Document] = []
-            for note in data["notes"]:
+            for note in notes:
                 try:
                     docs.append(self._note_to_document(note))
                 except Exception as exc:  # noqa: BLE001
@@ -930,7 +942,7 @@ class OpenReviewAdapter(SourceBase):
         title = _val("title") or "(no title)"
         abstract = _val("abstract") or ""
         authors = _author_names(_val("authors"))
-        author_str = (", ".join(authors[:5]) + (" et al." if len(authors) > 5 else "")) if authors else None
+        author_str = author_line(authors)
 
         # Date from cdate (ms since epoch)
         date = None

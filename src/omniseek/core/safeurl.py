@@ -28,7 +28,7 @@ from urllib.parse import urljoin
 import anyio
 import httpx
 
-from omniseek.core import _netguard, cache, http, portal, upstreams
+from omniseek.core import _netguard, backup_route, cache, http, portal, upstreams
 
 # ── SSRF guard: DELEGATED to omniseek.core._netguard (ONE guard, shared with the mainline egress) ──
 # The URL-shape (scheme/userinfo/port), IP-block, and host-suffix DECISIONS all live in _netguard.
@@ -144,7 +144,7 @@ async def asafe_fetch(url: str, *, method: str = "GET", render: bool = False,
     current_url = url
     seen: set = set()
 
-    client = httpx.AsyncClient(
+    client = backup_route.install(httpx.AsyncClient(   # the airport-down backup route (fake-ip pins by name)
         follow_redirects=False,           # we walk redirects MANUALLY, re-validating each hop
         cookies={},                       # no cookies, ever
         headers={"User-Agent": http.USER_AGENT},
@@ -152,7 +152,7 @@ async def asafe_fetch(url: str, *, method: str = "GET", render: bool = False,
         trust_env=False,                  # no env proxies / no Authorization from netrc / etc.
         max_redirects=0,
         event_hooks=http.aprogress_hooks(),  # the body's progress renews the gates' leases
-    )
+    ))
     # The declared gates of the host this fetch is on (upstreams.AsyncHopGates, the ONE redirect rule): a
     # hop to the same host continues the same visit, a hop to another host lets go of the last host's
     # gates and takes its own. Held until the fetch returns.
@@ -358,11 +358,17 @@ class AsyncSSRFGuardTransport(httpx.AsyncBaseTransport):
         if reason is not None and reason != "dns":
             raise httpx.ConnectError(
                 f"refused SSRF-class url ({reason}): {str(request.url)[:120]}", request=request)
+        # Every hop its own name: httpx hands a redirect the previous hop's extensions, so until 2026-12-02
+        # (setdefault) the whole chain kept the first host's name, and a redirect to another host was
+        # greeted with the wrong SNI and checked against the wrong certificate name (sshrc-crsh.canada.ca
+        # answered 403; a certificate that names only its own host failed the handshake).
+        own = {k: v for k, v in request.extensions.items() if k != "sni_hostname"}
         if ip is None:
+            request.extensions = own
             return await self._wrapped.handle_async_request(request)
         original_url = request.url
         request.url = original_url.copy_with(host=ip)
-        request.extensions.setdefault("sni_hostname", host)
+        request.extensions = {**own, "sni_hostname": host}
         try:
             return await self._wrapped.handle_async_request(request)
         finally:

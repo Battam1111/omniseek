@@ -229,7 +229,7 @@ class NowcoderAdapter:
     def _search_fallback(self, query: str, limit: int) -> list[Document]:
         """site:-scoped web search over nowcoder — the venue's real keyword search (and the whole
         source when the CDP native path is down)."""
-        from omniseek.core.sources.api._search_backend import search_web
+        from omniseek.core.sources.api._search_backend import page_date, search_web
         q = f"site:nowcoder.com/feed {query}".strip() if query else "site:nowcoder.com/feed 面经 算法工程师"
         docs: list[Document] = []
         for r in search_web(q, n=min(max(limit * 2, 6), 15)):
@@ -240,6 +240,7 @@ class NowcoderAdapter:
                 source="nowcoder", source_id=url, url=url,
                 title=r.get("title") or "(untitled)",
                 content=r.get("snippet") or "",
+                date=page_date(r.get("page_age")),
                 tags=["面经", "search-index-fallback"],
                 metadata={"via": "site-search", "raw": jsonsafe(r)},
             ))

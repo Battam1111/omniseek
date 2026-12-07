@@ -361,7 +361,7 @@ class ZhihuAdapter(SourceBase):
             login_log.record("zhihu", "out" if out else "in", by="watchdog", path="health_check",
                              landed_on=urlsplit(page_url).path, api_v4_me=me)
             if out:
-                return False, "CDP Chrome not logged into Zhihu: the operator needs to VNC + log in"
+                return False, "CDP Chrome not logged into Zhihu: needs a QR re-login (omniseek.core.login_qr zhihu)"
             return True, "OK (CDP + Zhihu session)"
         except Exception as exc:  # noqa: BLE001
             return False, f"{type(exc).__name__}: {str(exc)[:80]}"

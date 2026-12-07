@@ -15,8 +15,8 @@ Acquisition (OmniSeek's bulk-file pattern, shared via _bulk_funding):
   * Fetch the static annual CSV at most monthly (cache_ttl 30d), keep only is_ai_relevant rows
     (~comp-ling/NLP), cache those docs query-independent; a query BM25-filters the cached subset.
 
-Header verified live 2026-06-22 (24 cols, utf-8-sig; latest = "2024 Payments"). explicit_only: a
-named-query lookup like nsf_awards / cihr_grants.
+Header verified live 2026-06-22 (24 cols, utf-8-sig; latest = "2024 Payments"). In the
+broad sweep like nsf_awards / cihr_grants (the CSV is cached for the month; a query filters it locally).
 """
 
 from __future__ import annotations
@@ -47,7 +47,6 @@ class SSHRCAwardsAdapter(BulkFundingBase):
         "形式存在, 是 NSERC(理工) 不覆盖的一块. 开放数据为逐年 Payments bulk CSV (FY2024 ~6.9MB, 无查询 API). "
         "逐笔奖助: 获奖人 + 机构 + 金额(CAD) + program + 学科/方向 + 关键词. 仅收 AI/ML/NLP 相关切片. 命名钻取 (omniseek_search 单源 raw)."
     )
-    explicit_only = "SSHRC 加拿大人文社科经费 comp-ling/NLP 切片 (bulk CSV, 命名钻取 (omniseek_search 单源 raw)); 月级刷新"
     domains = ["funding"]
     regions = ["ca"]
     modes = ["STRUCTURE"]

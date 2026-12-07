@@ -25,13 +25,17 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote, urlparse
 
+from omniseek.core import paging
 from omniseek.core.normalize import Document
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 logger = logging.getLogger(__name__)
 
 _API = ("https://sousuo.www.gov.cn/search-gov/data?t=zhengcelibrary_gw&q={q}"
-        "&p=1&n={n}&sort=score&sortType=1&searchfield=title:content")
+        "&p={p}&n={n}&sort=score&sortType=1&searchfield=title:content")
+# The largest page the policy library answers: n=150 (probed 2026-12-01: n=100, 120 and 150 gave that
+# many; n=180, 199, 200 and 500 got an HTML 404 page). p (1-based) pages on.
+_PAGE_MAX = 150
 _PAGE_WORKERS = 4
 # The document text on a gov.cn policy page sits in <div id="UCAP-CONTENT"> (read 2026-11-20 on
 # /zhengce/zhengceku/202508/content_7037862.htm and /zhengce/content/202508/content_7037861.htm: the
@@ -138,7 +142,6 @@ class GovPolicyAdapter(BaseScrapeAdapter):
         "Google can't return this faceted policy index keyed to 文号 + issuing-org + date. No login. Reach "
         "for Chinese central-government policy / 政策 on a topic (incl. policy-trend / longitudinal work)."
     )
-    explicit_only = "Chinese central-gov policy library (gov.cn); name it for 政策/法规/国务院文件 search"
     kind = "lookup"
     domains = ["news"]
     regions = ["cn"]
@@ -149,17 +152,23 @@ class GovPolicyAdapter(BaseScrapeAdapter):
     def _raw_fetch(self, query: str, limit: int):
         if not _DEPS_OK:
             return None
-        url = _API.format(q=quote(query or ""), n=min(limit, 20))
-        try:
-            r = _creq.get(url, headers={"user-agent": _UA, "accept": "application/json",
-                          "referer": "https://sousuo.www.gov.cn/sousuo/search-gov.shtml"},
-                          impersonate="chrome", timeout=20)
-            if r.status_code != 200:  # an error answer is a failure, not an empty library (or a cached [])
-                logger.warning("gov_policy: HTTP %s", r.status_code)
+
+        def _page(index: int, n: int):
+            url = _API.format(q=quote(query or ""), p=index + 1, n=n)
+            try:
+                r = _creq.get(url, headers={"user-agent": _UA, "accept": "application/json",
+                              "referer": "https://sousuo.www.gov.cn/sousuo/search-gov.shtml"},
+                              impersonate="chrome", timeout=20)
+                if r.status_code != 200:  # an error answer is a failure, not an empty library (or a cached [])
+                    logger.warning("gov_policy: HTTP %s", r.status_code)
+                    return None
+                return _list_of(r.json() or {})
+            except Exception as exc:  # noqa: BLE001 — failure → None → [] (adapter contract)
+                logger.warning("gov_policy fetch failed: %s", exc)
                 return None
-            items = _list_of(r.json() or {})[:limit]
-        except Exception as exc:  # noqa: BLE001 — failure → None → [] (adapter contract)
-            logger.warning("gov_policy fetch failed: %s", exc)
+        items = paging.numbered(_page, limit, _PAGE_MAX, label="gov_policy",
+                                 key=lambda it: it.get("url") or it.get("id"))
+        if items is None:
             return None
         urls = [it.get("url") or "" for it in items]
         with ThreadPoolExecutor(max_workers=_PAGE_WORKERS) as pool:

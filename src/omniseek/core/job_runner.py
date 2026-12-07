@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import os
 import sys
 
 
@@ -38,8 +39,23 @@ def main(argv: list[str] | None = None) -> int:
         # request address, so the traceback is masked like every log record (omniseek.redact).
         from omniseek import redact as _redact
         sys.stderr.write(_redact.format_exception(type(exc), exc, exc.__traceback__))
+        _tell_parent(_redact.redact(repr(exc))[:300])
         return 1
     return 0
+
+
+def _tell_parent(said: str) -> None:
+    """One line for the scheduler's state file (jobs.IsolatedJobError): the masked repr of the exception,
+    written to the pipe the parent passed in OMNISEEK_JOB_SAID_FD (jobs.SAID_FD_ENV). Run by hand there is
+    no pipe and nothing is written."""
+    fd = os.environ.get("OMNISEEK_JOB_SAID_FD", "")
+    if not fd.isdigit():
+        return
+    try:
+        os.write(int(fd), said.encode("utf-8", "replace"))
+        os.close(int(fd))
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

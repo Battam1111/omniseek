@@ -17,21 +17,44 @@ keyless, industry-standard A-share/HK/US quote endpoint (verified 2026-06-20: 5 
 ~45ms, no throttle), so the QUOTE moved there. Name resolution stays on EastMoney suggest (it works);
 the agent-facing `url` stays an EastMoney quote page; provenance is stamped tencent/qt.gtimg.cn.
 
+Two routes behind one query (metadata.route says which):
+  QUOTE: a stock code or name, i.e. the query has a .HK/.SS/.SH/.SZ suffix, or the suggest list
+    holds a quotable hit whose code or pinyin initials ARE the query or whose name starts with it
+    (贵州茅台 / 600519 / AAPL / GZMT / 腾讯 -> 腾讯控股): the quote, as before.
+  KEYWORD: anything else (a topic, or a name EastMoney does not list as a stock, such as NVIDIA,
+    whose suggest hits are ETFs named after it): EastMoney's own news search,
+      GET https://search-api-web.eastmoney.com/search/jsonp?cb=<cb>&param=<json>
+    with type ["cmsArticleWebOld"] (JSONP: the JSON between the callback's parentheses), one
+    document per article (title, snippet, outlet, Beijing-time date, article URL). Largest
+    page: pageSize 100 (200 answers code 400 「pageSize传入错误」, probed 2026-12-01), pageIndex
+    pages on. The announcement search (type noticeWeb) on the same endpoint is not used: 8 to
+    27 s an answer from the worker exit, and its hits for a topic are mostly unrelated filings
+    (fund prospectuses for 宁德时代 业绩, bond circulars for "large language model"), probed
+    2026-12-01.
+Part of the broad fan-out: a topic query gets EastMoney's articles on it, or nothing.
+
 Recon trail: brain notes eye-recon-eastmoney + eye-maint-reddit-breaker-logrotate-eastmoney-route-2026-06-20.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Optional
 
-from omniseek.core.normalize import Document, mk_signal
+from omniseek.core import paging
+from omniseek.core.normalize import Document, mk_signal, to_utc
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 logger = logging.getLogger(__name__)
 
 _SUGGEST = "https://searchapi.eastmoney.com/api/suggest/get"
 _SUGGEST_TOKEN = "D43BF722C8E33BDC906FB84D85E326E8"  # public web token (fixed)
+_NEWS_SEARCH = "https://search-api-web.eastmoney.com/search/jsonp"
+_NEWS_TYPE = "cmsArticleWebOld"
+_NEWS_PAGE_MAX = 100  # pageSize ceiling: 200 answers code 400 (probed 2026-12-01)
+_TAG_RE = re.compile(r"<[^>]+>")
 _TENCENT_QUOTE = "https://qt.gtimg.cn/q="  # keyless, GBK, burst-tolerant; q=sh600519,r_hk00700,usAAPL
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -135,7 +158,7 @@ def _quote_to_doc(f: list, quoteid: str, code: str) -> Optional[Document]:
         title=f"{name}（{code}） {price} {pct}%",
         content=summary,
         signals=mk_signal("change_pct", pct, kind="quote", by="tencent/qt.gtimg.cn"),
-        metadata={"code": code, "quote_id": quoteid, "price": price, "change": chg,
+        metadata={"route": "quote", "code": code, "quote_id": quoteid, "price": price, "change": chg,
                   "change_pct": pct, "open": openp, "high": high, "low": low,
                   "prev_close": prev, "market_cap_yi": mktcap, "pe": pe,
                   "provider": "tencent_qt.gtimg.cn"},
@@ -154,15 +177,56 @@ def _quote_url(quoteid: str, code: str) -> str:
     return f"https://quote.eastmoney.com/unify/r/{quoteid}"
 
 
+def _is_stock_query(inp: str, hits: list[dict]) -> bool:
+    """The query names a listed security: a quotable suggest hit whose code or pinyin initials ARE
+    the query, or whose name starts with it."""
+    key = "".join((inp or "").split()).upper()
+    if not key:
+        return False
+    for h in hits:
+        if not _tencent_symbol(h):
+            continue
+        code = (h.get("Code") or "").strip().upper()
+        name = "".join((h.get("Name") or "").split()).upper()
+        pinyin = (h.get("PinYin") or "").strip().upper()
+        if key in (code, pinyin) or name.startswith(key):
+            return True
+    return False
+
+
+def _news_to_doc(item: dict) -> Optional[Document]:
+    """One news-search hit -> Document (pure)."""
+    title = _TAG_RE.sub("", item.get("title") or "").strip()
+    url = (item.get("url") or "").strip()
+    if not title or not url:
+        return None
+    content = _TAG_RE.sub("", item.get("content") or "").strip()
+    media = (item.get("mediaName") or "").strip()
+    date = (item.get("date") or "").strip()
+    return Document(
+        source="eastmoney",
+        source_id=str(item.get("code") or url),
+        url=url,
+        title=title,
+        content=content,
+        author=media or None,
+        date=to_utc(f"{date}+08:00") if date else None,  # EastMoney dates are Beijing time
+        tags=["news"],
+        metadata={"route": "keyword", "media": media or None, "article_code": item.get("code"),
+                  "published": date or None},
+    )
+
+
 class EastMoneyAdapter(BaseScrapeAdapter):
     name = "eastmoney"
     description = (
-        "A股 / 港股 / 美股 实时(延迟)行情 (keyless, no login). query = a stock NAME or CODE "
+        "A股 / 港股 / 美股 实时(延迟)行情 + 东方财富资讯检索 (keyless, no login). A stock NAME or CODE "
         "(贵州茅台 / 600519 / 0700.HK / AAPL) → structured quote: price / 涨跌 / 今开高低昨收 / 总市值 / "
-        "市盈率. The Chinese analog of market_quote (US-only). Name resolution via EastMoney suggest; "
-        "quote numbers via Tencent qt.gtimg.cn (burst-tolerant, after EastMoney push2 proved fragile)."
+        "市盈率 (the Chinese analog of market_quote, US-only); any other query → EastMoney news "
+        "search, one doc per article. metadata.route says which ('quote' / 'keyword'). Name "
+        "resolution via EastMoney suggest; quote numbers via Tencent qt.gtimg.cn (burst-tolerant, "
+        "after EastMoney push2 proved fragile)."
     )
-    explicit_only = "A-share/HK/US quotes; name it with a stock name/code (贵州茅台 / 600519 / AAPL)"
     kind = "lookup"
     domains = ["finance"]
     regions = ["cn"]
@@ -173,14 +237,34 @@ class EastMoneyAdapter(BaseScrapeAdapter):
     # Source spec (omniseek.core.filters): a by-name / by-code quote lookup takes no filters.
     filters: dict = {}
     coverage = {"since": None, "until": None, "gaps": [],
-                "note": "current (delayed) quotes only; no history"}
-    samples = [{"query": "贵州茅台"}, {"query": "600519"}]
+                "note": "quotes: current (delayed) only, no history; news: EastMoney's article index"}
+    samples = [{"query": "贵州茅台"}, {"query": "600519"}, {"query": "大模型"}]
 
     def _suggest(self, sess, name: str) -> list[dict]:
         r = sess.get(_SUGGEST, params={"input": name, "type": "14", "token": _SUGGEST_TOKEN, "count": "8"},
                      headers={"user-agent": _UA, "referer": "https://www.eastmoney.com/"}, timeout=15)
         r.raise_for_status()  # an error answer is a failure, not "no such stock"
         return ((r.json().get("QuotationCodeTable") or {}).get("Data")) or []
+
+    def _news(self, sess, query: str, limit: int) -> Optional[list]:
+        """KEYWORD route: EastMoney news search, paged by pageIndex."""
+        def _page(index: int, n: int) -> Optional[list]:
+            param = {"uid": "", "keyword": query, "type": [_NEWS_TYPE], "client": "web",
+                     "clientType": "web", "clientVersion": "curr",
+                     "param": {_NEWS_TYPE: {"searchScope": "default", "sort": "default",
+                                            "pageIndex": index + 1, "pageSize": n,
+                                            "preTag": "", "postTag": ""}}}
+            r = sess.get(_NEWS_SEARCH, params={"cb": "jQuery1", "param": json.dumps(param, ensure_ascii=False)},
+                         headers={"user-agent": _UA, "referer": "https://so.eastmoney.com/"}, timeout=15)
+            r.raise_for_status()
+            text = r.text
+            body = json.loads(text[text.index("(") + 1:text.rindex(")")])
+            if body.get("code") != 0:
+                raise RuntimeError(f"eastmoney news search code {body.get('code')}: {body.get('msg')}")
+            items = (body.get("result") or {}).get(_NEWS_TYPE) or []
+            return [it for it in items if isinstance(it, dict)]
+        return paging.numbered(_page, limit, _NEWS_PAGE_MAX, label=self.name,
+                               key=lambda it: it.get("code") or it.get("url"))
 
     def _raw_fetch(self, query: str, limit: int):
         if not _DEPS_OK:
@@ -189,6 +273,9 @@ class EastMoneyAdapter(BaseScrapeAdapter):
             sess = _creq.Session(impersonate="chrome")
             inp, mkt = _normalize_query(query)
             hits = self._suggest(sess, inp)
+            if not mkt and not _is_stock_query(inp, hits):
+                news = self._news(sess, query, limit)
+                return None if news is None else {"news": news}
             if mkt:  # a .HK/.SS/.SZ suffix pins the market (so 0700.HK can't drift to A-share 000700)
                 hits = [h for h in hits if str(h.get("MktNum") or "") == mkt] or hits
             # exact-code match first: bare '00700' resolves to HK 00700 ahead of A-share 000700
@@ -210,10 +297,12 @@ class EastMoneyAdapter(BaseScrapeAdapter):
             quotes = _parse_tencent_quotes(r.content.decode("gbk", "replace"))
             return [(quotes[sym], qid, code) for (sym, qid, code) in plan if sym in quotes]
         except Exception as exc:  # noqa: BLE001 — failure → None → [] (adapter contract)
-            logger.warning("eastmoney (tencent quote) fetch failed: %s", exc)
+            logger.warning("eastmoney (suggest / news search / tencent quote) fetch failed: %s", exc)
             return None
 
     def _to_documents(self, raw, query, limit) -> list[Document]:
+        if isinstance(raw, dict):
+            return [doc for it in (raw.get("news") or [])[:limit] if (doc := _news_to_doc(it))]
         return [doc for (f, qid, code) in raw[:limit] if (doc := _quote_to_doc(f, qid, code))]
 
     def health_check(self) -> tuple[bool, str]:

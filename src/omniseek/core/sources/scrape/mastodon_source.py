@@ -41,7 +41,7 @@ import logging
 import re
 from typing import Any, Optional
 
-from omniseek.core import http
+from omniseek.core import http, paging
 from omniseek.core.normalize import (
     Document,
     html_fragment_text,
@@ -55,6 +55,7 @@ from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 logger = logging.getLogger(__name__)
 
 TIMEOUT = 15
+_PAGE_MAX = 40  # the tag timeline's largest page (see _araw_fetch)
 
 # The Mastodon instances we cover (a few high-signal populations). Keyed by host; the
 # value is the scheme+host base used to build the tag-timeline URL.
@@ -144,9 +145,11 @@ class MastodonAdapter(BaseScrapeAdapter):
         tag = _derive_tag(query)
         if not tag:
             return None
-        # Ask each instance for up to `limit` statuses; Mastodon caps tag-timeline limit at
-        # 40, so clamp into [1, 40] to stay within the documented bound.
-        per = max(1, min(limit or 10, 40))
+        # Ask each instance for up to `limit` statuses, in pages of at most 40 (the tag timeline's
+        # documented maximum: https://docs.joinmastodon.org/methods/timelines/#tag, "limit ... Max 40
+        # statuses"), paged with max_id = the oldest status id of the page before. Each instance's
+        # pages go through the shared http egress and that instance's declared gate.
+        want = max(1, int(limit or 10))
 
         # CONCURRENT. The three instances are unrelated hosts, so awaiting them
         # one at a time would make this source's latency their SUM for no reason. "one GET each, gently"
@@ -158,11 +161,21 @@ class MastodonAdapter(BaseScrapeAdapter):
         # instances and then scores the whole pool, so a faster instance answering first must not
         # reshuffle anything.
         async def _one(host: str, base: str) -> "tuple[str, list] | None":
-            data = await http.aget_json(
-                f"{base}/api/v1/timelines/tag/{tag}",
-                params={"limit": per},
-                timeout=TIMEOUT,
-            )
+            async def _page(max_id: Optional[str], n: int) -> paging.PageResult:
+                params: dict = {"limit": n}
+                if max_id:
+                    params["max_id"] = max_id
+                data = await http.aget_json(
+                    f"{base}/api/v1/timelines/tag/{tag}",
+                    params=params,
+                    timeout=TIMEOUT,
+                )
+                if not isinstance(data, list):
+                    return None
+                last = data[-1].get("id") if data and isinstance(data[-1], dict) else None
+                return data, (str(last) if last and len(data) >= n else None)
+
+            data = await paging.apages(_page, want, _PAGE_MAX, label=f"mastodon {host}")
             if isinstance(data, list):
                 return (host, data)
             logger.debug("mastodon: %s returned no list for #%s", host, tag)

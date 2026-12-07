@@ -24,18 +24,20 @@ readSharedViewData without the handshake 302s to /login; the signature self-refr
 on every embed load, so we redo the handshake each cache miss rather than pinning a
 stale token. The full-ledger pull is ~2.8MB / ~4500 rows, cached 6h.
 
-explicit_only: heavy (one ~2.8MB full-ledger pull, cached 6h) niche source; a
-named lookup / watchtower, not something to fan into every broad sweep. It stays
+Part of the broad fan-out: the ledger is one ~3MB pull (about 2.4 s from the worker exit,
+probed 2026-12-01) cached 6h, and a query keeps only the rows whose company / industry /
+country / stage / HQ hold every word, so a query about something else gets nothing. Also
 directly callable (sources=["layoffs_tracker"]) and sensor-drivable.
 """
 
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import re
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import anyio
 
@@ -106,6 +108,28 @@ def _js_string_after(text: str, marker: "re.Pattern[str]") -> Optional[str]:
         return None
 
 
+def _json_result_path(path: str) -> str:
+    """The signed path asks for ``allowMsgpackOfResult:true`` in ``stringifiedObjectParams``, and
+    Airtable then answers ``application/msgpack`` (seen 2026-12-01, 3 of 3 fetches), which the JSON
+    reader cannot decode. Turn that flag off so the answer is JSON. The signature covers
+    ``accessPolicy`` only: the same path with the flag off answers 200 ``application/json`` with the
+    same ``data.table`` shape (checked 2026-12-01)."""
+    parts = urlsplit(path)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    out = []
+    for k, v in query:
+        if k == "stringifiedObjectParams":
+            try:
+                params = json.loads(v)
+            except ValueError:
+                params = None
+            if isinstance(params, dict):
+                params["allowMsgpackOfResult"] = False
+                v = json.dumps(params, separators=(",", ":"))
+        out.append((k, v))
+    return urlunsplit(parts._replace(query=urlencode(out)))
+
+
 async def _ahandshake_fetch() -> Optional[dict]:
     """Async twin of _handshake_fetch: SAME 2-step Airtable handshake (same EMBED_URL, same token regex,
     same headers, same SUCCESS guard, same None-on-failure contract); only the two shared-http egresses
@@ -132,7 +156,7 @@ async def _ahandshake_fetch() -> Optional[dict]:
         "Accept": "application/json",
         "Referer": EMBED_URL,
     }
-    raw = await http.aget_json(API_ORIGIN + path, timeout=TIMEOUT, headers=headers)
+    raw = await http.aget_json(API_ORIGIN + _json_result_path(path), timeout=TIMEOUT, headers=headers)
     if not isinstance(raw, dict) or raw.get("msg") != "SUCCESS":
         logger.warning("layoffs_tracker: readSharedViewData not SUCCESS (%s)",
                        (raw or {}).get("msg") if isinstance(raw, dict) else type(raw))
@@ -202,10 +226,6 @@ class LayoffsTrackerAdapter(SourceBase):
     domains = ["jobs", "finance"]
     regions = ["global", "us", "ca"]
     modes = ["STRUCTURE", "MONITOR"]
-    explicit_only = (
-        "layoffs.fyi Airtable shared view (free, attribution); one ~2.8MB full-ledger "
-        "handshake cached 6h; a named lookup / watchtower, not a broad-sweep source"
-    )
     description = (
         "科技裁员追踪: layoffs.fyi (Roger Lee 的 Airtable, ~4500 起裁员事件, 2020 至今: 公司/总部/裁员人数/"
         "占比/日期/行业/融资阶段/累计融资/国家/新闻源). STRUCTURE: 空 query=按日期倒序; "

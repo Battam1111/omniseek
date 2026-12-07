@@ -159,8 +159,9 @@ SELF_BACKOFF = {
         "the module's retry loop reads Retry-After and X-RateLimit-Reset (primary and secondary "
         "limits) and opens its own breaker for the reported time"),
     "omniseek.core.sources.api._search_backend": (
-        "Brave's 429 opens the backend's own cooldown from Retry-After, and the backend paces with its "
-        "own pacer (gate.http_gate false), so the registry guard is not the limiter there"),
+        "Brave's 429 opens the backend's own cooldown from Retry-After, the relay's 429 / 503 / 529 is "
+        "resent once after its Retry-After, and the backend limits each half itself (gate.http_gate false), "
+        "so the registry guard is not the limiter there"),
 }
 
 
@@ -899,6 +900,21 @@ def retry_wait(headers: Any, *, cap: float, default: float = 0.0, reset: bool = 
     return min(default if secs is None else secs, cap)
 
 
+_REMAINING = re.compile(r"^(x-)?(rate-?limit|ratelimit).*remaining$")
+
+
+def _window_note(status: Optional[int], fields: dict) -> bool:
+    """Whether a Retry-After only says when the rate window resets, on an answer that was served: a 2xx
+    while the answer's own counter says requests are left, or says nothing. RFC 9110 gives Retry-After a
+    meaning on a 503, a 3xx (and RFC 6585 on a 429), none on a 2xx; Zenodo's limiter sends it on every
+    answer. Read as "stay away", it held Zenodo to one request a minute although the same answer said 29
+    of 30 were left (174 such answers from 2026-11-25 to 2026-12-02). With none left it is kept."""
+    if not isinstance(status, int) or not 200 <= status < 300:
+        return False
+    left = [v for k, v in fields.items() if _REMAINING.search(k)]
+    return not any(v.strip() == "0" for v in left)
+
+
 def observe(target: str, headers: Any, status: Optional[int] = None, *, lane: Optional[str] = None,
             defer_on_429: bool = True, host: Optional[str] = None) -> Optional[str]:
     """Record the rate-limit / quota fields ``target``'s upstream reported (``target`` is a URL, a
@@ -906,7 +922,8 @@ def observe(target: str, headers: Any, status: Optional[int] = None, *, lane: Op
     fields like Stack Exchange's quota_max). Returns the upstream id, or None if undeclared.
 
     Deferral is ON by default (design decision 3): a response carrying Retry-After (a 429, a 503, a
-    GitHub secondary-limit 403, any status) pushes the next allowed start by that long, for EVERY
+    GitHub secondary-limit 403, any status but a served one whose window still has requests left,
+    _window_note) pushes the next allowed start by that long, for EVERY
     caller, capped at _DEFER_CAP_S: the upstream's gate, and the robots.txt Crawl-delay gate of the
     host the response came from (``host``, else ``target``'s host; design decision of 2026-09-29 on
     section 16.5, item 5: a host with a Crawl-delay gate and no upstream gate defers too).
@@ -942,12 +959,9 @@ def observe(target: str, headers: Any, status: Optional[int] = None, *, lane: Op
             note_host_reached(h)   # any answer: the host is reachable (host liveness)
             if isinstance(status, int):
                 _last_answer[h] = (status, time.time())
-        if ra and ra > 0:
+        if ra and ra > 0 and not _window_note(status, fields):
             secs = min(ra, _DEFER_CAP_S)
             if status not in (429, 503):
-                # 2026-10-20: zenodo was measured at about one request a minute and
-                # only a Retry-After on its 200 answers could explain it, but nothing showed the
-                # headers. Whether to stop deferring on a 2xx is decided once this line has been seen.
                 logger.info("upstream %s answered HTTP %s with Retry-After %.0fs: deferring every caller",
                             uid or h or target, status, ra)
             if defer_on_429 and uid is not None and d[uid].get("gate"):

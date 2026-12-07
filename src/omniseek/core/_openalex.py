@@ -33,7 +33,7 @@ import httpx
 from tenacity import (AsyncRetrying, RetryCallState, retry_if_exception, retry_if_result,
                       stop_after_attempt)
 
-from omniseek.core import _probe, auth, diag, http, upstreams
+from omniseek.core import _probe, auth, backup_route, diag, http, upstreams
 from omniseek.core._guard import counts_against_upstream, current_deadline, deadline_refusal
 from omniseek.core.normalize import to_utc
 
@@ -44,6 +44,10 @@ _BASE_HOST = "api.openalex.org"
 # Contact is host-injected, never a hardcoded personal address (see auth.contact_email).
 USER_AGENT = f"omniseek/0.1 (mailto:{auth.contact_email()}; automated retrieval)"
 TIMEOUT = 20
+# The largest page: "100 is the supported maximum" (per-page 200 is accepted only as deprecated legacy
+# behaviour); `page` paging reaches the first 10,000 results
+# (https://docs.openalex.org/how-to-use-the-api/get-lists-of-entities/paging, read 2026-12-01).
+PAGE_MAX = 100
 
 _BREAK_AFTER = 5      # consecutive failures that open the circuit
 _BREAK_FOR_S = 120.0  # seconds the circuit stays open
@@ -65,8 +69,8 @@ _BREAK_FOR_S = 120.0  # seconds the circuit stays open
 # mailto in USER_AGENT is a courtesy contact only (the polite pool ended 2026-02-13). The concurrency
 # cap + rate pacer + breaker remain the load bounds, independent of the credit budget.
 #
-# Load bounds: the declared gate (8 in flight, request starts >= 0.2 s apart, i.e. <= 5/s against the
-# published 100/s) so a fan-out across the 40+ OpenAlex-backed sources (the health sweep, the org_watch
+# Load bounds: the declared gate (16 in flight, request starts >= 0.02 s apart, i.e. <= 50/s against
+# the published 100/s; until 2026-12-01 it was 8 and 5/s, which refused 5 calls in a week) so a fan-out across the 40+ OpenAlex-backed sources (the health sweep, the org_watch
 # cron, a workflow's cohort burst) can never spike the rate and 429 the shared key. The semaphore bounds
 # CONCURRENCY, the pacer bounds RATE; together a burst is impossible by construction (an all-at-once
 # health probe self-DOSes the upstream). The numbers live in upstreams.json.
@@ -95,9 +99,12 @@ _pace_lock = _guard.pace_lock
 
 
 def _load_api_key() -> Optional[str]:
+    from omniseek import where
     from omniseek.core import auth  # local import: keep module import cheap + acyclic
     import os
 
+    if where.not_live_reason():  # a rehearsal spends the keyless lane, never the shared key's daily budget:
+        return None              # a night of empty-cache sweeps emptied it for every window (2026-12-02 03:25)
     creds = auth.load("openalex") or {}
     return creds.get("api_key") or os.environ.get("OPENALEX_API_KEY") or None
 
@@ -373,7 +380,7 @@ def _aget_client() -> "httpx.AsyncClient":
     if _aclient is None:
         with _aclient_lock:
             if _aclient is None:
-                _aclient = httpx.AsyncClient(
+                _aclient = backup_route.install(httpx.AsyncClient(   # the airport-down backup route
                     headers={"User-Agent": USER_AGENT},
                     timeout=TIMEOUT,
                     http2=_http2_ok(),
@@ -381,7 +388,7 @@ def _aget_client() -> "httpx.AsyncClient":
                     limits=httpx.Limits(max_keepalive_connections=16, max_connections=32,
                                         keepalive_expiry=30.0),
                     event_hooks=http.aprogress_hooks(),
-                )
+                ))
     return _aclient
 
 

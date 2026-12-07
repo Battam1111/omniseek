@@ -43,14 +43,6 @@ class KaggleAdapter(BaseScrapeAdapter):
     cache_ttl = 900
     kind = "lookup"
     domains = ["datasets", "code"]
-    explicit_only = (
-        "kaggle: named drill only. MEASURED 2026-07-25 over 1986 recorded searches: timed out 771 "
-        "times (39% of all searches) and reached the ranked top-k ZERO times, sole-contributed ZERO "
-        "times. It is not broken (a named drill returns real results), it is simply slower than the "
-        "broad deadline while its domain (datasets/code; huggingface_hub + github cover it) sits "
-        "outside the queries this eye actually serves. Kept fully reachable by name, and "
-        "excluded_relevant still recommends it when a query genuinely matches. Standing curation call "
-        "2026-07-25.")
     modes = ["STRUCTURE"]
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:

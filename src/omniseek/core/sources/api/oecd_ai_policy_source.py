@@ -25,8 +25,8 @@ fetch_url no-op live in the base; this adapter declares facets + ``_version`` an
 
 Verified live 2026-07-10: total=2364, lastPage=119, keyless, charset utf-8. Some older ``overview``
 fields carry source-side mojibake, so this adapter builds ``content`` from the clean ``description`` +
-structured facet fields, never the raw ``overview`` HTML. explicit_only: a named-query lookup (bounded
-newest slice, slow cold fetch), like the funding drills.
+structured facet fields, never the raw ``overview`` HTML. A bounded newest slice filtered
+locally per query; slow only on the monthly cold fetch, so it is in the broad sweep like the funding sources.
 """
 
 from __future__ import annotations
@@ -56,10 +56,6 @@ class OecdAiPolicyAdapter(BulkFundingBase):
         "端点无全文检索且 perPage 固定 20 (119 页 × ~3s 无法在抓取窗口内快照全量), 故本源取 最新切片: 抓最新 "
         "~300 项 (按加入时间倒序 = 最近新增/更新的倡议, 跨法域), 缓存 30 天, 逐查询 BM25 过滤. "
         "这是对 谁在进入导航册 的 MONITOR 视角, 非全史注册表. 命名钻取 (omniseek_search 单源 raw)."
-    )
-    explicit_only = (
-        "OECD.AI 政策倡议 最新切片 (最新 ~300 项, 冷启动抓取较慢约 45s; 无全文检索故取最新而非全量); "
-        "命名钻取 (omniseek_search 单源 raw); 月级刷新"
     )
     domains = ["policy"]
     regions = ["global"]

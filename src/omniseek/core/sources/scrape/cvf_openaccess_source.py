@@ -35,7 +35,7 @@ import anyio
 from bs4 import BeautifulSoup
 
 from omniseek.core import cache, diag, http, portal
-from omniseek.core.normalize import Document, keyword_score_filter
+from omniseek.core.normalize import Document, author_line, keyword_score_filter
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -143,7 +143,7 @@ class CVFOpenAccessAdapter(SourceBase):
                 sib = sib.find_next_sibling()
             papers.append({
                 "title": title,
-                "authors": authors[:12],
+                "authors": authors,
                 "url": html_url,
                 "pdf_url": pdf_url,
                 "bibtex": bibtex,
@@ -198,7 +198,7 @@ class CVFOpenAccessAdapter(SourceBase):
         segs = [s for s in path.split("/") if s]  # /content/<CONF>/html/<id>.html
         p = {
             "title": title,
-            "authors": authors[:12],
+            "authors": authors,
             "url": url,
             "pdf_url": self._meta(soup, "citation_pdf_url") or "",
             "bibtex": "",
@@ -243,7 +243,7 @@ class CVFOpenAccessAdapter(SourceBase):
             url=p["url"],
             title=p["title"],
             content=content,
-            author=", ".join(p["authors"][:4]) or None,
+            author=author_line(p["authors"]),
             date=date,
             tags=[p["conference"], "paper", "cv"],
             metadata={"conference": p["conference"], "year": p["year"],

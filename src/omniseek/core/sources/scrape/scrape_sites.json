@@ -1,25 +1,26 @@
 [
  {
   "name": "scrape_singapore",
-  "description": "新加坡 AI 机构 + 移民 (scrape, 无 RSS)：SEA-LION (AISG 开源 SEA LLM 产品/发布) + A*STAR press releases + SMU SCIS news + Fragomen-SG 工准证/EP 解读 + MOM newsroom (官方 press releases: EP/COMPASS/工准证政策一手, 实证 2026-06-10 静态可取). 补 singapore_ai_research / sg_immigration",
+  "description": "新加坡 AI 机构 + 移民 (scrape, 无 RSS)：SEA-LION (AISG 开源 SEA LLM 产品/发布) + A*STAR press releases + SMU SCIS news + NTU CCDS news + Fragomen-SG 工准证/EP 解读 + MOM newsroom (官方 press releases: EP/COMPASS/工准证政策一手, 实证 2026-06-10 静态可取). 补 singapore_ai_research / sg_immigration",
   "sites": [
    {"url": "https://sea-lion.ai/blog/"},
    {"url": "https://www.a-star.edu.sg/News/astarNews/press-releases"},
    {"url": "https://computing.smu.edu.sg/news"},
+   {"url": "https://www.ntu.edu.sg/computing/news-events/news", "json": {"endpoint": "https://www.ntu.edu.sg/computing/news-events/news/GetStories/?page=1", "items": "items"}},
+   {"url": "https://www.ntu.edu.sg/computing/news-events/news", "json": {"endpoint": "https://www.ntu.edu.sg/computing/news-events/news/GetStories/?page=2", "items": "items"}},
    {"url": "https://www.fragomen.com/countries/singapore.html"},
    {"url": "https://www.mom.gov.sg/newsroom", "path_contains": "press-releases"}
   ],
   "cache_ttl": 10800,
-  "url_pattern": "(sea-lion\\.ai|a-star\\.edu\\.sg|smu\\.edu\\.sg|fragomen\\.com|mom\\.gov\\.sg)"
+  "url_pattern": "(sea-lion\\.ai|a-star\\.edu\\.sg|smu\\.edu\\.sg|ntu\\.edu\\.sg|fragomen\\.com|mom\\.gov\\.sg)"
  },
  {
   "name": "gter",
-  "description": "寄托天下 gter：中文留学申请/海外生活主社区, 按地区分区 (CDP 渲染: f.gter.net 是 JS 壳, 2026-06-10 实证). 盯 新加坡/加拿大/香港 三区的新帖 (申请经验/签证/录取汇报). 与 yipinsanfendi(北美 CS 重)互补的泛留学层. explicit_only",
-  "explicit_only": "CDP-rendered SPA (f.gter.net sections, slow shared Chrome)",
+  "description": "寄托天下 gter：中文留学申请/海外生活主社区, 按地区分区 (走它自己的列表接口). 盯 新加坡/加拿大/香港 三区的新帖 (申请经验/签证/录取汇报), 带正文摘要与发帖时间. 与 yipinsanfendi(北美 CS 重)互补的泛留学层",
   "sites": [
-   {"url": "https://f.gter.net/section/P1qY9zXkLb2W", "render": true, "path_contains": "/details/"},
-   {"url": "https://f.gter.net/section/qwDE1cPUI2ab", "render": true, "path_contains": "/details/"},
-   {"url": "https://f.gter.net/section/Lz9aimSLXeim", "render": true, "path_contains": "/details/"}
+   {"url": "https://f.gter.net/section/P1qY9zXkLb2W", "json": {"endpoint": "https://api.gter.net/v2/api/forum/topicLists?page=1&sectionid=P1qY9zXkLb2W", "items": "data.data", "link": "https://f.gter.net/details/{uniqid}", "text": "content", "date": "release_at", "tz": 8}},
+   {"url": "https://f.gter.net/section/qwDE1cPUI2ab", "json": {"endpoint": "https://api.gter.net/v2/api/forum/topicLists?page=1&sectionid=qwDE1cPUI2ab", "items": "data.data", "link": "https://f.gter.net/details/{uniqid}", "text": "content", "date": "release_at", "tz": 8}},
+   {"url": "https://f.gter.net/section/Lz9aimSLXeim", "json": {"endpoint": "https://api.gter.net/v2/api/forum/topicLists?page=1&sectionid=Lz9aimSLXeim", "items": "data.data", "link": "https://f.gter.net/details/{uniqid}", "text": "content", "date": "release_at", "tz": 8}}
   ],
   "cache_ttl": 21600,
   "url_pattern": "(f|bbs)\\.gter\\.net"
@@ -36,47 +37,35 @@
  },
  {
   "name": "scrape_canada",
-  "description": "加拿大工业界 AI lab (scrape, 无 RSS)：RBC Borealis research blog 博文 (加拿大最大工业 AI 实验室, Toronto/Edmonton, 落地招聘目标). 论文已由 rbc_borealis 覆盖,这里补 blog 长文",
+  "description": "加拿大 AI 研究所 (scrape, 无 RSS)：Amii 动态与洞见 (Edmonton). RBC Borealis 的研究博客全文走 canada_ai_research 的 feed",
   "sites": [
-   {"url": "https://rbcborealis.com/research/", "render": true, "path_contains": "/research-blogs/"}
+   {"url": "https://www.amii.ca/updates-insights", "path_contains": "/updates-insights/"}
   ],
   "cache_ttl": 10800,
-  "url_pattern": "rbcborealis\\.com",
-  "explicit_only": "rbcborealis 博客已 SPA 化(posts 走 JS 加载,静态只剩导航 + 分类筛选链接);CDP 渲染 + 只收 /research-blogs/ 帖,命名调用,不进广搜"
+  "url_pattern": "amii\\.ca"
  },
  {
   "name": "scrape_hongkong",
-  "description": "香港创新生态 (scrape, 无 RSS)：HKSTP 科技园 news & events (AI co-incubation / launchpad, 本地招 ML 的深科技公司). 补 hk_career_research",
+  "description": "香港创新生态 (无 RSS)：HKSTP 科技园 news & events (AI co-incubation / launchpad, 本地招 ML 的深科技公司; 走它页面自己的列表接口) + ITIB 创新科技及工业局的新发布. 补 hk_career_research",
   "sites": [
-   {"url": "https://www.hkstp.org/en/park-life/news-and-events", "render": true}
+   {"url": "https://www.hkstp.org/en/park-life/news-and-events", "json": {"endpoint": "https://www.hkstp.org/api/List/NewsEventSearch?Language=en&Site=website&Database=web&Source=0853B80DF96741F18D986A7F4530E13B&RenderingSource=6C236FB3570F431993AE3994466ACB35&TabHeaderSource=5272A2BE217C4D89B2FE0A60AF5A25A9&TabStyle=style1&pagesize=30&page=1", "items": "results", "text": "subtitle"}},
+   {"url": "https://www.hkstp.org/en/park-life/news-and-events", "json": {"endpoint": "https://www.hkstp.org/api/List/NewsEventSearch?Language=en&Site=website&Database=web&Source=21C8A9909E2943AF98C590ED01C6E2C7&RenderingSource=6C236FB3570F431993AE3994466ACB35&TabHeaderSource=B593C9135648473D92108D08F4E10D87&TabStyle=style2&pagesize=30&page=1", "items": "results", "text": "subtitle"}},
+   {"url": "https://www.itib.gov.hk/en/new/"}
   ],
   "cache_ttl": 10800,
-  "url_pattern": "hkstp\\.org",
-  "explicit_only": "HKSTP 已 SPA 化(news/events 走 tab JS 加载,静态只剩常青 insights);CDP 渲染取,命名调用,不进广搜"
+  "url_pattern": "(hkstp\\.org|itib\\.gov\\.hk)"
  },
  {
   "name": "scrape_ml_orgs",
-  "description": "ML 工程 / 评测 / 科研方法 机构 (scrape, 无 RSS)：Baseten (推理云工程深文) + UK AISI (政府级前沿评测/安全研究) + Simon Peyton Jones research-skills (写论文/做报告 canonical craft)",
+  "description": "ML 工程 / 评测 / 科研方法 机构 (scrape, 无 RSS)：Baseten (推理云工程深文) + UK AISI (政府级前沿评测/安全研究) + Apollo Research (前沿评测/AI safety) + SenseTime 商汤新闻 + Simon Peyton Jones research-skills (写论文/做报告 canonical craft)",
   "sites": [
    {"url": "https://www.baseten.co/blog/"},
    {"url": "https://www.aisi.gov.uk/research"},
+   {"url": "https://www.apolloresearch.ai/blog/", "path_contains": "/blog/"},
+   {"url": "https://www.sensetime.com/cn/news", "path_contains": "/cn/news/"},
    {"url": "https://simon.peytonjones.org/research-skills/"}
   ],
   "cache_ttl": 10800,
-  "url_pattern": "(baseten\\.co|aisi\\.gov\\.uk|peytonjones\\.org)"
- },
- {
-  "name": "scrape_js_sites",
-  "explicit_only": "CDP-rendered SPAs (slow, shared Chrome)",
-  "description": "JS 渲染源 (explicit_only, 经共享 CDP Chrome 渲染, 较慢, 显式点名才查)：Amii (加拿大 AI 研究所) + NTU CCDS (新加坡 CS 院系新闻) + ITIB (香港创新科技及工业局) + Apollo Research (前沿评测/AI safety) + SenseTime 商汤. 这些站初始 HTML 是空壳, 内容靠运行时 JS, 故必须渲染",
-  "sites": [
-   {"url": "https://www.amii.ca/updates-insights", "render": true},
-   {"url": "https://www.ntu.edu.sg/computing/news-events/news", "render": true},
-   {"url": "https://www.itib.gov.hk/en/new/", "render": true},
-   {"url": "https://www.apolloresearch.ai/blog/", "render": true},
-   {"url": "https://www.sensetime.com/cn/news/", "render": true}
-  ],
-  "cache_ttl": 21600,
-  "url_pattern": null
+  "url_pattern": "(baseten\\.co|aisi\\.gov\\.uk|apolloresearch\\.ai|sensetime\\.com|peytonjones\\.org)"
  }
 ]

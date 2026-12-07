@@ -12,8 +12,8 @@ is the symmetric twin of ``_openalex`` for the GitHub backend:
 
   get_json()      one keyed pooled client (Authorization on EVERY call when a token
                   exists), one gentle retry honoring Retry-After / X-RateLimit-Reset
-  pacing          the declared gate's start slot (``_guard.ahold``) spaces request
-                  STARTS so a fan-out can't burst the Search ceiling
+  pacing          the declared gates' start slots (``_guard.ahold``) keep GitHub's
+                  published per-minute and per-hour windows (Search has its own)
   circuit breaker consecutive failures (and a 429 / 403 secondary-rate hit) open the
                   circuit briefly, so a throttled GitHub fails FAST instead of stacking
                   retries across the three sources (same idea as the OpenAlex breaker);
@@ -42,7 +42,7 @@ from tenacity import (AsyncRetrying, RetryCallState, retry_if_exception, retry_i
                       stop_after_attempt)
 
 from omniseek.core import _guard as _guard_mod
-from omniseek.core import _probe, cache, diag, http, portal, upstreams
+from omniseek.core import _probe, backup_route, cache, diag, http, portal, upstreams
 from omniseek import where
 
 logger = logging.getLogger(__name__)
@@ -64,32 +64,25 @@ _BREAK_FOR_S = 120.0  # seconds the circuit stays open
 # GitHub-backed source at once. _load_token authenticates every request (get_json injects the
 # Authorization header) to move github_trending off the unauth ceiling onto the shared token; the
 # pacer + concurrency cap are the load bounds, independent of the token.
-# (4 in flight: declared in upstreams.json "github" gate.max_inflight; bound below from the guard.)
+# (In flight: declared in upstreams.json "github" gate.max_inflight; bound below from the guard.)
 
-# Rate cap: space GitHub request STARTS at least _MIN_INTERVAL_S apart so a fan-out across the three
-# GitHub-backed sources (the health sweep, the watchtower org poll, a workflow's burst) can never
-# spike the per-minute rate and 429 the shared token. The semaphore bounds CONCURRENCY; this bounds
-# RATE; together a burst is impossible by construction. ~1 req / 2s = 30/min, sitting right at the
-# Search ceiling, so the stricter Search bucket (not the laxer core bucket) is what we pace to.
-# (2.0 s: declared in upstreams.json "github" gate.min_interval_s; bound below from the guard.) The
-# Search-code endpoint has its OWN stricter published limit (10 per minute, docs.github.com
-# rest/search), which the 2 s spacing alone let OmniSeek exceed whenever code searches were a large
-# share of calls: it gets a second declared gate, "github_code_search" (starts >= 6 s apart), taken
-# before this one for paths under /search/code (_hold_for).
+# Rate: GitHub's published windows, each on the requests it is published for (upstreams.json): 900 per
+# minute and 5,000 per hour for all of them ("github"), 30 per minute for the search endpoints
+# ("github_search"), 10 per minute for code search ("github_code_search"); the narrower gate is taken
+# first (_ahold_for). Until 2026-12-02 one gate spaced EVERY request 2 s apart (the Search window as a
+# spacing, on core and GraphQL requests too) and code search 6 s apart, so the github source never came
+# back inside the broad sweep's 11 s.
 
-# The shared load-guard (concurrency cap + rate pacer + circuit breaker): the registry's ONE GitHub
+# The shared load-guard (concurrency cap + windows + circuit breaker): the registry's ONE GitHub
 # BackendGuard, built from the declared gate (upstreams.json "github"). The breaker state dict + its
-# lock, the semaphore and the pace lock/state live on the guard; the module reaches them by name below
-# so every threshold, sleep, log message and error path is unchanged.
+# lock and the semaphore live on the guard; the module reaches them by name below.
 _guard = upstreams.guard("github", log=logger)
+_search_guard = upstreams.guard("github_search", log=logger)
 _code_guard = upstreams.guard("github_code_search", log=logger)
 _MAX_CONCURRENCY = _guard.max_inflight
-_MIN_INTERVAL_S = _guard.min_interval_s
 _state = _guard.state   # health probe reads fails / open_until / last_429
 _lock = _guard.lock
 _sema = _guard.sema
-_pace_state = _guard.pace_state   # the guard's start-slot state (an alias)
-_pace_lock = _guard.pace_lock
 
 
 def _load_token() -> Optional[str]:
@@ -192,7 +185,7 @@ def _aget_client() -> "httpx.AsyncClient":
     if _aclient is None:
         with _aclient_lock:
             if _aclient is None:
-                _aclient = httpx.AsyncClient(
+                _aclient = backup_route.install(httpx.AsyncClient(   # the airport-down backup route
                     headers={"User-Agent": USER_AGENT},
                     timeout=TIMEOUT,
                     http2=_http2_ok(),
@@ -205,7 +198,7 @@ def _aget_client() -> "httpx.AsyncClient":
                     limits=httpx.Limits(max_keepalive_connections=8, max_connections=16,
                                         keepalive_expiry=30.0),
                     event_hooks=http.aprogress_hooks(),
-                )
+                ))
     return _aclient
 
 
@@ -231,13 +224,16 @@ def _refuse_for(name: str):
 
 @contextlib.asynccontextmanager
 async def _ahold_for(path: str, request_s: Optional[float] = None):
-    """The declared gates for one request to ``path``: the code-search gate first when the path is
-    under /search/code (10 per minute), then the GitHub-wide gate. One fixed order, so no deadlock;
-    one bound for both, the caller's deadline."""
+    """The declared gates for one request to ``path``: the search gate first when the path is under
+    /search (the code-search one under /search/code), then the GitHub-wide gate. One fixed order, so no
+    deadlock; one bound for both, the caller's deadline."""
     async with contextlib.AsyncExitStack() as stack:
         if (path or "").startswith("/search/code"):
             await stack.enter_async_context(
                 _code_guard.ahold(_refuse_for("github_code_search"), request_s=request_s))
+        elif (path or "").startswith("/search/"):
+            await stack.enter_async_context(
+                _search_guard.ahold(_refuse_for("github_search"), request_s=request_s))
         await stack.enter_async_context(_guard.ahold(_refuse_for("github"), request_s=request_s))
         yield
 

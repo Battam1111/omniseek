@@ -279,13 +279,19 @@ def hybrid(query: str, k: int = 60, sources: "frozenset[str] | None" = None) -> 
     return _fused, {"lexical": len(lex), "vector": len(vec), "mode": "hybrid", **_phases}
 
 
+# A sweep asks for 200 documents (50 through 2026-12-01). Many upstreams end a page at their own 50 or 100
+# whatever the limit, so only a sweep below the old limit counts as the whole enumeration.
+_FIT_BELOW = 50
+
+
 def _ingest_step(src: str, fresh: bool = True) -> "fetcher.AdapterOutcome":
     """One source's ingest sweep plus a CONDITIONAL watermark advance (Wave 3, 1.15).
 
     Fetch the source as a first-class ``AdapterOutcome``, then advance the still_live watermark ONLY on
-    a sweep that both COMPLETED and was COMPLETE (the whole enumeration fit inside the page). A
-    timed_out sweep, a completed-but-truncated one (a full page: the source has more behind it), or one
-    a gate of OmniSeek held back in part (``oc.held``) HOLDS the watermark. Rationale (pinned by the spec): a held watermark makes the source's
+    a sweep that both COMPLETED and was COMPLETE: up to 200 documents are asked for within 180 s, and
+    fewer than ``_FIT_BELOW`` back is taken as the whole enumeration. A timed_out sweep, one that came
+    back with ``_FIT_BELOW`` or more (the source's own page may be what ended it, and it may have more
+    behind it), or one a gate of OmniSeek held back in part (``oc.held``) HOLDS the watermark. Rationale (pinned by the spec): a held watermark makes the source's
     live_feed_silent_days grow so the curator LOOKS at the source (a safe, visible failure), whereas a
     falsely-advanced watermark silently flips every indexed doc not re-seen this sweep to
     still_live=False (store.py: still_live = last_seen >= ran_at), an invisible false roll-off.
@@ -295,15 +301,15 @@ def _ingest_step(src: str, fresh: bool = True) -> "fetcher.AdapterOutcome":
     Returns the outcome (for the loop's log line)."""
     from omniseek.core import _guard, fetcher, portal
     with _guard.initiator("收录"):   # carried into the coroutine with the rest of this thread's context
-        oc = portal.run(fetcher.afetch_outcome, src, "", limit=50, fresh=fresh, deadline_s=90)
+        oc = portal.run(fetcher.afetch_outcome, src, "", limit=200, fresh=fresh, deadline_s=180)
     # A sweep one of OmniSeek's gates (or an open host breaker) cut short is not complete, however few
     # documents it returned: advancing the watermark over it would mark the
     # documents it never asked for as no longer live.
-    if oc.state == "completed" and oc.complete and not oc.held:
+    if oc.state == "completed" and oc.complete and not oc.held and len(oc.docs) < _FIT_BELOW:
         mark_run(src, len(oc.docs))
     else:
         held = ("held by a gate: " + oc.held["why"] if oc.held
-                else oc.state + ("/truncated" if oc.state == "completed" else ""))
+                else oc.state + (f"/{len(oc.docs)} documents, maybe a page's end" if oc.state == "completed" else ""))
         logger.info("recall ingest watermark HELD for %s: %s (no still_live advance; the source will "
                     "look silent to the curator, the safe failure)", src, held)
     return oc
@@ -329,6 +335,24 @@ def _kept_warm() -> "frozenset[str]":
         return frozenset()
 
 
+def _retired() -> frozenset[str]:
+    """The sources retired on purpose (fetcher.retired_reason: the curator's retire overlay or a retire
+    in the source's own declaration). The ingest does not sweep them: their upstream is dead, and every
+    sweep only knocked on it (sg_immigration's iasg.com.sg kept opening the host breaker). What is
+    indexed stays; the health sweep still watches them for coming back."""
+    try:
+        from omniseek.core import fetcher
+        out = set()
+        for n in fetcher.all_adapter_names():
+            a = fetcher.get_adapter(n)
+            if a is not None and fetcher.retired_reason(a):
+                out.add(n)
+        return frozenset(out)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("recall ingest: retired set unreadable, sweeping everything: %s", exc)
+        return frozenset()
+
+
 def ingest_pass(interval_s: float, now: "float | None" = None) -> tuple[int, int, float]:
     """One pass over ingest_list(): sweep each source whose last sweep is ``interval_s`` old or more
     (or that was never swept), skip the rest. Returns (swept, skipped, seconds until the next one is
@@ -336,9 +360,11 @@ def ingest_pass(interval_s: float, now: "float | None" = None) -> tuple[int, int
     instead of sweeping every source again (2026-10-20: each of the 18-22 restarts a day re-ran a
     full sweep; on 2026-10-18 to 10-20 that spent 86-88% of the keyed OpenAlex daily budget, ~8,700 of
     ~10,000 credits, before any person asked for anything). A source the prewarmer keeps cached is read
-    from that cache (it is refreshed before it expires); a cold one is still fetched live."""
+    from that cache (it is refreshed before it expires); a cold one is still fetched live. A retired
+    source (``_retired``) is skipped."""
     now = time.time() if now is None else now
     warm = _kept_warm()
+    retired = _retired()
     swept = skipped = 0
     next_due = interval_s
     for src in ingest_list():
@@ -346,6 +372,9 @@ def ingest_pass(interval_s: float, now: "float | None" = None) -> tuple[int, int
             break   # stop PROMPTLY mid-sweep so a shutdown drains no late enqueue
                     # into the writer queue, and the sweep ends within the drain budget
                     # instead of running a full (6h) enumeration out.
+        if src in retired:
+            skipped += 1
+            continue
         last = _last_swept(src)
         if last is not None and now - last < interval_s:
             skipped += 1

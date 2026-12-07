@@ -9,9 +9,11 @@ series at member-state or EU/euro-area resolution, which matters directly for th
 immigration + labour-market telos (unemployment, employment, HICP, residence permits,
 citizenship acquisitions, asylum applications).
 
-This is NOT a free-text search. It is a STRUCTURED point lookup keyed on a small curated
-map of telos-relevant Eurostat datasets, each with its non-geo dimensions PINNED so the
-cube collapses to a single time series. The query convention mirrors worldbank_stats:
+Two routes behind one query:
+
+(1) LOOKUP, the original structured point lookup keyed on a small curated map of
+telos-relevant Eurostat datasets, each with its non-geo dimensions PINNED so the cube
+collapses to a single time series. The query convention mirrors worldbank_stats:
 
     "<GEO> <INDICATOR>"
 
@@ -22,6 +24,27 @@ OPTIONAL: an omitted geo defaults to EU27_2020 (the EU-27 aggregate). Examples:
     "DE unemployment"        -> Germany, harmonised unemployment rate (une_rt_a)
     "FR inflation"           -> France, HICP annual average rate of change (prc_hicp_aind)
     "asylum applications"    -> EU27_2020, monthly asylum applicants (migr_asyappctzm)
+
+The lookup is taken only when every word after the geo is understood: a word of a curated keyword,
+a year or a function word (2026-12-01; "machine learning engineer jobs Toronto" held "jobs" and
+came back as the EU employment rate).
+
+(2) KEYWORD, any other query (or one whose lookup brought nothing back):
+the dataset search the Eurostat data browser itself uses,
+  GET https://ec.europa.eu/eurostat/search-api/generic/languages/en/_autocomplete
+      ?collection=dataset&text=<query>
+which answers [{code, suggest: {highlightPhrase}}], at most 50, best first (a fixed list:
+pageSize and pageNumber are ignored here, probed 2026-12-01), and only datasets whose
+title or description holds the words, so a query about something else comes back empty.
+Each hit is then described by its SDMX dataflow,
+  GET https://ec.europa.eu/eurostat/api/dissemination/sdmx/2.1/dataflow/ESTAT/<code>?format=JSON
+(about 1 s and 3.5 KB each, fetched concurrently): label, description, first and last period,
+last data update, observation count. One document = one DATASET and how to name it for the
+numbers; no geo is guessed and no series is fetched. Units are per series (the dataset's
+own unit dimension), so a keyword document names the unit only for a curated dataset.
+Why not the richer ``_search`` of the same API: one of its hits can carry the whole
+dimension code list (the Comext trade dataset ds-045409 alone ran past 12 MB and 60 s for
+"large language model", probed 2026-12-01), which no page size bounds.
 
 KEY DECODE (why pinning matters). JSON-stat 2.0 returns a flat `value` map keyed by the
 LINEARIZED cell index over the `id` dimensions (sizes in `size`), plus a per-dimension
@@ -40,11 +63,10 @@ Response: a JSON-stat 2.0 object {version, class, value, id, size, dimension, ..
 with a status flag (":" not available) is simply ABSENT from the sparse `value` map, so a
 missing period is skipped, never read as a zero.
 
-One document = one dataset x one geo: the full time series, latest period as the doc date
-and the latest value as the engagement-class headline signal. rank_locally=False: resolution
-IS the selection (at most one doc per call), so the BM25 funnel is a no-op that must not
-reorder. explicit_only: a named point lookup, not broad fan-out fodder (same posture as
-worldbank_stats / statcan_wds).
+In route 1 one document = one dataset x one geo: the full time series, latest period as the
+doc date and the latest value as the engagement-class headline signal. rank_locally=False:
+route 1 resolution IS the selection, and route 2 keeps the data browser's own order. Part of
+the broad fan-out: route 2 answers a topic query with the datasets about it, or nothing.
 """
 
 from __future__ import annotations
@@ -53,6 +75,8 @@ import re
 from datetime import datetime
 from typing import Any, Optional
 
+import asyncio
+
 from omniseek.core import http
 from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.api._base import BaseAPIAdapter
@@ -60,6 +84,9 @@ from omniseek.core.sources.api._base import BaseAPIAdapter
 DATA_URL = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/{dataset}"
 # The human-facing Eurostat databrowser page (canonical, clickable) for a dataset.
 PAGE_URL = "https://ec.europa.eu/eurostat/databrowser/view/{dataset}/default/table?lang=en"
+SEARCH_URL = "https://ec.europa.eu/eurostat/search-api/generic/languages/en/_autocomplete"
+DATAFLOW_URL = "https://ec.europa.eu/eurostat/api/dissemination/sdmx/2.1/dataflow/ESTAT/{dataset}"
+_TAG_RE = re.compile(r"<[^>]+>")
 _DEFAULT_GEO = "EU27_2020"  # EU-27 aggregate: the sensible default when the query omits a geo
 
 # Curated telos-relevant Eurostat datasets, each verified live 2026-07-14. Order is the
@@ -121,6 +148,22 @@ _KEYWORD_INDEX: list[tuple[str, dict]] = sorted(
 _GEO_RE = re.compile(r"^([A-Z]{2}|E[AU]\d+(?:_\d+)?|EEA|EFTA)$")
 
 
+# Words the lookup route understands: every word of a curated keyword, a year, a function word. The
+# lookup is taken only when the indicator part holds nothing else (2026-12-01): "machine learning
+# engineer jobs Toronto" held "jobs" and came back as the EU employment rate.
+_KNOWN_WORDS = frozenset(w for e in _CURATED for kw in e["keywords"] for w in kw.split())
+_FILLER_WORDS = frozenset({"a", "an", "the", "of", "in", "for", "and", "on", "at", "by", "to"})
+_YEAR_RE = re.compile(r"(?:19|20)\d\d")
+_QUERY_WORD_RE = re.compile(r"[^\W_]+")
+
+
+def _all_known(text: str) -> bool:
+    """Whether every word of ``text`` is one the lookup route understands (``_KNOWN_WORDS``, a year,
+    a function word)."""
+    return all(w in _KNOWN_WORDS or w in _FILLER_WORDS or _YEAR_RE.fullmatch(w)
+               for w in _QUERY_WORD_RE.findall(text.lower()))
+
+
 def _matches(keyword: str, ql: str) -> bool:
     """Whole-word (or whole-phrase) match of a keyword inside the lower-cased indicator part."""
     return re.search(r"\b" + re.escape(keyword) + r"\b", ql) is not None
@@ -146,8 +189,9 @@ def _parse_query(query: str) -> Optional[tuple[str, dict]]:
 
     The first whitespace token is treated as a geo code when it LOOKS like one
     (_GEO_RE, case-insensitive); otherwise geo defaults to EU27_2020 and the WHOLE
-    query is the indicator part. Returns None when the query is empty or the indicator
-    resolves to nothing (so the adapter never fabricates a geo/dataset)."""
+    query is the indicator part. Returns None when the query is empty, the indicator part
+    holds a word the lookup does not understand (``_all_known``), or the indicator resolves to
+    nothing (so the adapter never fabricates a geo/dataset)."""
     q = (query or "").strip()
     if not q:
         return None
@@ -159,6 +203,8 @@ def _parse_query(query: str) -> Optional[tuple[str, dict]]:
     else:
         geo = _DEFAULT_GEO
         indicator_part = q
+    if not _all_known(indicator_part):
+        return None
     entry = _resolve_indicator(indicator_part)
     if entry is None:
         return None
@@ -172,13 +218,14 @@ class EurostatStatsAdapter(BaseAPIAdapter):
         "Eurostat dissemination API: EU official statistics (harmonised unemployment, "
         "employment, real GDP, GDP per capita, HICP inflation, population, and the "
         "migration set: first residence permits, citizenship acquisitions, asylum "
-        "applicants) as a JSON-stat time series, keyless. STRUCTURED point lookup, NOT "
-        "free-text search: query is '<GEO> <INDICATOR>' where GEO is a Eurostat geo code "
-        "(DE / FR / EU27_2020 / EA20; omitted -> EU27_2020) and INDICATOR is a keyword "
-        "(unemployment / employment / gdp / gdp per capita / inflation / population / "
-        "'residence permits' / citizenship / asylum). One doc = one dataset x one geo, "
-        "full series. EU complement to worldbank_stats / statcan_wds. Telos: "
-        "labour-market + immigration."
+        "applicants) as a JSON-stat time series, keyless. Two routes: '<GEO> <INDICATOR>' "
+        "(GEO a Eurostat geo code: DE / FR / EU27_2020 / EA20, omitted -> EU27_2020; INDICATOR "
+        "a keyword: unemployment / employment / gdp / gdp per capita / inflation / population / "
+        "'residence permits' / citizenship / asylum) returns one doc = one dataset x one geo, "
+        "full series; any other query is the Eurostat data browser's dataset search, returning "
+        "the DATASETS themselves (code, title, description, period, last update, how to name "
+        "it for the numbers), no geo guessed. metadata.route says which ('lookup' / 'keyword'). "
+        "EU complement to worldbank_stats / statcan_wds. Telos: labour-market + immigration."
     )
     cache_ttl = 43200  # 12h: Eurostat releases are monthly (LFS/HICP) to annual
     rank_locally = False  # resolution IS the selection; at most one doc, do not reorder
@@ -187,28 +234,113 @@ class EurostatStatsAdapter(BaseAPIAdapter):
     regions = ["eu"]
     modes = ["STRUCTURE"]
     url_host = "ec.europa.eu"
-    explicit_only = ("eurostat_stats: a structured EU-statistics point lookup by geo + indicator "
-                     "keyword, named on demand, not broad-fan-out fodder")
 
     async def _araw_fetch(self, query: str, limit: int) -> list:
         """Async ``_raw_fetch``: byte-faithful mirror (same query parse, same URL /
         params / timeout, same non-dict -> [] contract). ONLY the shared-http egress is
         swapped for its async twin (http.get_json -> await http.aget_json)."""
         parsed = _parse_query(query)
-        if parsed is None:
+        if parsed is not None:
+            geo, entry = parsed
+            params = {"format": "JSON", "geo": geo, **entry["filters"]}
+            raw = await http.aget_json(DATA_URL.format(dataset=entry["dataset"]), params=params, timeout=20)
+            if isinstance(raw, dict):
+                return [(entry, geo, raw)]
+        return await self._akeyword(query, limit)
+
+    async def _akeyword(self, query: str, limit: int) -> list:
+        """Route 2: the data browser's dataset search, each hit described by its SDMX dataflow."""
+        if not (query or "").strip():
             return []
-        geo, entry = parsed
-        params = {"format": "JSON", "geo": geo, **entry["filters"]}
-        raw = await http.aget_json(DATA_URL.format(dataset=entry["dataset"]), params=params, timeout=20)
-        if not isinstance(raw, dict):
+        hits = await http.aget_json(SEARCH_URL, params={"collection": "dataset", "text": query}, timeout=15)
+        if not isinstance(hits, list):
             return []
-        return [(entry, geo, raw)]
+        picked: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for h in hits:
+            code = (h.get("code") or "").strip() if isinstance(h, dict) else ""
+            if not code or code in seen:
+                continue
+            seen.add(code)
+            title = _TAG_RE.sub("", ((h.get("suggest") or {}).get("highlightPhrase") or "")).strip()
+            picked.append((code, title))
+            if len(picked) >= max(1, int(limit)):
+                break
+
+        async def _flow(code: str) -> Optional[dict]:
+            try:
+                js = await http.aget_json(DATAFLOW_URL.format(dataset=code), params={"format": "JSON"},
+                                          timeout=15)
+            except Exception:  # noqa: BLE001 (the hit stays, described by its title only)
+                return None
+            return js if isinstance(js, dict) else None
+
+        flows = await asyncio.gather(*(_flow(c) for c, _ in picked))
+        return [{"dataset": c, "title": t, "flow": f} for (c, t), f in zip(picked, flows)]
 
     def _to_document(self, raw) -> Optional[Document]:
+        if isinstance(raw, dict) and "dataset" in raw:
+            return self._dataset_to_doc(raw)
         if not isinstance(raw, tuple) or len(raw) != 3:
             return None
         entry, geo, js = raw
         return self._series_to_doc(entry, geo, js)
+
+    @classmethod
+    def _dataset_to_doc(cls, raw: dict) -> Optional[Document]:
+        """One keyword hit (+ its dataflow, or None) -> a doc about the dataset itself."""
+        code = raw.get("dataset") or ""
+        flow = raw.get("flow") if isinstance(raw.get("flow"), dict) else {}
+        ext = flow.get("extension") if isinstance(flow.get("extension"), dict) else {}
+        title = (flow.get("label") or raw.get("title") or "").strip()
+        if not code or not title:
+            return None
+        notes = {a.get("type"): (a.get("date") or a.get("title"))
+                 for a in (ext.get("annotation") or []) if isinstance(a, dict) and a.get("type")}
+        description = (ext.get("description") or "").strip()
+        oldest, latest = notes.get("OBS_PERIOD_OVERALL_OLDEST"), notes.get("OBS_PERIOD_OVERALL_LATEST")
+        updated = notes.get("UPDATE_DATA")
+        curated = next((e for e in _CURATED if e["dataset"].lower() == code.lower()), None)
+        if curated:
+            how = (f"Numbers: name eurostat_stats with '<GEO> {curated['keywords'][0]}' "
+                   f"(e.g. 'DE {curated['keywords'][0]}'), unit {curated['unit']}.")
+        else:
+            how = ("Numbers: not in this source's curated lookups; the dissemination API "
+                   + DATA_URL.format(dataset=code)
+                   + "?format=JSON&geo=<GEO> with every other dimension pinned to one code "
+                   "(the dataset's dimensions and units are listed on its page).")
+        lines = [title, f"Dataset: {code}"]
+        if oldest or latest:
+            lines.append(f"Period: {oldest or '?'} to {latest or '?'}")
+        if updated:
+            lines.append(f"Last data update: {updated}")
+        if notes.get("OBS_COUNT"):
+            lines.append(f"Observations: {notes['OBS_COUNT']}")
+        if description:
+            lines += ["", description]
+        lines += ["", how]
+        return Document(
+            source="eurostat_stats",
+            source_id=f"dataset/{code}",
+            url=PAGE_URL.format(dataset=code),
+            title=title,
+            content="\n".join(lines),
+            date=to_utc(updated) if updated else None,
+            tags=["eu", code],
+            metadata={
+                "route": "keyword",
+                "dataset": code,
+                "label": title,
+                "description": description or None,
+                "period_oldest": oldest,
+                "period_latest": latest,
+                "last_update": updated,
+                "observations": notes.get("OBS_COUNT"),
+                "unit": curated["unit"] if curated else None,
+                "lookup_query": f"<GEO> {curated['keywords'][0]}" if curated else None,
+                "data_url": DATA_URL.format(dataset=code),
+            },
+        )
 
     @classmethod
     def _series_to_doc(cls, entry: dict, geo: str, js: dict) -> Optional[Document]:
@@ -280,6 +412,7 @@ class EurostatStatsAdapter(BaseAPIAdapter):
                               by="eurostat_stats/value", unit=unit or None),
             tags=[t for t in ("eu", geo, dataset) if t],
             metadata={
+                "route": "lookup",
                 "dataset": dataset,
                 "geo": geo,
                 "geo_label": geo_label,

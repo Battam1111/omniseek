@@ -48,7 +48,7 @@ import anyio
 
 from omniseek.core import _openalex as oa
 from omniseek.core import cache, portal
-from omniseek.core.normalize import Document, keyword_score_filter, mk_signal
+from omniseek.core.normalize import Document, author_line, keyword_score_filter, mk_signal
 from omniseek import where
 from omniseek.core.sources._base import SourceBase
 
@@ -283,9 +283,9 @@ class ResearcherWatchAdapter(SourceBase):
         if p["venue"]:
             content_parts.append(f"Venue: {p['venue']}")
         if p["authors"]:
-            content_parts.append("Authors: " + ", ".join(p["authors"][:6]))
+            content_parts.append(f"Authors: {author_line(p['authors'])}")
         if p["abstract"]:
-            content_parts.append("\n" + p["abstract"][:3000])
+            content_parts.append("\n" + p["abstract"])
         # venue / authors alone are metadata (they ride in metadata / author), not a body
         content = "\n".join(content_parts) if p["abstract"] else ""
 

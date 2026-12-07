@@ -47,19 +47,22 @@ _VALID_KIND = frozenset({"host", "host_suffix", "path_regex", "query_term"})
 
 
 def load_rules() -> list:
-    """Parse redlines.json. Returns [] on missing/corrupt (logged): fail-closed posture is
+    """Parse redlines.json and add the deployment profile's safety.redline_denylist_extra. No baseline on
+    missing/corrupt (logged): fail-closed posture is
     enforced at the decide gate, not by silently dropping rules here, but a missing file
     means no lines matched, which is the conservative report (the gate still defaults reject
     on thin evidence)."""
+    from omniseek.core import profile
+    extra = profile.extra_redlines()   # the deployment's own lines, added to the baseline
     if not _DATA.exists():
-        logger.warning("curator redlines.json missing -> no red-lines loaded")
-        return []
+        logger.warning("curator redlines.json missing -> only the profile's red-lines loaded")
+        return extra
     try:
         rows = json.loads(_DATA.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
         logger.warning("curator redlines.json unreadable: %s", exc)
-        return []
-    return rows if isinstance(rows, list) else []
+        return extra
+    return (rows if isinstance(rows, list) else []) + extra
 
 
 def _query_bearing_strings(candidate: dict) -> list:

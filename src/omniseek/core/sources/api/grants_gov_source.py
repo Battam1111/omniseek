@@ -15,7 +15,7 @@ The detail-page URL is CONSTRUCTED from the opportunity id (no url field), so th
 adapter (POST body + nested data.oppHits + URL construction), modelled on nih_reporter.
 
 backend="grants_gov" (its own upstream, distinct from api.nsf.gov / api.reporter.nih.gov).
-explicit_only: a named funding-opportunity drill. closeDate is the application DEADLINE (the
+A funding-opportunity search (in the broad sweep). closeDate is the application DEADLINE (the
 field an applicant cares about most), so it is used as the doc date.
 
 ENV note: the sandboxed build environment DNS-blackholes api.grants.gov (198.18.x); the real adapter runs on
@@ -50,8 +50,6 @@ class GrantsGovAdapter(BaseScrapeAdapter):
     domains = ["funding"]
     regions = ["us"]
     modes = ["STRUCTURE"]
-    explicit_only = ("grants_gov: a named US federal funding-opportunity drill (by topic / agency), "
-                     "not broad-fan-out fodder")
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
         # Async ``_raw_fetch``: byte-faithful mirror; only http.post_json -> await http.apost_json.

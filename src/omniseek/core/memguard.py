@@ -57,45 +57,33 @@ from omniseek import procs
 log = logging.getLogger("omniseek.core.memguard")
 
 # Ceilings, MB of phys_footprint of OmniSeek's process PLUS its process-lane workers (omniseek_footprint_mb),
-# DERIVED FROM THE MACHINE BUDGET (10-11;
-# derived again 11-04, once the workers were counted). The host machine has 16384 MB. Over 10-08 to 10-11 (memlog, 4427 samples) the
-# wired pages alone were 7.69 GiB at p50, the admission rule keeps 15% (2458 MB) free, and the p50 of 9
-# Copilot workers at 504 MB each is 4536 MB: 16384 - 7875 - 2458 - 4536 = 1515 MB is left for OmniSeek,
-# less than its own healthy footprint (p50 2352). The machine is already in deficit at p50 (swap p50
-# 6.6 GiB), so every MB OmniSeek holds above its healthy steady state is paid in swap, MB for MB. Hence:
-#   soft = W0 + one worker, rounded DOWN to a 256 MB step. W0 = the largest steady footprint of a clean
-#          production eye without ASR: 3261 MB for its own process (the local replay settled at 3071),
-#          plus its process-lane workers, which do the parsing and the ranking's text scoring
-#          and stay until 5 idle minutes end them: PROC_LANE_TOKENS = 2 workers at the size they keep after
-#          broad searches, about 340 MB each live (read 11-04 01:00 after the proc-lane deploy), 680 MB.
-#          W0 = 3261 + 680 = 3941 MB. (3261 is a process that had never loaded ASR, so moving ASR out of
-#          the process, 2026-11-10, leaves W0 as it is.) One worker (504 MB, the p50 Copilot process) is the most OmniSeek may
-#          hold over its steady state before it acts: 3941 + 504 = 4445, rounded down to 4352 MB
-#          (4.25 GiB; it was 3584 before the workers were counted, the same derivation without the 680).
+# DERIVED FROM THE MACHINE BUDGET (re-derived 2026-12-01). The host machine has 16384 MB. The 10-11 derivation
+# started from wired pages of 7.69 GiB at p50 (10-08 to 10-11); on 12-01 19:48
+# wired was 185,764 pages, 2.83 GiB (2898 MB), with free plus inactive about 6.0 GiB, memory pressure
+# level 1 and the system 64% idle: about 4.8 GiB more than that derivation had. OmniSeek's share now:
+# 16384 - 2898 wired - 2458 (the admission rule keeps 15% free) - 4536 (p50 of 9 Copilot workers at
+# 504 MB) = 6492 MB. OmniSeek with its workers read p50 3070, p90 3678, p99 4080, max 4977 MB over the
+# 1944 readings from 11-18 to 12-01.
+#   soft = OmniSeek's share, rounded DOWN to a 512 MB step: 6492 -> 6144 MB (6 GiB). W0, the steady
+#          footprint without ASR, is 3261 MB of its own process plus PROC_LANE_TOKENS = 4 process-lane
+#          workers at about 340 MB each (read 11-04 after broad searches): 4621 MB, under soft by 1523.
 #          Over soft the guard releases device caches and, if still over, restarts at the next idle moment
 #          (no call in flight).
-#   hard = soft + the largest legitimate transient above the settled level WITHOUT ASR (948 MB, a repeated
-#          broad search: 2860 settled, 3808 peak), rounded UP to a 256 MB step: 4352 + 948 = 5300, so
-#          5376 MB (5.25 GiB; was 4608). Nothing is added for the workers' own transient: their 340 MB was
-#          read after broad searches, i.e. it already holds what a search leaves in them. Over hard the
-#          guard restarts now, idle or not.
-#          The 680 MB the workers add is paid like the rest: the budget above left 1515 MB for OmniSeek at
-#          p50, so W0 was already over it, now by 680 MB more, in swap. The lever on that is the lane's
-#          size (PROC_LANE_TOKENS), not this line.
-#   No ASR allowance. Until then hard rose by 3840 MB (to 9216) while an ASR model was
-#          loaded in this process, and soft waited for its idle unload. Recognition now runs in a speech
-#          worker process with its own cap (eye.asr_sched.worker_cap_mb), so OmniSeek's own footprint has
-#          no ASR term and the plain lines above hold at all times.
-# PROVISIONAL: soft and hard, because the workers' 340 MB is one live reading of two workers.
-# Calibration plan for both: every crossing writes one line with fp, RSS, in flight and the MPS
-# allocations; after deploy, (a) a soft restart more often than once a day means W0 moved and the
-# memory path behind it needs a look before the line does; (b) a hard restart means a transient above
-# 948 MB, and the call in flight names it; (c) the line's workers_mb is the workers' part: settling well
-# above 680 (two workers) means their steady size moved, and W0 with it.
+#   hard = the estimated peak with fetcher._BROAD_SLOTS = 10 broad sweeps running, plus one sweep's worst
+#          cost: the 11-17 replay peaked at 5072 MB with 3 slots; 2 more lane workers add 2 x 340 and 7
+#          more slots 7 x 130 (the peak's slope per slot in that replay): 5072 + 680 + 910 = 6662, plus
+#          251 (one sweep's worst) = 6913, rounded UP to a 512 MB step (7168) with one step more of
+#          margin: 7680 MB (7.5 GiB). Over hard the guard restarts now, idle or not.
+#   No ASR term: recognition runs in its own speech worker process with its own cap
+#          (eye.asr_sched.worker_cap_mb).
+# PROVISIONAL, both. Calibration plan: every crossing writes one line (fp, RSS, workers_mb, in flight);
+# a hard crossing, or memory pressure level 2 or above at the same moment (kern.memorystatus_vm_pressure_level,
+# omo_proc.pressure), moves both lines DOWN; soft restarts more often than
+# once a day mean W0 moved and the memory path behind it needs a look before the line does.
 # OMNISEEK_MEM_SOFT_MB / OMNISEEK_MEM_HARD_MB override these (0 disables); the service launcher
 # (scripts/services.py) does not set them, so these defaults are what runs.
-SOFT_MB_DEFAULT = 4352
-HARD_MB_DEFAULT = 5376
+SOFT_MB_DEFAULT = 6144
+HARD_MB_DEFAULT = 7680
 CHECK_INTERVAL_S = 60.0
 # Consecutive over-threshold samples before acting. 3 x 60 s rides out a matrix rebuild (its
 # transient is the one known multi-sample spike); hard acts after 2 because by then swap is the cost.

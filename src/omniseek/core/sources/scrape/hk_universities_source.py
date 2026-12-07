@@ -25,6 +25,7 @@ import datetime
 import functools
 import logging
 import re
+from itertools import zip_longest
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
@@ -32,7 +33,7 @@ import anyio
 from bs4 import BeautifulSoup
 
 from omniseek.core import cache, http, portal
-from omniseek.core.normalize import Document, jsonsafe
+from omniseek.core.normalize import Document, jsonsafe, keyword_score_filter
 from omniseek.core.sources._base import SourceBase, aparse
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,13 @@ UNIS = [
     ("CityU CS", "https://www.cs.cityu.edu.hk/en/news/staff-achievements", r"cs\.cityu\.edu\.hk"),
     ("PolyU COMP", "https://www.polyu.edu.hk/comp/news-and-events/news/", r"polyu\.edu\.hk"),
 ]
+
+# The listing pages do not depend on the query, so each page's items are kept once and every search reads
+# them (an iacr_eprint-style listing key). Six hours: a department posts a few items a week, and from the
+# host machine to Hong Kong the five pages (about 1 MB) came down at 5 to 20 KB/s on 2026-12-01 late evening, 24 to
+# 32 s a search, past the broad deadline every time. PROVISIONAL: shorten it if a source audit shows news
+# missing for hours.
+ITEMS_TTL = 6 * 3600
 
 MIN_TITLE_LEN = 18
 MAX_TITLE_LEN = 220
@@ -105,6 +113,28 @@ def _parse_news_date(text: str) -> Optional[datetime.date]:
         except ValueError:
             pass
     return None
+
+
+def _titled_href(a, base_url: str) -> Optional[str]:
+    """Where a titled link points (a heading or link text of title length), None for any other link."""
+    heading = a.find(["h1", "h2", "h3", "h4", "h5"])
+    text = heading.get_text(" ", strip=True) if heading else a.get_text(" ", strip=True)
+    if not text or len(text) < MIN_TITLE_LEN or len(text) > MAX_TITLE_LEN:
+        return None
+    return urljoin(base_url, a.get("href", "").strip()).split("#", 1)[0]
+
+
+def _own_block(a, base_url: str):
+    """The largest ancestor of ``a`` whose titled links all point where ``a`` does."""
+    mine = urljoin(base_url, a.get("href", "").strip()).split("#", 1)[0]
+    node = a
+    while node.parent is not None and node.parent.name not in ("body", "html", "[document]"):
+        others = {_titled_href(x, base_url) for x in node.parent.find_all("a", href=True)}
+        others.discard(None)
+        if others - {mine}:
+            break
+        node = node.parent
+    return node
 
 
 def _extract_news_items(html: str, base_url: str, uni_name: str) -> list[dict]:
@@ -171,7 +201,10 @@ def _extract_news_items(html: str, base_url: str, uni_name: str) -> list[dict]:
             continue
 
         seen_urls.add(full_url)
-        snippet = re.sub(r"\s+", " ", scope_text.replace(text, "", 1)).strip()[:500]
+        # The item's own text: the largest block around the link holding no other titled link (the
+        # dated scope above can be the whole section, which would hand every item the same text).
+        own = _own_block(a, base_url).get_text(" ", strip=True)
+        snippet = re.sub(r"\s+", " ", own.replace(text, "", 1)).strip()
         items.append({
             "title": text,
             "url": full_url,
@@ -202,7 +235,7 @@ def _extract_news_items(html: str, base_url: str, uni_name: str) -> list[dict]:
         items.append({
             "title": text,
             "url": full_url,
-            "snippet": re.sub(r"\s+", " ", scope_text.replace(text, "", 1)).strip()[:500],
+            "snippet": re.sub(r"\s+", " ", scope_text.replace(text, "", 1)).strip(),
             "date_str": pub.isoformat(),
             "_date": pub,
             "uni": uni_name,
@@ -211,6 +244,29 @@ def _extract_news_items(html: str, base_url: str, uni_name: str) -> list[dict]:
     items.sort(key=lambda it: it["_date"], reverse=True)
     for it in items:
         it.pop("_date", None)
+    return items
+
+
+async def _auni_items(entry: tuple) -> list[dict]:
+    """One department page's items, kept ``ITEMS_TTL`` under a key of its own (a page that loads but yields
+    nothing is kept too; a page that did not load is not)."""
+    uni_name, url, _host_re = entry
+    key = cache.make_key("hk_universities", "items", uni_name)
+    kept = await cache.aget_once(key)
+    if kept is not None:
+        return kept["items"]
+    html = await http.aget_text(
+        url, timeout=TIMEOUT,
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9,zh;q=0.8"})
+    if not html:
+        return []
+    try:
+        items = await aparse(len(html), _extract_news_items, html, url, uni_name)  # here or process lane
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("HK uni extract failed for %s: %s", uni_name, exc)
+        return []
+    await anyio.to_thread.run_sync(
+        functools.partial(cache.set, key, {"items": items}, ttl=ITEMS_TTL), limiter=portal.IO_LANE)
     return items
 
 
@@ -223,80 +279,22 @@ class HKUniversitiesAdapter(SourceBase):
     )
 
     async def asearch(self, query: str, limit: int = 10) -> list[Document]:
-        """Native-async ``search``: the async omniseek_search fan-out awaits this DIRECTLY (no
-        held pool thread), so the dominant cost — 5 serial-in-sync dept-page downloads (CUHK ~175KB /
-        CityU ~133KB / PolyU ~137KB) — becomes 5 CONCURRENT coroutines on the one loop. Mirrors
-        ``search`` line-for-line, changing ONLY the blocking waits:
-          - the disk cache read + write -> anyio.to_thread.run_sync (SAME cache key as search);
-          - the raw ``httpx.get`` (``_fetch_html``) -> ``http.aget_text`` (shared pool + SSRF guard +
-            cache_only + 30MB cap), keeping the SAME Chrome UA + Accept-Language + timeout, and
-            follow_redirects=True matches the shared async client;
-          - the ThreadPoolExecutor fan-out -> asyncio.gather. Every coroutine runs on the one loop
-            thread, so (unlike the sync worker threads) NO copy_context() is needed: the fresh /
-            cache_only / diag contextvars propagate naturally — and gather preserves UNIS order, so
-            per_uni is identical to ex.map's ordered result.
-        Everything else (round-robin interleave, query filter, [:limit] slice, doc build, and the
-        ttl=3600/empty_ttl=300 cache policy) is pure CPU on the loop, byte-identical to search. The
-        BeautifulSoup parse (_extract_news_items) stays ON the loop, per the pattern (pure CPU)."""
-        key = cache.make_key("hk_universities", "search", query, limit)
-        cached_data = await anyio.to_thread.run_sync(cache.get_docs, key, limiter=portal.IO_LANE)  # disk read OFF loop
-        if cached_data is not None:
-            return cached_data
-
-        async def _afetch_uni(entry: tuple) -> list[dict]:
-            uni_name, url, _host_re = entry
-            html = await http.aget_text(  # the deleted sync _fetch_html's headers/timeout/redirects
-                url, timeout=TIMEOUT,
-                headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9,zh;q=0.8"})
-            if not html:
-                return []
-            try:
-                return await aparse(len(html), _extract_news_items, html, url, uni_name)  # here or process lane
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("HK uni extract failed for %s: %s", uni_name, exc)
-                return []
-
-        per_uni = await asyncio.gather(*[_afetch_uni(e) for e in UNIS])
-        # Round-robin interleave so EVERY uni surfaces within `limit` — not HKU CS (whose page is
-        # itself stale) hogging all the slots. Identical to search's zip_longest interleave.
-        from itertools import zip_longest
-        all_items: list[dict] = [it for tier in zip_longest(*per_uni) for it in tier if it is not None]
-
-        # Filter by query
-        if query:
-            q_lower = query.lower()
-            filtered = []
-            for item in all_items:
-                blob = (item["title"] + " " + item["snippet"]).lower()
-                if q_lower in blob:
-                    filtered.append(item)
-            all_items = filtered
-
-        docs: list[Document] = []
-        for item in all_items[:limit]:
-            docs.append(self._item_to_document(item))
-
-        await anyio.to_thread.run_sync(  # disk write OFF loop
-            functools.partial(cache.set_docs, key, docs, ttl=3600, empty_ttl=300), limiter=portal.IO_LANE)
-        return docs
+        """The five pages' items (``_auni_items``: kept ``ITEMS_TTL``, fetched concurrently when not),
+        ranked against the query by the shared scorer. The scorer keeps the items sharing a word with the
+        query; the whole sentence as one substring, what this read until 2026-12-02, matched almost
+        nothing."""
+        per_uni = await asyncio.gather(*[_auni_items(e) for e in UNIS])
+        # Round-robin interleave so every uni surfaces within `limit` when the query names no word.
+        items = [it for tier in zip_longest(*per_uni) for it in tier if it is not None]
+        return keyword_score_filter([self._item_to_document(it) for it in items], query)[:limit]
 
     async def afetch_url(self, url: str) -> Optional[Document]:
         host = (urlparse(url).hostname or "").lower()
-        if not any(re.search(host_re, host) for _, _, host_re in UNIS):
-            return None
-        # Find matching uni; scrape the news index and look for matching link
-        for uni_name, index_url, host_re in UNIS:
-            if not re.search(host_re, host):
-                continue
-            html = await http.aget_text(  # as asearch's _afetch_uni: same headers/timeout/redirects
-                index_url, timeout=TIMEOUT,
-                headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9,zh;q=0.8"})
-            if not html:
-                continue
-            items = await aparse(len(html), _extract_news_items, html, index_url, uni_name)  # here or process lane
-            for item in items:
-                if item["url"] == url:
-                    return self._item_to_document(item)
+        for entry in UNIS:
+            if re.search(entry[2], host):
+                for item in await _auni_items(entry):
+                    if item["url"] == url:
+                        return self._item_to_document(item)
         return None
 
     async def ahealth_check(self) -> tuple[bool, str]:

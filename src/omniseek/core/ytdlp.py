@@ -7,7 +7,9 @@ instead (``from omniseek.core import ytdlp`` then ``ytdlp.YoutubeDL(opts)``): th
 HTTP error answer yt-dlp gets (its ``HTTPError``, raised by ``YoutubeDL.urlopen`` for every request an
 extractor makes) is noted for a running health check's ledger (``_probe``: a 429 is "not verified",
 another error answer is evidence), with its host and Retry-After. Nothing else changes: same options,
-same results, same exceptions. Outside a health check the note is a no-op.
+same results, same exceptions. Outside a health check the note is a no-op. yt-dlp does not take the
+airport-down backup route (eye.backup_route): while the airport is down, a request it could not send
+says so in its message.
 
 Importing this module imports yt_dlp (a base dependency), so the sources keep importing it lazily,
 inside the call, as they did yt_dlp.
@@ -20,8 +22,9 @@ from urllib.parse import urlsplit
 
 from yt_dlp import YoutubeDL as _YoutubeDL
 from yt_dlp.networking.exceptions import HTTPError as _HTTPError
+from yt_dlp.networking.exceptions import TransportError as _TransportError
 
-from omniseek.core import _probe, upstreams
+from omniseek.core import _probe, backup_route, upstreams
 
 
 def _note(exc: BaseException, req: Any) -> None:
@@ -43,4 +46,7 @@ class YoutubeDL(_YoutubeDL):
             return super().urlopen(req)
         except _HTTPError as exc:
             _note(exc, req)
+            raise
+        except _TransportError as exc:
+            backup_route.annotate(exc)
             raise

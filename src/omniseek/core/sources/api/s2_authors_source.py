@@ -25,13 +25,16 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from omniseek.core import _probe, http, upstreams
+from omniseek.core import _probe, http, paging, upstreams
 from omniseek.core.normalize import Document, jsonsafe, mk_signal
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 SEARCH_URL = "https://api.semanticscholar.org/graph/v1/author/search"
 AUTHOR_URL = "https://www.semanticscholar.org/author/{id}"
 _FIELDS = "name,hIndex,paperCount,citationCount"
+# /author/search takes limit <= 1000 and pages with offset; the answer's `next` is the next offset
+# (https://api.semanticscholar.org/api-docs/graph, Author Data, /author/search).
+_PAGE_MAX = 1000
 
 
 class S2AuthorsAdapter(BaseScrapeAdapter):
@@ -50,13 +53,19 @@ class S2AuthorsAdapter(BaseScrapeAdapter):
                      "not broad-fan-out fodder (the keyless S2 pool is rate-limited)")
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[Any]:
-        """Async ``_raw_fetch``: same URL, same params, same timeout; ONLY the shared-http
-        egress swaps http.get_json -> await http.aget_json. Everything else verbatim."""
-        return await http.aget_json(
-            SEARCH_URL,
-            params={"query": query, "fields": _FIELDS, "limit": max(1, min(int(limit), 20))},
-            timeout=15,
-        )
+        """The author search, paged by S2's ``next`` offset (each page through the shared http
+        egress and the S2 gate); returns ``{"data": [...]}`` or None when the first page failed."""
+        async def _page(offset: int, n: int) -> paging.PageResult:
+            params = {"query": query, "fields": _FIELDS, "limit": n}
+            if offset:
+                params["offset"] = offset
+            raw = await http.aget_json(SEARCH_URL, params=params, timeout=15)
+            if not isinstance(raw, dict):
+                return None
+            return (raw.get("data") or []), raw.get("next")
+        data = await paging.apages(_page, limit, _PAGE_MAX, first=0, gap_s=1.0, label=self.name,
+                                   key=lambda a: a.get("authorId"))
+        return None if data is None else {"data": data}
 
     def _to_documents(self, raw: Any, query: str, limit: int) -> list[Document]:
         if not isinstance(raw, dict):

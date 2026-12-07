@@ -77,7 +77,7 @@ from urllib.parse import urlsplit
 
 import anyio
 
-from omniseek.core import _probe, cache, diag, portal, upstreams
+from omniseek.core import _probe, backup_route, cache, diag, portal, upstreams
 from omniseek import where
 
 logger = logging.getLogger(__name__)
@@ -730,7 +730,7 @@ class _CdpPool:
                             reply.put(("err", refused))
                         else:
                             if initial_url:
-                                page.goto(initial_url, wait_until="domcontentloaded", timeout=30000)
+                                _goto_initial(page, initial_url)
                             reply.put(("ok", caller_ctx.run(callback, page)))
                     finally:
                         _unwatch(page)
@@ -891,7 +891,7 @@ def _cdp_call(callback: Callable[[Page], Any], initial_url: Optional[str], timeo
                 _watch(page, seen)   # a health check's ledger only (see _watch)
                 try:
                     if initial_url:
-                        page.goto(initial_url, wait_until="domcontentloaded", timeout=30000)
+                        _goto_initial(page, initial_url)
                     value = caller_ctx.run(callback, page)
                     result_queue.put(("ok", value))
                 finally:
@@ -987,7 +987,7 @@ def cdp_render(callback: Callable[[Page], Any], *,
                 ctx: BrowserContext = browser.new_context()  # FRESH incognito; torn down below
                 try:
                     page = ctx.new_page()
-                    page.goto(initial_url, wait_until="domcontentloaded", timeout=30000)
+                    _goto_initial(page, initial_url)
                     if wait_cloudflare:
                         wait_through_cloudflare(page)
                     result_queue.put(("ok", caller_ctx.run(callback, page)))
@@ -1048,7 +1048,7 @@ def cdp_page(initial_url: Optional[str] = None) -> Iterator[Page]:
         page = ctx.new_page()
         try:
             if initial_url:
-                page.goto(initial_url, wait_until="domcontentloaded", timeout=30000)
+                _goto_initial(page, initial_url)
             yield page
         finally:
             try:
@@ -1159,6 +1159,16 @@ def nav_error_is_transient(exc: BaseException) -> bool:
     return any(code in text for code in NAV_TRANSIENT_ERRORS)
 
 
+def _goto_initial(page, url: str) -> Any:
+    """The first navigation of a flow. The browsers do not take the airport-down backup route
+    (eye.backup_route): while the airport is down, a failed navigation says so."""
+    try:
+        return page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    except Exception as exc:
+        backup_route.annotate(exc)
+        raise
+
+
 def goto_retrying(page, url: str, *, timeout: int = 30000, wait_until: str = "domcontentloaded",
                   budget_s: Optional[float] = None,
                   delays: tuple = NAV_RETRY_DELAYS_S) -> Any:
@@ -1179,10 +1189,10 @@ def goto_retrying(page, url: str, *, timeout: int = 30000, wait_until: str = "do
             return page.goto(url, wait_until=wait_until, timeout=t)
         except Exception as exc:  # noqa: BLE001 (classified below; only a dropped connection is retried)
             if attempt >= len(delays) or not nav_error_is_transient(exc):
-                raise
+                raise backup_route.annotate(exc)   # no backup route for the browsers: say so when down
             wait = delays[attempt]
             if budget_s is not None and time.monotonic() - start + wait >= budget_s:
-                raise
+                raise backup_route.annotate(exc)
             logger.warning("cdp.nav_retry: goto %s attempt %d failed (%s); retrying in %.0fs",
                            url, attempt + 1, str(exc)[:120], wait)
             diag.note("cdp.nav_retry", url=url, exc=exc,

@@ -53,6 +53,12 @@ What a row declares (see ``sources.json`` for the live rows + per-key notes)::
       "samples":  [{"query": "...", "filters": {}}],
       "as_of_field": "publication_date",      # OPTIONAL: the date filter omniseek_search(as_of=) pushes
                                               # "<field> <= as_of" through
+      "limit_cap":  2000,                     # OPTIONAL: the upstream's largest page ({limit} is
+                                              #   min(limit, limit_cap)); absent = 100
+      "page_param": "page",                   # OPTIONAL (http only): the upstream's 1-based page
+                                              #   number parameter; with it a limit past one page is
+                                              #   fetched page by page (paging.anumbered) and the
+                                              #   pages' result lists are joined at results_path
     }
 
 TRANSPORT (the meta-source): a row also declares HOW to move bytes. ``transport`` is
@@ -117,7 +123,7 @@ from typing import Any, Optional
 
 import anyio
 
-from omniseek.core import cache, diag, fetcher, http, portal
+from omniseek.core import cache, diag, fetcher, http, paging, portal
 from omniseek.core import filters as _flt
 from omniseek.core.normalize import Document, jsonsafe, keyword_score_filter, mk_signal, to_utc
 from omniseek.core.sources._base import SourceBase
@@ -127,7 +133,9 @@ logger = logging.getLogger(__name__)
 
 _DATA = Path(__file__).with_name("sources.json")
 _DEFAULT_TTL = 1800
-_DEFAULT_LIMIT_CAP = 30  # cap interpolated into {limit} so a row can't ask for a huge page
+# The page interpolated into {limit}: min(limit, the row's limit_cap). A row names its upstream's
+# largest page as limit_cap (with the evidence in its notes); a row that does not gets 100.
+_DEFAULT_LIMIT_CAP = 100
 
 
 # -----------------------------------------------------------------------------
@@ -165,6 +173,28 @@ def _dig(obj: Any, path: str) -> Any:
         else:
             return None
     return cur
+
+
+def _with_results(data: Any, path: str, items: list) -> Any:
+    """``data`` with ``items`` at the dot ``path`` (a copy along the path, the rest shared), or
+    ``data`` unchanged when the path does not end in a list reached through dicts."""
+    p = (path or "").strip()
+    if p.startswith("$"):
+        p = p[1:].lstrip(".")
+    if not p:
+        return items if isinstance(data, list) else data
+    if not isinstance(data, dict) or not isinstance(_dig(data, p), list):
+        return data
+    segs = p.split(".")
+    root = dict(data)
+    cur = root
+    for seg in segs[:-1]:
+        if not isinstance(cur.get(seg), dict):
+            return data
+        cur[seg] = dict(cur[seg])
+        cur = cur[seg]
+    cur[segs[-1]] = items
+    return root
 
 
 def _dig_any(obj: Any, spec: Any) -> Any:
@@ -277,6 +307,7 @@ class DeclarativeAPIAdapter(SourceBase):
         auth_prefix: str = "",
         needs_credentials: bool = False,
         limit_cap: int = _DEFAULT_LIMIT_CAP,
+        page_param: Optional[str] = None,
         timeout: int = http.DEFAULT_TIMEOUT,
         post_filter: bool = True,
         transport: str = "http",
@@ -322,6 +353,7 @@ class DeclarativeAPIAdapter(SourceBase):
         self._auth_hdrs: Optional[dict] = None   # lazily resolved once per process
         self.needs_credentials = bool(needs_credentials)
         self.limit_cap = limit_cap
+        self.page_param = page_param or None
         self.timeout = timeout
         # post_filter=True (default): re-rank+drop via the shared BM25 scorer (OmniSeek
         # canon, like RSSAdapterBase). post_filter=False: the ENDPOINT already ranked
@@ -463,6 +495,29 @@ class DeclarativeAPIAdapter(SourceBase):
                                          **({"headers": hdrs} if hdrs else {}))
         return await http.aget_json(self.endpoint, params=params, timeout=self.timeout,
                                     **({"headers": hdrs} if hdrs else {}))
+
+    async def _afetch_pages(self, query: str, limit: int) -> Any:
+        """The first page's response with the result lists of every page joined at ``results_path``
+        (``paging.anumbered`` over ``page_param``, 1-based; a page shorter than asked is the last).
+        None when the first page failed. A first page whose ``results_path`` is not a list reached
+        through dicts is returned as it came, so the parse step still reports the drift."""
+        first: list = []
+
+        async def _page(index: int, n: int) -> Optional[list]:
+            params = {**self._render_filtered(query, n), self.page_param: index + 1}
+            resp = await self._afetch_response(params)
+            if resp is None:
+                return None
+            if index == 0:
+                first.append(resp)
+            return self._results_from(resp)
+        id_spec = self.field_map.get("id")
+        items = await paging.anumbered(
+            _page, limit, self.limit_cap, label=self.name,
+            key=(lambda it: _as_str(_dig_any(it, id_spec))) if id_spec else None)
+        if items is None or not first:
+            return None
+        return _with_results(first[0], self.results_path, items)
 
     def _results_from(self, data: Any, *, classify: bool = False) -> list[dict]:
         """Walk ``results_path`` out of a response object -> the list of raw item dicts.
@@ -639,7 +694,10 @@ class DeclarativeAPIAdapter(SourceBase):
         if cached is not None:
             return cached
 
-        response = await self._afetch_response(self._render_filtered(query, limit))  # async network
+        if self.page_param and self.transport == "http":
+            response = await self._afetch_pages(query, limit)
+        else:
+            response = await self._afetch_response(self._render_filtered(query, limit))  # async network
         docs = self._assemble_docs(response, query, limit)  # pure, on loop
         ttl, auth = self._cache_decision(response, docs)
         await anyio.to_thread.run_sync(  # disk write OFF loop
@@ -721,6 +779,7 @@ def _row_to_adapter(row: dict) -> DeclarativeAPIAdapter:
         auth_prefix=row.get("auth_prefix", ""),
         needs_credentials=row.get("needs_credentials", False),
         limit_cap=row.get("limit_cap", _DEFAULT_LIMIT_CAP),
+        page_param=row.get("page_param"),
         timeout=row.get("timeout", http.DEFAULT_TIMEOUT),
         post_filter=row.get("post_filter", True),
         transport=row.get("transport", "http"),

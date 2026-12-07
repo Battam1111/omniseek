@@ -27,20 +27,31 @@ skipped, never fatal to the batch. The ORCID record JSON wraps almost every scal
 in {"value": ...}, so the decode unwraps defensively layer by layer (every .get
 guards None).
 
-explicit_only: a named drill — you look ORCID up BY a researcher's name, it is not
-broad-fan-out fodder (a bare topic query would burn the polite per-iD fan-out on
-irrelevant people). rank stays default-False: expanded-search returns server
-relevance order for the name and the fan-out preserves it.
+Two routes pick the iDs the fan-out reads (metadata.route says which):
+  NAME: the query is an ORCID iD, or exactly the given + family name of one of the first
+      20 records q=given-and-family-names:("<query>") returns (also trying the family-first
+      reading of a 2 to 4 character CJK name: 吴德华 -> "德华 吴"; the phrase alone also
+      matches a record named "... (Machine Learning)"): the query goes to expanded-search
+      as typed, as before.
+  KEYWORD: anything else: q=keyword:(<w1> AND <w2> ...), the researchers whose own ORCID
+      keywords hold every word (a bare query matches every field, so a topic used to
+      bring back people unrelated to it). Largest page: rows 1000 (1001 answers 400,
+      probed 2026-12-01); the fan-out reads the first iDs as on the name route.
+The name check and the keyword search go out together; the name route then asks
+expanded-search once more with the bare query. Part of the broad fan-out: a topic query
+gets the people who list it among their keywords, or nobody. rank stays default-False:
+expanded-search returns server relevance order and the fan-out preserves it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime
 from typing import Any, Optional
 
-from omniseek.core import http
+from omniseek.core import http, paging
 from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
@@ -54,21 +65,60 @@ _ACCEPT = {"Accept": "application/json"}
 # Cap the per-iD detail fan-out so a large limit can never hammer the unregistered
 # public endpoint; expanded-search itself returns far more than we ever drill.
 _MAX_FANOUT = 8
+_NAME_ROWS = 20  # a name check reads this many phrase hits for an exact given + family name
+_ROWS_MAX = 1000  # expanded-search rows ceiling (1001 answers 400, probed 2026-12-01)
+_ORCID_ID_RE = re.compile(r"^\d{4}-\d{4}-\d{4}-\d{3}[\dXx]$")
+_CJK_NAME_RE = re.compile(r"^[\u4e00-\u9fff]{2,4}$")
+_SOLR_SPECIAL_RE = re.compile(r'([+\-&|!(){}\[\]^"~*?:\\/])')
+
+
+def _name_variants(query: str) -> list[str]:
+    """The query as a name, plus the given-then-family reading of a family-first CJK name."""
+    name = " ".join(query.replace('"', " ").replace("\\", " ").split())
+    variants = [name]
+    if _CJK_NAME_RE.match(name):
+        variants.append(f"{name[1:]} {name[0]}")  # family-first CJK name, stored given-then-family
+    return variants
+
+
+def _name_query(query: str) -> str:
+    """Solr query for records whose name field holds ``query`` (a phrase match, so it also finds
+    longer names around it; ``_is_name`` keeps only exact ones)."""
+    return " OR ".join(f'given-and-family-names:("{v}")' for v in _name_variants(query))
+
+
+def _is_name(found: Any, query: str) -> bool:
+    """Some returned record's given + family name IS the query (case- and space-insensitive)."""
+    if not isinstance(found, dict):
+        return False
+    want = {v.casefold() for v in _name_variants(query)}
+    for item in found.get("expanded-result") or []:
+        if isinstance(item, dict):
+            full = " ".join(f"{item.get('given-names') or ''} {item.get('family-names') or ''}".split())
+            if full.casefold() in want:
+                return True
+    return False
+
+
+def _keyword_query(query: str) -> str:
+    """Solr query: researchers whose ORCID keywords hold every word of ``query``."""
+    words = [_SOLR_SPECIAL_RE.sub(r"\\\1", w) for w in query.split()]
+    words = [w for w in words if w and w.upper() not in ("AND", "OR", "NOT")]
+    return "keyword:(" + " AND ".join(words) + ")" if words else ""
 
 
 class OrcidAdapter(BaseScrapeAdapter):
     name = "orcid"
     needs_credentials = False
     description = ("ORCID: researcher iD + authenticated CV record (employments / educations / "
-                   "works / fundings) via the keyless public v3.0 API; name it to resolve a "
-                   "researcher by name and pull their structured career record. STRUCTURE, "
-                   "people-lookup, pub.orcid.org.")
+                   "works / fundings / keywords) via the keyless public v3.0 API. A researcher's name "
+                   "or ORCID iD pulls their structured career record; any other query finds the "
+                   "researchers whose own ORCID keywords hold every word. metadata.route says which "
+                   "('name' / 'keyword'). STRUCTURE, people-lookup, pub.orcid.org.")
     cache_ttl = 86400  # 24h: a researcher's CV changes slowly
     kind = "lookup"
     domains = ["people"]
     modes = ["STRUCTURE"]
-    explicit_only = ("orcid: a named drill (look a researcher up BY name to pull their CV); "
-                     "not broad-fan-out fodder (a topic query would waste the polite per-iD fan-out)")
 
     async def _araw_fetch(self, query: str, limit: int) -> Optional[list[tuple[str, dict]]]:
         """Async ``_raw_fetch``: same URLs, params, headers, timeouts, fan-out cap and
@@ -87,13 +137,41 @@ class OrcidAdapter(BaseScrapeAdapter):
 
         Order and de-duplication are untouched: candidates are pre-filtered in expanded-search order
         with the SAME first-wins dedup the serial loop did, and pairs are appended in that order."""
-        search = await http.aget_json(SEARCH_URL, params={"q": query},
-                                      headers=_ACCEPT, timeout=15)
-        if not isinstance(search, dict):
-            return None  # search endpoint unreachable / unparseable ⇒ [] upstream
-        results = search.get("expanded-result") or []
-        if not isinstance(results, list):
-            return None
+        q = (query or "").strip()
+        route = "name"
+        if not _ORCID_ID_RE.match(q):
+            kw = _keyword_query(q)
+
+            async def _keyword_page(index: int, n: int) -> Optional[list]:
+                if not kw:
+                    return []
+                got = await http.aget_json(SEARCH_URL, params={"q": kw, "rows": n, "start": index * n},
+                                           headers=_ACCEPT, timeout=15)
+                if not isinstance(got, dict):
+                    return None
+                res = got.get("expanded-result") or []
+                return res if isinstance(res, list) else None
+
+            name_hit, keyword_results = await asyncio.gather(
+                http.aget_json(SEARCH_URL, params={"q": _name_query(q), "rows": _NAME_ROWS},
+                               headers=_ACCEPT, timeout=15),
+                paging.anumbered(_keyword_page, limit, _ROWS_MAX, label=self.name,
+                                 key=lambda it: it.get("orcid-id") if isinstance(it, dict) else None),
+            )
+            if not _is_name(name_hit, q):
+                route = "keyword"
+        if route == "keyword":
+            if keyword_results is None:
+                return None
+            results = keyword_results
+        else:
+            search = await http.aget_json(SEARCH_URL, params={"q": query},
+                                          headers=_ACCEPT, timeout=15)
+            if not isinstance(search, dict):
+                return None  # search endpoint unreachable / unparseable ⇒ [] upstream
+            results = search.get("expanded-result") or []
+            if not isinstance(results, list):
+                return None
 
         n = max(1, min(int(limit), _MAX_FANOUT))
         # Pure-CPU pre-pass: the eligible iDs in server order, first-wins deduped — exactly the
@@ -127,7 +205,7 @@ class OrcidAdapter(BaseScrapeAdapter):
                     logger.debug("orcid: record %s raised: %s", oid, record)
                     continue
                 if isinstance(record, dict):
-                    pairs.append((oid, record))
+                    pairs.append((oid, record, route))
                     need -= 1
         return pairs
 
@@ -136,16 +214,16 @@ class OrcidAdapter(BaseScrapeAdapter):
             return []
         docs: list[Document] = []
         for pair in raw[:limit]:
-            if not (isinstance(pair, (list, tuple)) and len(pair) == 2):
+            if not (isinstance(pair, (list, tuple)) and len(pair) in (2, 3)):
                 continue
-            oid, record = pair
-            doc = self._record_to_doc(oid, record)
+            oid, record = pair[0], pair[1]
+            doc = self._record_to_doc(oid, record, pair[2] if len(pair) == 3 else "name")
             if doc is not None:
                 docs.append(doc)
         return docs
 
     # ------------------------------------------------------------------ decode
-    def _record_to_doc(self, orcid_id: Any, record: Any) -> Optional[Document]:
+    def _record_to_doc(self, orcid_id: Any, record: Any, route: str = "name") -> Optional[Document]:
         """One ORCID /record payload → one Document. Pure + total: returns None
         on a missing iD, never raises on the deep nesting (every layer guards None)."""
         if not isinstance(orcid_id, str) or not orcid_id:
@@ -160,6 +238,7 @@ class OrcidAdapter(BaseScrapeAdapter):
         employments = self._summaries(activities.get("employments"), "employment-summary")
         educations = self._summaries(activities.get("educations"), "education-summary")
         works = self._work_titles(activities.get("works"))
+        keywords = self._keywords(person.get("keywords"))
 
         current_org = self._latest_org(employments)
         title = name or orcid_id
@@ -167,6 +246,8 @@ class OrcidAdapter(BaseScrapeAdapter):
             title = f"{title} ({current_org})"
 
         content = self._compose_content(name, employments, educations, works)
+        if keywords:
+            content = (content + "\n\n## Keywords\n" + ", ".join(keywords)).strip()
         date = self._latest_date(employments, works)
 
         return Document(
@@ -180,8 +261,10 @@ class OrcidAdapter(BaseScrapeAdapter):
             signals=self._works_signal(works),
             tags=[o for o in (current_org,) if o],
             metadata={
+                "route": route,
                 "orcid_id": orcid_id,
                 "name": name,
+                "keywords": keywords,
                 "employments": employments,
                 "educations": educations,
                 "works": works,
@@ -213,6 +296,19 @@ class OrcidAdapter(BaseScrapeAdapter):
             return full
         # Fall back to the public credit-name if structured parts are absent.
         return cls._unwrap(name.get("credit-name")) or ""
+
+    @classmethod
+    def _keywords(cls, block: Any) -> list[str]:
+        """person.keywords.keyword[].content -> the researcher's own keyword list."""
+        if not isinstance(block, dict):
+            return []
+        out: list[str] = []
+        for kw in block.get("keyword") or []:
+            if isinstance(kw, dict):
+                v = kw.get("content")
+                if isinstance(v, str) and v.strip() and v.strip() not in out:
+                    out.append(v.strip())
+        return out
 
     @classmethod
     def _summaries(cls, group_block: Any, summary_key: str) -> list[dict]:
