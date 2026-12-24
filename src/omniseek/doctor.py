@@ -98,7 +98,24 @@ def _install(flags: str = "", extra: str = "") -> str:
     if _by_uv() or flags:
         return _optdep().uv_install(extra, flags=flags)
     package = f"omniseek[{extra}]" if extra else "omniseek"
-    return f'"{sys.executable}" -m pip install {"" if extra else "--force-reinstall "}"{package}"'
+    return f'{_python()} -m pip install {"" if extra else "--force-reinstall "}"{package}"'
+
+
+def _python() -> str:
+    """This Python, the way a command line begins with it: PowerShell, which a Windows terminal opens with, runs
+    a quoted path only after an ampersand."""
+    return f'{"& " if os.name == "nt" else ""}"{sys.executable}"'
+
+
+def _recall_model_todo() -> "list[str]":
+    """How to get the model of the ``recall`` extra, which no install brings; [] when it is here."""
+    from omniseek.embed_worker import MODEL_PATH
+
+    if os.path.isdir(MODEL_PATH):
+        return []
+    return ["To get it (1.2 GB), then restart your app:",
+            f"{_python()} -c \"from huggingface_hub import snapshot_download as get; "
+            f"get('Qwen/Qwen3-Embedding-0.6B', local_dir=r'{MODEL_PATH}')\""]
 
 
 def _python_todo(lost: "list[str]") -> "list[str]":
@@ -288,7 +305,11 @@ def _check_extras(report: Report) -> None:
             report.fail("extras", f"{gives}: importing it took more than {IMPORT_S} s", _install("--reinstall"))
             continue
         if not process.returncode:
-            report.ok("extras", f"{gives}: imports")
+            if extra == "recall" and (todo := _recall_model_todo()):
+                report.note("extras", f"{gives}: installed, but its model is not here; until it is, what was found "
+                                      "before is searched by words alone", *todo)
+            else:
+                report.ok("extras", f"{gives}: imports")
             continue
         reason = next((line.strip() for line in reversed(said.splitlines()) if line.strip()), "no message")
         if "DLL load failed" in reason:

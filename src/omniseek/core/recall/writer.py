@@ -604,9 +604,8 @@ def _embedding_is_ours() -> bool:
         fd = os.open(store.DB_PATH.with_name("index-embed.lock"), os.O_RDWR | os.O_CREAT, 0o600)
         try:
             taken = _flock.try_lock(fd)
-        except OSError:
-            os.close(fd)
-            raise
+        except OSError:   # a disk that knows no locks: nobody there to ask, so better twice than never
+            taken = True
         if taken:
             _embed_lock = fd
         else:
