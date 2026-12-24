@@ -352,13 +352,13 @@
   },
   {
     "name": "wikicfp_nlp",
-    "description": "WikiCFP 自然语言处理征稿发现 (cat=natural language processing)：NLP 方向会议/研讨会的征稿 (CFP) 条目: 会议名 + 地点 + 日期范围 + 事件页链接. 长尾 CFP 发现, 补 conference_deadlines/ml_conferences 的主榜. 注意: 截稿日不在 feed 里 (feed 只给会议日期), 真截稿需打开事件页看. 命名 omniseek_fetch.",
+    "description": "WikiCFP 自然语言处理征稿发现 (cat=natural language processing)：NLP 方向会议/研讨会的征稿 (CFP) 条目: 会议名 + 地点 + 日期范围 + 事件页链接. 长尾 CFP 发现, 补 conference_deadlines/ml_conferences 的主榜. 注意: 截稿日不在 feed 里 (feed 只给会议日期), 真截稿需打开事件页看. 点名才查.",
     "feeds": [
       "http://www.wikicfp.com/cfp/rss?cat=natural+language+processing"
     ],
     "cache_ttl": 21600,
     "url_pattern": "wikicfp\\.com",
-    "explicit_only": "WikiCFP 长尾 CFP 发现 (NLP); 命名 omniseek_fetch 补会议征稿. http scheme (443 无 TLS)"
+    "explicit_only": "calls for papers of the smaller NLP meetings (WikiCFP): name it when you look for a venue; it gives the meeting's dates, not the deadline"
   },
   {
     "name": "jobrxiv_canada",
@@ -392,13 +392,12 @@
   },
   {
     "name": "ml_conferences",
-    "description": "NeurIPS / ICML / ICLR 官方博客：获奖公告 (Outstanding Papers / Test of Time / Awards)、投稿与评审政策变化 (如 NeurIPS 对 AI 生成论文的处理)、注册与容量公告、keynote 名单、newsletter. 与 conference_deadlines 互补: 那个只给截稿日期, 这个给公告与政策. (2026-07 到 12 月初 feed 被反爬挡住、绕真浏览器; 2026-12-02 三家 feed 都直接回 10 条)",
+    "description": "ICML / ICLR 官方博客：获奖公告 (Outstanding Papers / Test of Time / Awards)、投稿与评审政策变化、注册与容量公告、keynote 名单、newsletter. 与 conference_deadlines 互补: 那个只给截稿日期, 这个给公告与政策. NeurIPS 博客在 neurips_blog (读 neurips.cc 首页的最新博文列表). 三家博客同在一台主机 (openresty), 它对眼的出口 IP 时开时关一道 JS 人机校验 (xml 的 Accept 回 415, 其余回 \"One moment, please\" 页; 2026-12-08 起又开); ICML 与 ICLR 是接了 Jetpack 的站, 读 WordPress.com 公开 REST 接口里站方同步的同一批文章 (不经那台主机; ICML 正文存在主题构建器里, 这里只有标题、链接、日期).",
     "feeds": [
-      "https://blog.neurips.cc/feed/",
-      "https://blog.icml.cc/feed/",
-      "https://blog.iclr.cc/feed/"
+      "https://public-api.wordpress.com/wp/v2/sites/blog.icml.cc/posts?per_page=10&_fields=id,guid,date_gmt,link,title,excerpt,content",
+      "https://public-api.wordpress.com/wp/v2/sites/blog.iclr.cc/posts?per_page=10&_fields=id,guid,date_gmt,link,title,excerpt,content"
     ],
     "cache_ttl": 21600,
-    "url_pattern": "blog\\.(neurips|icml|iclr)\\.cc"
+    "url_pattern": "blog\\.(icml|iclr)\\.cc"
   }
 ]

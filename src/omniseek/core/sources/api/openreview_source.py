@@ -21,7 +21,10 @@ client uses), streamed to a temporary file under the document cap (http.DOC_MAX_
 and extracts it with the pdf adapter's extractor. Anonymous access to every OpenReview
 entry now answers 403 ChallengeRequiredError, so without a session, or when the session is asked
 to verify too, the read falls back to the title and abstract and says why in
-metadata.fulltext_reason. OmniSeek never touches the anonymous challenge page. Reading the PDF needs
+metadata.fulltext_reason. OmniSeek never touches the anonymous challenge page. An abstract read for a
+reason that may pass (no session, a 429, a challenge, a timeout) is not kept by OmniSeek's URL cache
+(cache.url_read_cacheable), so the next read tries the PDF again; one where OpenReview has no PDF to
+give (a 404 / 410, no text layer) carries metadata.fulltext_lasting and is kept. Reading the PDF needs
 the optional [pdf] extra (PyMuPDF); an install without it skips the download and falls back the
 same way, the reason naming what to install (pip install 'omniseek[pdf]'). A
 /forum?id= link also appends the forum's discussion after the paper (every note ``fetch_reviews`` reads:
@@ -63,7 +66,6 @@ import httpx
 
 from omniseek.core import _guard, _probe, auth, cache, diag, fetcher, http, paging, portal, upstreams
 from omniseek.core.normalize import Document, author_line, jsonsafe
-from omniseek import where
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -112,7 +114,8 @@ auth.register_template(
     {
         "username": "you@email.com",
         "password": "your-password",
-        "_help": "OpenReview account credentials (email + password)",
+        "_help": "Reviews and forums that ask for an account. The e-mail address and password of yours: "
+                 "https://openreview.net/signup",
     },
 )
 
@@ -455,7 +458,13 @@ class OpenReviewAdapter(SourceBase):
         The answer is kept 1800 s with the time it was read; every document says in ``metadata.cached``
         whether it came from that copy and in ``metadata.fetched_at`` when the forum was read, and a
         kept copy used inside a URL read marks that read cached too (``fetcher.note_source_cache_hit``).
-        A fresh call (``cache.set_fresh``) reads the forum again."""
+        A fresh call (``cache.set_fresh``) reads the forum again. Empty when the request failed too;
+        ``_read_reviews`` tells the two apart."""
+        return self._read_reviews(forum_id, limit) or []
+
+    def _read_reviews(self, forum_id: str, limit: int) -> Optional[list[Document]]:
+        """``fetch_reviews``, but None when the forum request itself failed (no answer from either
+        backend), so the forum read can say its discussion is missing rather than empty."""
         forum_id = (forum_id or "").strip()
         if not forum_id:
             return []
@@ -475,7 +484,7 @@ class OpenReviewAdapter(SourceBase):
             if (v1 or {}).get("notes"):
                 data, backend = v1, "v1"
         if not data or "notes" not in data:
-            return []
+            return None
         if not data["notes"]:
             # Genuinely on NEITHER backend: say so, so the drill does not read a wrong-backend miss
             # or a dead forum id as a well-formed "this paper has no reviews".
@@ -679,7 +688,7 @@ class OpenReviewAdapter(SourceBase):
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="openreview-forum")
         try:
             # 200 is the /notes?forum= page fetch_reviews asks for, so nothing it read is cut here.
-            thread_f = pool.submit(contextvars.copy_context().run, self.fetch_reviews, note_id, 200)
+            thread_f = pool.submit(contextvars.copy_context().run, self._read_reviews, note_id, 200)
             paper = self._cached_fulltext(note_id)
             if paper is None:
                 note, base = self._find_note(note_id)
@@ -701,6 +710,8 @@ class OpenReviewAdapter(SourceBase):
                 notes, late = [], True
         finally:
             pool.shutdown(wait=False)
+        failed = notes is None
+        notes = notes or []
         _far = datetime.max.replace(tzinfo=timezone.utc)
         notes = sorted(notes, key=lambda d: d.date or _far)
         parts = []
@@ -719,9 +730,14 @@ class OpenReviewAdapter(SourceBase):
         elif late:
             meta["discussion_reason"] = (f"the forum's discussion did not come back in the "
                                          f"{self.fetch_timeout - DEFAULT_TIMEOUT:.0f} s this read gives it")
+            meta["discussion_incomplete"] = True
             diag.note("openreview.reviews", url=f"{API_BASE}/notes?forum={note_id}", body=meta["discussion_reason"])
+        elif failed:
+            meta["discussion_reason"] = ("the forum's discussion could not be read (the /notes?forum= request "
+                                         "got no answer from either backend)")
+            meta["discussion_incomplete"] = True
         else:
-            meta["discussion_reason"] = "the forum's discussion came back empty (no reply notes could be read)"
+            meta["discussion_reason"] = "the forum has no reply notes OmniSeek reads as discussion"
         doc = paper.model_copy(update={"content": content, "metadata": meta})
         if meta.get("fulltext") and parts:
             fetched_at = min([fetched_at] + [t for n in notes if (t := (n.metadata or {}).get("fetched_at"))])
@@ -768,10 +784,14 @@ class OpenReviewAdapter(SourceBase):
             dest = os.path.join(d, "paper.pdf")
             status, _ctype, size, reason = self._download_pdf(note_id, token, dest, base=base)
             if size is None:
-                return self._abstract_only(doc, f"the PDF download failed: {reason}")
+                # 404 / 410: the note has no PDF to give; every other failure (429, 5xx, a challenge,
+                # a timeout) may pass, so the abstract is not kept in place of the paper.
+                return self._abstract_only(doc, f"the PDF download failed: {reason}",
+                                           lasting=status in (404, 410))
             got = pdf_source.extract_text(dest, label=f"openreview pdf {note_id}")
         if got is None:
-            return self._abstract_only(doc, "the PDF has no extractable text (it did not open, or it has no text layer)")
+            return self._abstract_only(doc, "the PDF has no extractable text (it did not open, or it has no text layer)",
+                                       lasting=True)
         text, n_pages, _meta_title, truncated, quality = got
         meta = dict(doc.metadata or {})
         meta.update({"fulltext": True, "abstract": doc.content, "pages": n_pages,
@@ -809,13 +829,17 @@ class OpenReviewAdapter(SourceBase):
         return "login gave no token"
 
     @staticmethod
-    def _abstract_only(doc: Document, reason: str) -> Document:
+    def _abstract_only(doc: Document, reason: str, lasting: bool = False) -> Document:
         """The abstract document, saying why it is not the full text (the omniseek_read result carries
-        the metadata, so the reader sees the reason beside the abstract)."""
+        the metadata, so the reader sees the reason beside the abstract). ``lasting``: the upstream
+        has no full text to give (``metadata.fulltext_lasting``), so OmniSeek's URL cache may keep the
+        abstract; any other reason (no session, a 429, a timeout) is read again next time."""
         logger.info("OpenReview full text unavailable for %s: %s", doc.source_id, reason)
         diag.note("openreview.pdf", url=doc.url, body=reason)
         meta = dict(doc.metadata or {})
         meta.update({"fulltext": False, "fulltext_reason": reason})
+        if lasting:
+            meta["fulltext_lasting"] = True
         return doc.model_copy(update={"metadata": meta})
 
     def _download_pdf(self, note_id: str, token: str, dest: str,
@@ -874,7 +898,7 @@ class OpenReviewAdapter(SourceBase):
         if verdict[0] is not _RELOGIN:
             return verdict
         if not auth.is_configured("openreview"):
-            return False, f"credentials not configured: {where.show(where.credentials())}/openreview.json ({auth.template_hint('openreview')})"
+            return False, auth.no_key("openreview")
         kept = bool(self._token and time.time() < self._token_expires_at - 600)
         token = self._get_token()
         if token is None:
@@ -889,6 +913,11 @@ class OpenReviewAdapter(SourceBase):
         if verdict[0] is _RELOGIN:
             return False, f"search refused a fresh login token ({verdict[1]})"
         return verdict
+
+    async def atry_key(self) -> tuple[Optional[bool], str]:
+        """For ``omniseek key openreview``: the check above reads without an account wherever it can, so its verdict says
+        nothing about the login. One login."""
+        return (True, "OK") if await self._aget_token() else self._login_verdict("login")
 
     def _login_verdict(self, what: str) -> tuple[Optional[bool], str]:
         if self._login_status == 429:

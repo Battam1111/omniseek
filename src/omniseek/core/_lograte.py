@@ -26,6 +26,8 @@ import logging
 import threading
 import time
 
+from omniseek.core import cache
+
 _INSTALLED_MARK = "_omniseek_ratelimit"
 
 
@@ -48,6 +50,8 @@ class WarningRateLimit(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if record.levelno < logging.WARNING or record.levelno >= logging.CRITICAL:
             return True
+        if record.levelno == logging.WARNING and cache.cache_only():
+            return False   # a cache-only call asks nobody: each cold source would log "fetch failed" here
         now = self._clock()
         with self._lock:
             st = self._by_logger.get(record.name)

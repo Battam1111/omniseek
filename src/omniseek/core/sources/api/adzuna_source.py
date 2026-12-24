@@ -28,7 +28,6 @@ from typing import Any, Optional
 from omniseek.core import auth, http, paging
 from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
-from omniseek import where
 
 API_URL = "https://api.adzuna.com/v1/api/jobs/{country}/search/{page}"
 # Adzuna's page: results_per_page at most 50, the page number (1-based) in the path
@@ -39,18 +38,15 @@ _COUNTRIES = {"gb", "us", "ca", "au", "sg", "de", "fr", "in", "it", "nl",
               "es", "pl", "nz", "br", "mx", "at", "za"}
 _DEFAULT_COUNTRY = "ca"  # the deployer's default job market (configurable)
 
-# Drop a credential template on first import (free key from developer.adzuna.com/signup).
-auth.register_template(
-    "adzuna",
-    {"_comment": "FREE app_id + app_key from https://developer.adzuna.com/signup (no cost, "
-                 "~250 calls/day). BOTH are required; sent as URL params.",
-     "app_id": "", "app_key": ""},
-)
+auth.register_template("adzuna", {
+    "app_id": "", "app_key": "",
+    "_help": "Job ads with salaries. Free, about 250 calls a day: https://developer.adzuna.com/signup"})
 
 
 class AdzunaAdapter(BaseScrapeAdapter):
     name = "adzuna"
     needs_credentials = True
+    key_file = "adzuna"
     description = ("Adzuna: multi-country job listings with employer SALARY ranges "
                    "(salary_min/max + company / location / contract); name it to drill a job "
                    "market. Query = optional 2-letter country code + role, e.g. 'ca machine "
@@ -164,7 +160,7 @@ class AdzunaAdapter(BaseScrapeAdapter):
         itself is fine, the host just has no credential yet)."""
         app_id, app_key = self._creds()
         if not app_id or not app_key:
-            return False, f"no app_id/app_key (set {where.show(where.credentials())}/adzuna.json)"
+            return False, auth.no_key("adzuna")
         try:
             raw = await http.aget_json(API_URL.format(country=_DEFAULT_COUNTRY, page=1),
                                 params={"app_id": app_id, "app_key": app_key,

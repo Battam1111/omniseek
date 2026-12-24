@@ -37,7 +37,7 @@ def _pin_zh(query: str) -> str:
 class OpenAlexCNAdapter(OpenAlexAdapter):
     name = "openalex_cn"
     needs_credentials = False
-    explicit_only = "中文学术 facet over OpenAlex (pins language:zh); name it for Chinese-scholarship search"
+    explicit_only = "Chinese-language scholarship in OpenAlex (language:zh); name it for that"
     description = (
         "中文学术: Chinese-LANGUAGE scholarship via OpenAlex (language:zh): 中文期刊论文 + 学位论文 "
         "(add inline `type:dissertation`) that OmniSeek's English paper sources (arxiv/s2/crossref) "

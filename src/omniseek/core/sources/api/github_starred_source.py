@@ -1,19 +1,18 @@
-"""GitHub starred: the repos one GitHub user starred, newest star first (``starred_at``).
+"""GitHub starred: the repos your GitHub account starred, newest star first (``starred_at``).
 
 Named searches and sensors use it. The digest's own GitHub-stars puller is the one that pulls stars
 into the digest (OmniSeek's shadow run beside it was withdrawn on 2026-10-20).
 
-Endpoint: ``GET /users/<user>/starred?per_page=100&sort=created&direction=desc`` with
-``Accept: application/vnd.github.star+json``, so each row is ``{starred_at, repo}``. Egress goes
-through the shared ``_github`` client (OmniSeek's GitHub token, pacing, 429 breaker), the way every
-GitHub-backed source does.
+Endpoint: ``GET /user/starred?per_page=100&sort=created&direction=desc``, the stars of the account the
+GitHub key belongs to, with ``Accept: application/vnd.github.star+json``, so each row is
+``{starred_at, repo}``. ``$EYE_GITHUB_STARRED_USER`` names another account
+(``GET /users/<user>/starred``). Egress goes through the shared ``_github`` client (OmniSeek's GitHub
+token, pacing, 429 breaker), the way every GitHub-backed source does.
 
 Increment by ``starred_at``: a run lists the stars of the last 30 days (at most 3 pages) and the
 sensor's (source, source_id) baseline decides which are new. No watermark is kept here on purpose:
-a named drill would advance it and the sensor would then miss what the drill saw.
-
-The user is the digest puller's (``Battam1111``, its ``config.example.json``); ``$EYE_GITHUB_STARRED_USER``
-overrides it. source_id is the repo full name (the comparison's primary key).
+a named drill would advance it and the sensor would then miss what the drill saw. source_id is the
+repo full name (the comparison's primary key).
 """
 
 from __future__ import annotations
@@ -24,13 +23,12 @@ import os
 from typing import Optional
 from urllib.parse import quote
 
-from omniseek.core import _github, diag
+from omniseek.core import _github, auth, diag
 from omniseek.core.normalize import Document, jsonsafe, keyword_score_filter, mk_signal, to_utc
 from omniseek.core.sources.api._base import BaseAPIAdapter
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_USER = "Battam1111"
 ENV_USER = "EYE_GITHUB_STARRED_USER"
 PER_PAGE = 100
 MAX_PAGES = 3
@@ -39,9 +37,14 @@ TIMEOUT = 20
 STAR_ACCEPT = "application/vnd.github.star+json"
 _WILDCARD = {"", "*", "all"}
 
+auth.register_template("github", {
+    "token": "", "_help": "Code search, your own stars, and higher limits. A personal access token that needs no "
+                          "permission: https://github.com/settings/tokens"})
+
 
 def starred_user() -> str:
-    return os.environ.get(ENV_USER, "").strip() or DEFAULT_USER
+    """The account named in the environment, or "" for the one the key belongs to."""
+    return os.environ.get(ENV_USER, "").strip()
 
 
 def _now() -> _dt.datetime:
@@ -51,10 +54,11 @@ def _now() -> _dt.datetime:
 class GitHubStarredAdapter(BaseAPIAdapter):
     name = "github_starred"
     description = (
-        "GitHub starred: the repos one GitHub user starred in the last 30 days, newest star first "
-        "(repo, description, language, stars, starred_at). Personal feed for a digest shadow run."
+        "GitHub starred: the repos your own GitHub account starred in the last 30 days, newest star first "
+        "(repo, description, language, stars, starred_at)."
     )
     needs_credentials = True
+    key_file = "github"
     kind = "stream"
     domains = ["bookmarks", "code"]
     regions: list = []
@@ -79,14 +83,14 @@ class GitHubStarredAdapter(BaseAPIAdapter):
         rows: list = []
         for page in range(1, MAX_PAGES + 1):
             data = _github.get_json(
-                f"/users/{quote(user, safe='')}/starred",
+                f"/users/{quote(user, safe='')}/starred" if user else "/user/starred",
                 params={"per_page": PER_PAGE, "sort": "created", "direction": "desc", "page": page},
                 headers={"Accept": STAR_ACCEPT},
                 timeout=TIMEOUT,
             )
             if not isinstance(data, list):
                 if page == 1:
-                    raise RuntimeError(f"github_starred: listing the stars of {user} failed")
+                    raise RuntimeError(f"github_starred: listing the stars of {user or 'the account'} failed")
                 diag.note("github_starred.list", body=f"page {page} failed; kept the {len(rows)} stars before it")
                 break
             older = False
@@ -132,7 +136,6 @@ class GitHubStarredAdapter(BaseAPIAdapter):
             tags=tags,
             metadata={
                 "starred_at": row.get("starred_at"),
-                "starred_by": starred_user(),
                 "full_name": full_name,
                 "language": language,
                 "topics": topics,

@@ -300,6 +300,9 @@ def _usd(v) -> str:
     return f"USD {round(v):,}" if isinstance(v, (int, float)) else "?"
 
 
+_DEFAULTED = " (the query names no place, so the US)"
+
+
 async def _amcp_call(tool: str, arguments: dict) -> Optional[dict]:
     """One call on levels.fyi's official MCP server; None on failure, noted with its reason."""
     from omniseek.core.sources.api.levels_fyi_jobs_source import ENDPOINT, _acall   # that module imports this one
@@ -321,14 +324,15 @@ async def _amcp_role(cat: str, sub: Optional[str], loc: str, url: str, defaulted
             diag.note("levels_fyi.mcp", url=url, body=f"the official MCP has too few submissions for {cat} in {loc}")
         return []
     role_disp, loc_disp = cat.replace("-", " ").title(), loc.replace("-", " ").title()
-    lines = [f"{role_disp} @ {loc_disp}{'（查询未指定地点，按美国）' if defaulted else ''}",
-             f"中位总包（{res.get('window') or 'the last 12 months'}，全部级别合在一起）: {_usd(med)} / 年"]
+    lines = [f"{role_disp} @ {loc_disp}{_DEFAULTED if defaulted else ''}",
+             f"median total compensation ({res.get('window') or 'the last 12 months'}, all levels together): "
+             f"{_usd(med)} a year"]
     if sub:
-        lines.append(f"官方接口只到职位族，这个数不单是 {sub.replace('-', ' ').title()}")
-    lines.append("网页被 levels.fyi 的防护拦着，本币与区间这一次没取到")
+        lines.append(f"the official interface stops at the job family: this is not {sub.replace('-', ' ').title()} alone")
+    lines.append("levels.fyi's guard kept the web page back, so no local currency and no range this time")
     return [Document(
         source="levels_fyi", source_id=f"{cat}/-/{loc}", url=url,
-        title=f"levels.fyi 薪酬 — {role_disp} @ {loc_disp}（USD，官方接口）",
+        title=f"levels.fyi pay (薪酬) — {role_disp} @ {loc_disp} (USD, official interface)",
         content="\n".join(lines), author="levels.fyi",
         signals=mk_signal("median_total_comp", med, kind="other", by="levels_fyi/mcp", unit="USD"),
         tags=["compensation", "salary", f"role:{cat}", f"country:{loc}"],
@@ -357,16 +361,16 @@ async def _amcp_company(slug: str, url: str, loc: str = "united-states",
     if not rows:
         return []
     fam, loc_disp, name = family.replace("-", " ").title(), loc.replace("-", " ").title(), slug.replace("-", " ").title()
-    lines = [f"{name} 各级别总包（{fam} @ {loc_disp}，USD / 年）:"]
+    lines = [f"{name}, total compensation by level ({fam} @ {loc_disp}, USD a year):"]
     for x in rows:
-        alias = f"（{x['secondaryLevelName']}）" if x.get("secondaryLevelName") else ""
-        lines.append(f"  - {x['level']}{alias}: 中位 {_usd(x.get('medianTotalCompensation'))}, "
+        alias = f" ({x['secondaryLevelName']})" if x.get("secondaryLevelName") else ""
+        lines.append(f"  - {x['level']}{alias}: median {_usd(x.get('medianTotalCompensation'))}, "
                      f"p10 {_usd(x.get('p10TotalCompensation'))}, p90 {_usd(x.get('p90TotalCompensation'))}; "
-                     f"平均 base {_usd(x.get('averageBaseSalary'))}, 股票 {_usd(x.get('averageStockPerYear'))}, "
-                     f"奖金 {_usd(x.get('averageBonus'))}")
+                     f"average base {_usd(x.get('averageBaseSalary'))}, stock {_usd(x.get('averageStockPerYear'))}, "
+                     f"bonus {_usd(x.get('averageBonus'))}")
     return [Document(
         source="levels_fyi", source_id=f"{slug}/{family}/{loc}", url=url,
-        title=f"levels.fyi 薪酬 — {name} {fam} @ {loc_disp}（USD，官方接口）",
+        title=f"levels.fyi pay (薪酬) — {name} {fam} @ {loc_disp} (USD, official interface)",
         content="\n".join(lines), author="levels.fyi",
         tags=["compensation", "salary", f"company:{slug}", f"country:{loc}"],
         metadata={"kind": "company", "via": "mcp", "company": name, "slug": slug, "category": family,
@@ -409,8 +413,8 @@ def _build_doc(slug: str, url: str, pp: dict) -> Optional[Document]:
             f"({d.get('location')})" if d.get("location") else "") if x).strip()
 
     lines: list[str] = []
-    meta_bits = [b for b in (f"{co.get('year_founded')}创立" if co.get("year_founded") else "",
-                             f"{co.get('emp_count')}人" if co.get("emp_count") else "") if b]
+    meta_bits = [b for b in (f"founded {co.get('year_founded')}" if co.get("year_founded") else "",
+                             f"{co.get('emp_count')} people" if co.get("emp_count") else "") if b]
     if meta_bits:
         lines.append(" · ".join(meta_bits))
     med = pp.get("medianAcrossAllJobFamilies")
@@ -419,15 +423,15 @@ def _build_doc(slug: str, url: str, pp: dict) -> Optional[Document]:
     # medianAcrossAllJobFamilies was an object {totalCompensation: ...}; since 2026-11 it is a bare number
     med_tc = med.get("totalCompensation") if isinstance(med, dict) else med
     if med_tc and not isinstance(med_tc, (dict, list)):
-        lines.append(f"中位总包(全职位族): {_money(med_tc)}")
+        lines.append(f"median total compensation, all job families: {_money(med_tc)}")
     if isinstance(hi, dict):
-        lines.append(f"最高: {_tc(hi)}")
+        lines.append(f"highest: {_tc(hi)}")
     if isinstance(lo, dict):
-        lines.append(f"最低: {_tc(lo)}")
+        lines.append(f"lowest: {_tc(lo)}")
 
     msd = pp.get("modalSalariesData") or []
     if isinstance(msd, list) and msd:
-        lines.append("\n各职位薪资:")
+        lines.append("\nBy job:")
         for it in msd[:40]:
             if isinstance(it, dict) and it.get("label"):
                 lines.append(f"  - {it.get('label')}: {it.get('value', '')}")
@@ -449,7 +453,7 @@ def _build_doc(slug: str, url: str, pp: dict) -> Optional[Document]:
             if levs.strip():
                 fam_lines.append(f"  - {fam.get('name', '')}: {levs}")
     if fam_lines:
-        lines.append("\n各职位族级别明细:")
+        lines.append("\nBy job family and level:")
         lines.extend(fam_lines)
 
     content = "\n".join(lines).strip()
@@ -459,7 +463,7 @@ def _build_doc(slug: str, url: str, pp: dict) -> Optional[Document]:
         source="levels_fyi",
         source_id=slug,
         url=url,
-        title=f"levels.fyi 薪酬 — {name}（{cur}, US 基准）",
+        title=f"levels.fyi pay (薪酬) — {name} ({cur}, US figures)",
         content=content,
         author="levels.fyi",
         tags=["compensation", "salary", f"company:{slug}"],
@@ -529,25 +533,25 @@ def _page_doc(url: str, html: str) -> Optional[Document]:
                 pct, n = src, src.get("count")
                 break
     if pct:
-        for label, key in (("总包", ("totalCompensation", "tc")), ("base", ("baseSalary", "base_salary")),
-                           ("股票", ("stockGrant", "stock_grant")), ("奖金", ("bonus",))):
+        for label, key in (("total compensation", ("totalCompensation", "tc")), ("base", ("baseSalary", "base_salary")),
+                           ("stock", ("stockGrant", "stock_grant")), ("bonus", ("bonus",))):
             d = next((pct[k] for k in key if isinstance(pct.get(k), dict)), None)
             if d:
                 cells = ", ".join(f"{q} {money(d[q])}" for q in ("p10", "p25", "p50", "p75", "p90") if d.get(q) is not None)
-                lines.append(f"{label}分位（年，{cur}{f'，n={n}' if n is not None else ''}）: {cells}")
+                lines.append(f"{label}, percentiles ({cur} a year{f', n={n}' if n is not None else ''}): {cells}")
     avgs = [a for a in (pp.get("averages") or []) if isinstance(a, dict) and a.get("level")]
     if avgs:
-        lines.append(f"\n各级别平均（年，{cur}）:")
+        lines.append(f"\nAverages by level ({cur} a year):")
         for a in avgs[:20]:
-            lines.append(f"  - {a.get('level')}: 总包 {money(a.get('total'))}（base {money(a.get('base'))}, "
-                         f"股票 {money(a.get('stock'))}, 奖金 {money(a.get('bonus'))}; n={a.get('count', '?')}）")
+            lines.append(f"  - {a.get('level')}: total {money(a.get('total'))} (base {money(a.get('base'))}, "
+                         f"stock {money(a.get('stock'))}, bonus {money(a.get('bonus'))}; n={a.get('count', '?')})")
     tops = [t for t in (pp.get("topPayingCompanies") or []) if isinstance(t, dict) and t.get("name")]
     if tops:
-        lines.append("\n薪酬最高的公司（年总包）: " + ", ".join(f"{t['name']} {money(t.get('totalCompensation'))}"
-                                                     for t in tops[:10]))
+        lines.append("\nTop-paying companies (total compensation a year): " + ", ".join(
+            f"{t['name']} {money(t.get('totalCompensation'))}" for t in tops[:10]))
     qa = _faq(pp)
     if qa:
-        lines.append("\n常见问题（页面原文）:")
+        lines.append("\nFAQ, in the page's own words:")
         lines.extend(f"  Q: {q}\n  A: {a}" for q, a in qa[:8] if q and a)
     if not (pct or avgs or tops or qa):
         return None
@@ -599,14 +603,14 @@ class LevelsFyiAdapter(SourceBase):
         role_disp = (sub or cat).replace("-", " ").title()
         loc_disp = loc_name or loc.replace("-", " ").title()
         if defaulted:  # the query named no place: say the page is the US one, not "the" answer
-            loc_disp += "（查询未指定地点，按美国）"
+            loc_disp += _DEFAULTED
         cur = comp.get("currency") or ""
         bits = [f"{role_disp} @ {loc_disp}", desc]
         struct = []
         if comp.get("median"):
-            struct.append(f"中位: {comp['median']}")
+            struct.append(f"median: {comp['median']}")
         if comp.get("low") and comp.get("high"):
-            struct.append(f"区间: {comp['low']} – {comp['high']}")
+            struct.append(f"range: {comp['low']} – {comp['high']}")
         if struct:
             bits.append(" · ".join(struct))
         med_n = _num(comp.get("median") or comp.get("low") or "")
@@ -616,7 +620,7 @@ class LevelsFyiAdapter(SourceBase):
             source="levels_fyi",
             source_id=f"{cat}/{sub or '-'}/{loc}",
             url=url,
-            title=f"levels.fyi 薪酬 — {role_disp} @ {loc_disp}（{cur or '本币'}）",
+            title=f"levels.fyi pay (薪酬) — {role_disp} @ {loc_disp} ({cur or 'local currency'})",
             content="\n".join(b for b in bits if b).strip(),
             author="levels.fyi",
             signals=sig,

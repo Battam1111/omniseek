@@ -27,10 +27,13 @@ DESIGN: OmniSeek's bulk-file pattern (cordis_eu_source.py), with a local index o
     link, title, outlet and date, and the article is read at its own URL.
   * An archive member whose name is absolute, contains ``..``, or that is a link (or any non-regular
     file) is skipped and logged, and its name is kept in the snapshot's meta.json.
-  * Layout under ``<state>/aiid/``: ``snap-<stamp>/`` (index.json + meta.json), ``current`` (a symlink
-    to the one in use, swapped atomically), ``check.json`` (the last weekly check). After a successful
-    switch the older ``snap-*`` directories are removed, so one snapshot is kept. The downloaded
-    archive is removed by ``refresh`` whether the build succeeded or not.
+  * Layout under ``<state>/aiid/``: ``snap-<stamp>/`` (index.json + meta.json; the newest one is in use, and
+    a build gets that name only when it is whole), ``check.json`` (the last check), ``asked`` (when a search
+    last started a build). After a successful switch the older ``snap-*`` directories are removed, so one
+    snapshot is kept. The downloaded archive is removed by ``refresh`` whether the build succeeded or not.
+  * Where no weekly job runs (a server that an app starts for itself), the first search that names this
+    source starts the build in a process of its own and says so; one that finds a stale snapshot answers
+    from it and starts the next.
   * ``health_check`` reports the snapshot date in use and calls the source stale when that snapshot is
     more than ``STALE_AFTER_DAYS`` old (provisional 14: one snapshot a week, so two missed ones; the
     page's history since 2025-01 has no gap over 8 days. Recalibrate after 2026-10-27 from check.json).
@@ -50,6 +53,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import threading
@@ -76,6 +80,9 @@ CC_BY_SA_URL = "https://creativecommons.org/licenses/by-sa/4.0/"
 # whole history (284 snapshots, 2021-03 to 2026-10) has gaps over 14 days only before 2025-01.
 # Recalibrate after 2026-10-27 against the intervals check.json records.
 STALE_AFTER_DAYS = 14
+# A build that a search started is taken to be running for as long as the weekly job may run (jobs.py,
+# aiid-snapshot budget_s).
+BUILD_S = 1500
 
 # The tables this source reads (file names inside the archive) and the ones it must never read.
 WANTED = ("incidents.csv", "reports.csv")
@@ -326,7 +333,9 @@ def read_archive(path: Path) -> dict:
     excluded: [name], members: n}. Raises when the bzip2/tar stream is damaged or a wanted table is
     missing, so a partial archive is never used."""
     old_limit = csv.field_size_limit()
-    csv.field_size_limit(sys.maxsize)   # report article bodies can exceed the 128 KiB default
+    # Report article bodies can exceed the 128 KiB default. The largest a C long holds everywhere: on Windows
+    # it has 32 bits, and sys.maxsize raises OverflowError there.
+    csv.field_size_limit(2**31 - 1)
     incidents: list[dict] = []
     reports: dict[str, dict] = {}
     found: dict[str, str] = {}
@@ -412,12 +421,28 @@ def build_records(parsed: dict) -> list[dict]:
 
 # ── the weekly refresh (the job) ──────────────────────────────────────────────────────────────────
 
+def in_use(root: Optional[Path] = None) -> Optional[Path]:
+    """The directory of the newest whole snapshot (its name says that it is whole, see the layout above)."""
+    whole = [p for p in (root or data_root()).glob("snap-*") if re.fullmatch(r"snap-\d+", p.name)]
+    return max(whole, key=lambda p: p.name, default=None)
+
+
 def current_meta(root: Optional[Path] = None) -> Optional[dict]:
-    p = (root or data_root()) / "current" / "meta.json"
+    cur = in_use(root)
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        return json.loads((cur / "meta.json").read_text(encoding="utf-8")) if cur else None
     except (OSError, ValueError):
         return None
+
+
+def last_failure(root: Path) -> str:
+    """What the last check says of itself when it failed, else ""."""
+    try:
+        last = json.loads((root / "check.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return (f"; the last check ({last.get('checked_at', '?')[:10]}) failed: {last.get('error', '')[:120]}"
+            if last.get("outcome") == "failed" else "")
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -498,10 +523,7 @@ def refresh(root: Optional[Path] = None, *, get_page: Callable[[str], str] = _ge
         if final.exists():
             _remove_own(final)
         os.replace(building, final)
-        link_tmp = root / f"current.tmp-{os.getpid()}"
-        _remove_own(link_tmp)
-        os.symlink(final.name, link_tmp)
-        os.replace(link_tmp, root / "current")
+        _remove_own(root / "current")   # a link that versions before 2026-12-24 kept (Windows makes none)
         for old in root.glob("snap-*"):
             if old.name != final.name:
                 _remove_own(old)
@@ -571,8 +593,8 @@ class AIIncidentsAdapter(SourceBase):
     modes = ["STRUCTURE"]
     cache_ttl = 0   # a local index: nothing to cache
     coverage = {"since": "1983", "until": None, "gaps": [],
-                "note": "every incident in the newest weekly AIID snapshot (refreshed by OmniSeek job "
-                        "aiid-snapshot); search is over title, description and the named parties"}
+                "note": "every incident in the newest weekly AIID snapshot, read from an index on this "
+                        "computer; search is over title, description and the named parties"}
     license = (f"CC BY-SA 4.0 ({CC_BY_SA_URL}): AI Incident Database snapshot, "
                f"https://incidentdatabase.ai (terms {TERMS_URL}); submissions and report article "
                f"texts are excluded and not kept")
@@ -590,22 +612,26 @@ class AIIncidentsAdapter(SourceBase):
         self._loaded_for: Optional[tuple] = None
         self._docs: list[Document] = []
 
-    def _dir(self) -> Path:
-        return (self._root or data_root()) / "current"
+    @property
+    def explicit_only(self) -> str:
+        """Out of the broad sweep while there is no index: every search would only name it as failed."""
+        return "" if current_meta(self._root) else ("its index is not on this computer yet: naming the source "
+                                                    "builds it (a download of about 170 MB)")
 
     def _load(self) -> list[Document]:
-        cur = self._dir()
+        cur = in_use(self._root)
         try:
-            real = cur.resolve(strict=True)
-            key = (str(real), (real / "index.json").stat().st_mtime_ns)
+            key = (str(cur), (cur / "index.json").stat().st_mtime_ns) if cur else None
         except OSError:
+            key = None
+        if key is None:
             return []
         with self._lock:
             if self._loaded_for == key:
                 return self._docs
             try:
-                records = json.loads((real / "index.json").read_text(encoding="utf-8"))
-                meta = json.loads((real / "meta.json").read_text(encoding="utf-8"))
+                records = json.loads((cur / "index.json").read_text(encoding="utf-8"))
+                meta = json.loads((cur / "meta.json").read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 logger.warning("ai_incidents: local index unreadable: %s", exc)
                 return []
@@ -613,12 +639,39 @@ class AIIncidentsAdapter(SourceBase):
             self._loaded_for = key
             return self._docs
 
+    def _build(self) -> str:
+        """Start a build in a process of its own, unless a search started one a moment ago, and say how it stands."""
+        def at(path: Path) -> float:
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        root = self._root or data_root()
+        asked = root / "asked"
+        since = time.time() - at(asked)
+        if since < BUILD_S and at(root / "check.json") > at(asked):
+            return (f"its index could not be built on this computer{last_failure(root)}; a search in "
+                    f"{(BUILD_S - since) / 60:.0f} min tries again")
+        if since >= BUILD_S and self._root is None and not where.not_live_reason():
+            root.mkdir(parents=True, exist_ok=True)
+            asked.touch()
+            subprocess.Popen(
+                [sys.executable, "-m", "omniseek.core.job_runner", __name__, "refresh"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=os.name != "nt", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            since = 0.0
+        return (f"its index is being built on this computer (about 170 MB to download, started {since / 60:.0f} "
+                "min ago): ask again in a few minutes")
+
     def search(self, query: str, limit: int = 10) -> list[Document]:
         docs = self._load()
         if not docs:
-            diag.note("ai_incidents.index", url=str(self._dir()),
-                      exc=RuntimeError("no local AIID index yet (eye job aiid-snapshot builds it)"))
+            diag.note("ai_incidents.no_answer", body=self._build())
             return []
+        made = to_utc(docs[0].metadata.get("snapshot_date"))
+        if made and (datetime.now(timezone.utc) - made).days > STALE_AFTER_DAYS:
+            self._build()   # this answer still comes from the snapshot that is here
         q = (query or "").strip()
         hits = docs if not q else keyword_score_filter(docs, q)
         return [d.model_copy(deep=True) for d in hits[:max(0, int(limit))]]
@@ -638,15 +691,9 @@ class AIIncidentsAdapter(SourceBase):
         one HEAD of the snapshot page (the path the weekly refresh depends on)."""
         root = self._root or data_root()
         meta = current_meta(root)
-        try:
-            last = json.loads((root / "check.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            last = {}
-        last_txt = ""
-        if last.get("outcome") == "failed":
-            last_txt = f"; last weekly check {last.get('checked_at', '?')[:10]} failed: {last.get('error', '')[:120]}"
+        last_txt = last_failure(root)
         if not meta or not self._load():
-            return False, "no local AIID snapshot index (OmniSeek job aiid-snapshot builds it)" + last_txt
+            return False, "no index on this computer yet: a search that names this source builds it" + last_txt
         try:
             snap_at = datetime.fromisoformat(meta["date"])
         except (KeyError, TypeError, ValueError):

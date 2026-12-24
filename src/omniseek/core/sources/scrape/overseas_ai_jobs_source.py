@@ -39,7 +39,7 @@ import anyio
 
 from omniseek.core import cache, diag, http, portal
 from omniseek.core._guard import GateBusy, bounded_async_slot
-from omniseek.core.normalize import Document, html_fragment_text, jsonsafe, keyword_score_filter
+from omniseek.core.normalize import Document, akeyword_score_filter, html_fragment_text, jsonsafe
 from omniseek.core.sources._base import SourceBase, aparse
 
 logger = logging.getLogger(__name__)
@@ -511,8 +511,9 @@ class OverseasAIJobsAdapter(SourceBase):
     async def asearch(self, query: str, limit: int = 10) -> list[Document]:
         """Native-async ``search`` (routes this source to the fetcher's native dispatch
         branch): the async ``_a_all_docs`` egress runs on the loop, then the SAME
-        ``keyword_score_filter`` (pure CPU) ranks + truncates, byte-identical to ``search``."""
-        return keyword_score_filter(await self._a_all_docs(), query)[:limit]
+        ``keyword_score_filter`` ranks + truncates (``akeyword_score_filter``: the scoring off the loop
+        when it is long), byte-identical to ``search``."""
+        return (await akeyword_score_filter(await self._a_all_docs(), query))[:limit]
 
     async def afetch_url(self, url: str) -> Optional[Document]:
         return None

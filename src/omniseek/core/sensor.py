@@ -324,8 +324,21 @@ def _sensor_window(sources: Optional[list[str]]) -> int:
         return 0
 
 
+class SensorUnanswered(RuntimeError):
+    """Not one source of a run answered: the run looked at nothing."""
+
+
+def _unanswered(meta: dict) -> list[str]:
+    """The sources a run asked when NOT ONE of them answered, else []. An empty answer is an answer; a source
+    that errored, timed out, failed its fetch or was held back by a gate before it gave anything is not."""
+    quiet = {*(meta.get("timed_out") or ()), *(meta.get("errored") or ()), *(meta.get("failed") or ()),
+             *(s for s, h in (meta.get("held") or {}).items() if not h.get("partial"))}
+    return sorted(quiet) if quiet and len(quiet) >= (meta.get("searched") or 0) else []
+
+
 async def arun_sensor(sensor: Sensor, store: SensorStore, limit: int = 50) -> dict:
-    """Execute one sensor: search -> diff baseline -> update. Returns a summary dict.
+    """Execute one sensor: search -> diff baseline -> update. Returns a summary dict; raises
+    ``SensorUnanswered`` when no source answered (the sensor is left as it was).
 
     Awaited on the service's loop: the ranked search directly, the store write on the IO lane. The
     omniseek_sensor tool body awaits it; the job scheduler's sensor tick (a thread) reaches it through
@@ -338,7 +351,7 @@ async def arun_sensor(sensor: Sensor, store: SensorStore, limit: int = 50) -> di
     # missed for good once it scrolls out of the source's lookback). Sources without it keep the old
     # call exactly.
     window = _sensor_window(sensor.sources)
-    with _guard.initiator("盯梢"):   # a gate refusal names who asked
+    with _guard.initiator("sensor"):   # a gate refusal names who asked
         if window:
             limit = max(limit, window)
             ranked, _meta = await fetcher.asearch_ranked(
@@ -353,6 +366,11 @@ async def arun_sensor(sensor: Sensor, store: SensorStore, limit: int = 50) -> di
                 "new_titles": [], "notify_new_count": 0, "notify_titles": [], "gone_count": 0,
                 "gone_titles": [], "baseline_size": len(sensor.baseline), "run_at": sensor.last_run_at,
                 "omniseek_busy": _meta["omniseek_busy"]}
+    silent = _unanswered(_meta or {})
+    if silent:
+        # "0 new" would read as "nothing happened" and close the week. Nothing is written instead: last_run_at
+        # stays, the next tick asks again, and an outage that lasts shows as an overdue sensor.
+        raise SensorUnanswered(f"no source answered ({', '.join(silent)[:200]})")
     current_keys = set()
     for doc in ranked:
         current_keys.add((doc.source, doc.source_id))
@@ -394,6 +412,7 @@ async def arun_sensor(sensor: Sensor, store: SensorStore, limit: int = 50) -> di
     # keys that have scrolled out of the result window tail off past the cap (a monotonic
     # baseline_set | current_keys union would grow forever).
     cap = max(limit * 10, 200)  # ~10 result windows of headroom before a still-visible key could fall out
+    first_run = not sensor.total_runs and not sensor.baseline
     _ordered = list(current_keys) + [tuple(b) for b in sensor.baseline if tuple(b) not in current_keys]
     sensor.baseline = [list(k) for k in _ordered[:cap]]
     sensor.last_run_at = _now_iso
@@ -411,6 +430,10 @@ async def arun_sensor(sensor: Sensor, store: SensorStore, limit: int = 50) -> di
         "query": sensor.query,
         "total_results": len(ranked),
         "new_count": len(new_keys),
+        **({"note": "first run: these were there already; the next run tells only what came after them"}
+           if first_run and new_docs else {}),
+        # every one of them: they are in the baseline now, so no later run tells them again
+        "new": [{"title": d.title, "url": d.url, "source": d.source} for d in new_docs],
         "new_titles": [d.title for d in new_docs[:5]],
         "notify_new_count": len(notify_docs),
         "notify_titles": [d.title for d in notify_docs[:5]],
@@ -628,18 +651,22 @@ def table_sensor_schedules(path=None) -> tuple[dict, list[str]]:
     return schedules, problems
 
 
-def table_row_hint(sensor: "Sensor") -> Optional[str]:
-    """What omniseek_sensor create tells the caller in table mode: the definition exists, but only a
-    table row (and a release of the table) makes it run. Names the cells that row needs. None when
-    there is no table: the sensor then runs on its own schedule and there is nothing to add."""
+def schedule_note(sensor: "Sensor") -> Optional[str]:
+    """What omniseek_sensor create tells the caller when the sensor will not run by itself. In table mode the
+    definition exists, but only a table row (and a release of the table) makes it run: names the cells
+    that row needs. Without a table and without a scheduler (a server an app starts over stdio): only
+    action="run" runs it. None when a scheduler runs it on its own schedule."""
     if sensor_table_path() is None:
-        return None
+        from omniseek.core import jobs  # noqa: PLC0415 -- jobs reaches back into sensor when it registers rows
+        return None if jobs.scheduler_alive() else (
+            "Nothing runs it by itself here: this server lives only while the app that started it is open. Run it "
+            "once now with action=\"run\" to set what already exists, and again whenever the user asks what is new.")
     num = sensor.id[len("sensor_"):] if sensor.id.startswith("sensor_") else sensor.id
     try:
         svc = _services()
         owner = svc.omniseek_owner(svc.omniseek_rows(sensor_table_path()))
     except Exception as exc:  # noqa: BLE001 -- the hint must not fail the create; the tick reports a bad table
-        log.debug("table_row_hint: cannot read 归谁 of OmniSeek's rows (%s)", exc)
+        log.debug("schedule_note: cannot read 归谁 of OmniSeek's rows (%s)", exc)
         owner = ""
     owner = owner or "照表上眼的其他行"
     return (f"已建定义，但还不会自动跑：要在常驻任务表 SERVICES.tsv 加一行（名字 服务/eye-sensor-{num}，"
@@ -798,8 +825,8 @@ def scheduler_tick_for_sensors(table_path=None) -> dict:
 
 
 # ── Bark push (ported from the deleted runner's _notify; the impl moved to notify.py in phase 9) ────
-# The runner pushed via scripts/_sentinel_common (urllib); in-process we use OmniSeek's EXISTING httpx
-# dependency and read the credential file the auth.py way (fail-open to no-op when absent). phase 9 lifted
+# In-process we use OmniSeek's EXISTING httpx dependency and read the
+# credential file the auth.py way (fail-open to no-op when absent). phase 9 lifted
 # that impl into omniseek.core.notify so the generalized job registry shares ONE push primitive; this
 # thin alias keeps the call sites (_bark_new_results) unchanged and the same fail-open contract +
 # GROUP "OmniSeek" (spelled so the omniseek sync's OmniSeek->OmniSeek rename lands on both sides).

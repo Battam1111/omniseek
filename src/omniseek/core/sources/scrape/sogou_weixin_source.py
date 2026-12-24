@@ -157,12 +157,12 @@ def _block_reason(final_url: str, html: str) -> Optional[str]:
     u = final_url or ""
     if "/captcha" in u or "/antispider" in u or any(
             k in html for k in ("此验证码用于确认", "请输入验证码", "异常访问请求")):
-        return "Sogou asked to verify (captcha, 要人机校验)"
+        return "Sogou asked to verify (captcha)"
     m = _RATE_LIMIT_RE.search(html)
     if m or "LoginRequiredPlaceholder" in html or "请登录后继续查看内容" in html:
         code = m.group(0) if m else "429_outer"
         return (f"Sogou rate-limited this exit and withheld the results ({code}, the page says "
-                f"「{_RATE_LIMIT_TITLES[code]}」; 要人机校验或登录)")
+                f"「{_RATE_LIMIT_TITLES[code]}」; it wants a captcha or a login)")
     return None
 
 
@@ -239,7 +239,8 @@ class SogouWeixinAdapter(BaseScrapeAdapter):
         "results, a web search of mp.weixin.qq.com answers instead (metadata.via = web_search: older, "
         "thinner, no 公众号 name)."
     )
-    explicit_only = "anti-bot HTML scrape (Sogou Weixin); 中文公众号; name it for Chinese topic search"
+    explicit_only = ("searches WeChat public accounts through Sogou, which turns quick callers away: name it when "
+                     "you want what Chinese public accounts wrote on a topic")
     kind = "lookup"
     domains = ["community", "news", "media"]
     regions = ["cn"]
@@ -289,7 +290,8 @@ class SogouWeixinAdapter(BaseScrapeAdapter):
         """The web-search backend's articles for the query (see FALLBACK above), else ``exc`` is raised."""
         from omniseek.core.sources.api import _search_backend as backend
         try:
-            hits = backend.search_web(f"site:mp.weixin.qq.com {query}", max(limit, 8))
+            with diag.second_try():
+                hits = backend.search_web(f"site:mp.weixin.qq.com {query}", max(limit, 8))
         except Exception as why:  # noqa: BLE001 -- the backend's own failure is not this source's answer
             logger.warning("sogou_weixin: web-search fallback failed too: %s", why)
             raise exc from None

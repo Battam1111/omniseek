@@ -39,7 +39,7 @@ class DataGovSgPassesAdapter(BaseAPIAdapter):
         "一手官方数据 (网搜给不出可解析的时间序列). 新加坡移民问题的决策语境: 准证构成 = decision-context. "
         "命名钻取 (omniseek_search 单源 raw)."
     )
-    explicit_only = "data.gov.sg 准证类型占比 (单数据集, 统计 lookup); 命名钻取 (omniseek_search 单源 raw)"
+    explicit_only = "one data.gov.sg dataset (non-residents by pass type); name it when that is the question"
     cache_ttl = 86400  # daily: an annual statistic
     rank_locally = True  # small dataset; filter by DataSeries name against the query
     url_host = "data.gov.sg"
@@ -72,8 +72,8 @@ class DataGovSgPassesAdapter(BaseAPIAdapter):
             source=self.name,
             source_id=f"datagovsg_npass:{series}",
             url=f"https://data.gov.sg/datasets/{_RID}/view",
-            title=f"新加坡非居民准证占比 · {series}",
-            content=f"{series} (占非居民人口百分比, 逐年): {body}" if body else "",
+            title=f"Singapore non-residents by pass type · {series}",
+            content=f"{series} (% of the non-resident population, by year): {body}" if body else "",
             tags=["singapore", "immigration", "stats"],
             metadata={"data_series": series, "by_year": years, "_id": raw.get("_id")},
         )

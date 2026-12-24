@@ -4,21 +4,21 @@ OmniSeek's requests set no proxy: they leave through the proxy app's TUN, and th
 foreign host to ONE airport node (where.PROXY_SELECTOR). The exit-node sweep (eye.exit_node) only picks
 among airport nodes and only runs after the six-hourly source check. So when the airport's line fails as
 a whole (12-03 15:50 to 17:41, its IEPL line down) OmniSeek's foreign sources have no route at all, while
-the second exit egress2 still works: the seventh member of its fallback group (state.json ``group``,
-egress2-auto) is a tunnel to the relay host that does not go through the airport.
+the second exit own_egress still works: the seventh member of its fallback group (state.json ``group``,
+own-egress-auto) is a tunnel to the relay host that does not go through the airport.
 
-When the airport is down. egress2's own health checks (every 60 s, through each member) decide which
+When the airport is down. own_egress's own health checks (every 60 s, through each member) decide which
 member its fallback group uses. Its ``now`` being the relay member (state.json ``relay_sg.name``) or the
 last-resort group (``last_group``) means none of the six airport groups before them answers: the
-airport is down. That reading comes from egress2's control socket (``control_sock``) and is kept for
-60 s, egress2's own check interval. A reading that cannot be made counts as "not down".
+airport is down. That reading comes from own_egress's control socket (``control_sock``) and is kept for
+60 s, own_egress's own check interval. A reading that cannot be made counts as "not down".
 
 What takes the backup route. Only the small requests (the inventory of 12-03, rows 1 to 5, 7, 8 and 10):
 the shared pool of eye.http, ``adirect`` and ``AsyncHopClient``, the modules' own pooled clients
 (_github, _openalex, core, bluesky), safeurl.safe_fetch, and the libcurl tier (get_impersonated, the
 transport fallback of the shared helpers, eye.curl). A request among them that fails on the default
 route before anything was sent (no connection, TLS failed, or the connect timed out) while the airport
-is down is sent once more through egress2's mixed port (state.json ``mixed``). A host that once got an
+is down is sent once more through own_egress's mixed port (state.json ``mixed``). A host that once got an
 answer that way goes straight there for as long as the airport stays down; the first reading that says
 it is back forgets them all. Nothing else changes: the SSRF guard of the shared pool wraps this layer (the
 proxied attempt is checked like the first one), and a request pinned to a real public IP (the guard's
@@ -44,7 +44,7 @@ libcurl: decoded), HTTP status, whether it worked (an answer below 400). The tun
 counted on relay's side (its monthly quota file).
 
 The standby drill (``drill``, after exit_node.standby_drill's own walk, every source-health run while the
-airport is up): the judgment with the airport taken as down for that one call must choose egress2's
+airport is up): the judgment with the airport taken as down for that one call must choose own_egress's
 mixed port; one GET through the relay member's own port must answer; the judgment without the
 assumption must say the airport is back. It changes nothing kept here. The result goes into
 <state>/exit-node-standby.json (``backup_route``) for the scheduled standby check.
@@ -68,17 +68,18 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from omniseek import where
+from omniseek.core import egress_proxy
 
 logger = logging.getLogger(__name__)
 
 EXCLUDED = "机场全断，这条路不走备用"
-TTL_S = 60.0            # egress2's health-check interval: a fresher reading would not say more
+TTL_S = 60.0            # own_egress's health-check interval: a fresher reading would not say more
 _CTL_TIMEOUT_S = 2.0    # a local socket: anything slower counts as "cannot read", i.e. not down
 LEDGER = "backup-route.jsonl"
 _LEDGER_MAX_BYTES = 4 * 1024 * 1024   # then it becomes backup-route.jsonl.1 (one old file kept)
 
 _lock = threading.Lock()
-_reading: Optional[tuple] = None      # (monotonic when read, down, mixed proxy URL or None, egress2 now)
+_reading: Optional[tuple] = None      # (monotonic when read, down, mixed proxy URL or None, own_egress now)
 _hosts: set = set()                   # hosts that answered through the backup route while down
 _ledger_lock = threading.Lock()
 _source_var: contextvars.ContextVar = contextvars.ContextVar("omniseek_eye_backup_source", default=None)
@@ -86,26 +87,26 @@ _source_var: contextvars.ContextVar = contextvars.ContextVar("omniseek_eye_backu
 
 # ── is the airport down ────────────────────────────────────────────────────────────────────────────
 
-def _egress2_st() -> tuple:
-    """(egress2's state.json as a dict or None, why it could not be read)."""
-    path = where.egress2_state()
+def _own_egress_st() -> tuple:
+    """(own_egress's state.json as a dict or None, why it could not be read)."""
+    path = where.own_egress_state()
     try:
         st = json.loads(path.read_text(encoding="utf-8")) if path else None
     except (OSError, ValueError) as exc:
         return None, f"state.json: {type(exc).__name__}"
-    return (st, "") if st else (None, "no egress2")
+    return (st, "") if st else (None, "no own_egress")
 
 
 def _fallbacks(st: dict) -> set:
-    """egress2-auto's members that mean "the airport is down": the relay exit and the last resort."""
+    """own-egress-auto's members that mean "the airport is down": the relay exit and the last resort."""
     return {n for n in ((st.get("relay_sg") or {}).get("name"), st.get("last_group")) if n}
 
 
-def _read_egress2(assume_down: bool = False) -> tuple:
-    """(down, proxy URL, egress2's ``now`` or why it could not be read), read now. ``assume_down`` takes
+def _read_own_egress(assume_down: bool = False) -> tuple:
+    """(down, proxy URL, own_egress's ``now`` or why it could not be read), read now. ``assume_down`` takes
     the airport as down for this one call whatever ``now`` says (the standby drill, ``drill``); the reading
     itself is made as always and nothing is kept. Every other caller leaves it off."""
-    st, why = _egress2_st()
+    st, why = _own_egress_st()
     if not st:
         return False, None, why
     sock, group, mixed = st.get("control_sock"), st.get("group"), st.get("mixed")
@@ -113,7 +114,7 @@ def _read_egress2(assume_down: bool = False) -> tuple:
     if not (sock and group and mixed and fallbacks):
         return False, None, "state.json lacks control_sock, group, mixed, relay_sg or last_group"
     try:
-        with httpx.Client(transport=httpx.HTTPTransport(uds=sock), base_url="http://egress2",
+        with httpx.Client(transport=httpx.HTTPTransport(uds=sock), base_url="http://own-egress",
                           timeout=_CTL_TIMEOUT_S, trust_env=False) as c:
             r = c.get("/proxies/" + quote(group, safe=""))
             r.raise_for_status()
@@ -133,10 +134,10 @@ def _current() -> tuple:
         r = _reading
         if r is not None and time.monotonic() - r[0] < TTL_S:
             return r[1:]
-        down_, proxy, now = _read_egress2()
+        down_, proxy, now = _read_own_egress()
         was_down = bool(r and r[1])
         if down_ != was_down:
-            logger.warning("backup_route: airport %s (egress2 %s)", "down" if down_ else "back", now)
+            logger.warning("backup_route: airport %s (own_egress %s)", "down" if down_ else "back", now)
         if not down_:
             _hosts.clear()
         _reading = (time.monotonic(), down_, proxy if down_ else None, now)
@@ -149,7 +150,7 @@ def _fresh() -> bool:
 
 
 def down() -> bool:
-    """Whether the airport is down (egress2 fell to its relay or last-resort member). Blocks on the
+    """Whether the airport is down (own_egress fell to its relay or last-resort member). Blocks on the
     control socket at most once per TTL_S; on the event loop use ``adown``."""
     return bool(_current()[0])
 
@@ -167,9 +168,9 @@ async def adown() -> bool:
 
 
 def reading() -> dict:
-    """The kept reading, for a report: {down, proxy, egress2_now, age_s} (reads one if none is kept)."""
+    """The kept reading, for a report: {down, proxy, own_egress_now, age_s} (reads one if none is kept)."""
     down_, proxy, now = _current()
-    return {"down": down_, "proxy": proxy, "egress2_now": now,
+    return {"down": down_, "proxy": proxy, "own_egress_now": now,
             "age_s": round(time.monotonic() - _reading[0], 1) if _reading else None}
 
 
@@ -204,21 +205,25 @@ def _fake_ip(host: str) -> Optional[bool]:
     return any(ip in net for net in _netguard._ALLOW_NETS)
 
 
-def _by_name(request: httpx.Request) -> Optional[str]:
-    """The host a request goes to by name, or None when it may not take the backup route (a real IP
-    pin, an IP literal, not http(s)). A fake-ip pin (safeurl.safe_fetch pins every hop) names its host
-    in ``sni_hostname`` or the Host header."""
-    if request.url.scheme not in ("http", "https"):
-        return None
+def _named(request: httpx.Request) -> str:
+    """The host a request is for. A pinned request (safeurl pins every direct hop) carries the checked
+    address in its URL and the name in ``sni_hostname`` or the Host header; the URL's own host when it
+    names nothing else."""
     host = request.url.host
-    kind = _fake_ip(host)
-    if kind is None:
+    if _fake_ip(host) is None:
         return host.lower()
-    if not kind:
-        return None
     named = request.extensions.get("sni_hostname") or request.headers.get("host", "")
     named = named.rsplit(":", 1)[0] if named.count(":") == 1 else named
-    return named.lower() if named and _fake_ip(named) is None else None
+    return named.lower() if named and _fake_ip(named) is None else host
+
+
+def _by_name(request: httpx.Request) -> Optional[str]:
+    """The host a request goes to by name, or None when it may not take the backup route (a real IP
+    pin, an IP literal, not http(s))."""
+    if request.url.scheme not in ("http", "https") or _fake_ip(request.url.host) is False:
+        return None
+    name = _named(request)
+    return name if _fake_ip(name) is None else None
 
 
 def _remembered(host: Optional[str]) -> bool:
@@ -281,12 +286,47 @@ def _record(host: str, via: str, *, ok: bool, nbytes: int = 0, status: Optional[
 
 # ── httpx ──────────────────────────────────────────────────────────────────────────────────────────
 
-_proxied: dict = {}   # (proxy URL, one-connection) -> the shared proxied transport
+_proxied: dict = {}   # (proxy URL, one-connection, the main route) -> the shared proxied transport
 _proxied_lock = threading.Lock()
 
 
-def _proxied_transport(proxy: str, one_connection: bool) -> httpx.AsyncHTTPTransport:
-    key = (proxy, one_connection)
+def _release_failed_tunnels(t: httpx.AsyncHTTPTransport) -> httpx.AsyncHTTPTransport:
+    """Close a tunnel whose handshake with the site failed, so that its place in the pool comes back.
+
+    httpcore (1.0.9, the newest when this was written; encode/httpcore discussion 921) leaves such a
+    connection in state ACTIVE, neither closed nor idle, and the pool never drops it. Every site that fails
+    its TLS handshake or times out in it then holds one of the 64 places for good: on 12-09 and 12-14, with
+    the airport down, the first half hour's failures filled the pool and every later request ended in
+    PoolTimeout (12-14: 337 of them until 17:47, five hours, not one answer). To drop this once httpcore
+    closes the connection itself: AsyncTunnelHTTPConnection.handle_async_request, around start_tls."""
+    pool = t._pool
+    make = pool.create_connection
+
+    def create(origin: Any) -> Any:
+        conn = make(origin)
+        send = conn.handle_async_request
+
+        async def handle(request: Any) -> Any:
+            try:
+                return await send(request)
+            except BaseException:   # a cancelled handshake leaves it behind the same way
+                if not getattr(conn, "_connected", True):   # plain http goes without a tunnel: no such attribute
+                    import anyio
+                    with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                        await conn.aclose()
+                raise
+
+        conn.handle_async_request = handle
+        return conn
+
+    pool.create_connection = create
+    return t
+
+
+def _proxied_transport(proxy: str, one_connection: bool, main: bool = False) -> httpx.AsyncHTTPTransport:
+    """``main``: every request leaves this way (this computer's own proxy), so the pool is as large as the
+    shared pool of eye.http it stands in for."""
+    key = (proxy, one_connection, main)
     t = _proxied.get(key)
     if t is None:
         with _proxied_lock:
@@ -294,9 +334,11 @@ def _proxied_transport(proxy: str, one_connection: bool) -> httpx.AsyncHTTPTrans
             if t is None:
                 if one_connection:   # arXiv's "one connection at a time" holds on this route too
                     limits = httpx.Limits(max_connections=1, max_keepalive_connections=0, keepalive_expiry=0.0)
+                elif main:
+                    limits = httpx.Limits(max_keepalive_connections=64, max_connections=128, keepalive_expiry=30.0)
                 else:
                     limits = httpx.Limits(max_keepalive_connections=16, max_connections=64, keepalive_expiry=30.0)
-                t = _proxied[key] = httpx.AsyncHTTPTransport(proxy=proxy, limits=limits)
+                t = _proxied[key] = _release_failed_tunnels(httpx.AsyncHTTPTransport(proxy=proxy, limits=limits))
     return t
 
 
@@ -327,7 +369,8 @@ class _CountedStream(httpx.AsyncByteStream):
 
 
 class AsyncBackupTransport(httpx.AsyncBaseTransport):
-    """The default-route transport ``wrapped``, with the backup route behind it (module docstring).
+    """The default-route transport ``wrapped``, with the backup route behind it (module docstring). On a
+    computer that sets a proxy (eye.egress_proxy) that proxy is the only route: neither applies.
     Closing it closes ``wrapped`` only; the proxied transports are shared and live with the process."""
 
     def __init__(self, wrapped: httpx.AsyncBaseTransport, *, one_connection: bool = False) -> None:
@@ -335,6 +378,11 @@ class AsyncBackupTransport(httpx.AsyncBaseTransport):
         self._one = one_connection
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if egress_proxy.in_use():
+            name = _named(request)
+            own = await egress_proxy.afor_url(f"{request.url.scheme}://{name}/")
+            if own:
+                return await self._through(request, name, own, main=True)
         host = _by_name(request) if _hosts else None
         if _remembered(host):
             down_, proxy, _now = await _acurrent()
@@ -367,19 +415,24 @@ class AsyncBackupTransport(httpx.AsyncBaseTransport):
             _hosts.add(host)
             return resp
 
-    async def _via(self, request: httpx.Request, host: str, proxy: str) -> httpx.Response:
-        who = _who()
+    async def _through(self, request: httpx.Request, name: str, proxy: str, main: bool = False) -> httpx.Response:
+        """``request`` through ``proxy`` by its name: a pinned address means nothing at the far end."""
         url, ext = request.url, request.extensions
-        if _fake_ip(url.host):   # a fake-ip pin goes by its name through the proxy
-            request.url = url.copy_with(host=host)
+        if url.host.lower() != name:
+            request.url = url.copy_with(host=name)
             request.extensions = {k: v for k, v in ext.items() if k != "sni_hostname"}
         try:
-            resp = await _proxied_transport(proxy, self._one).handle_async_request(request)
+            return await _proxied_transport(proxy, self._one, main).handle_async_request(request)
+        finally:
+            request.url, request.extensions = url, ext
+
+    async def _via(self, request: httpx.Request, host: str, proxy: str) -> httpx.Response:
+        who = _who()
+        try:
+            resp = await self._through(request, host, proxy)
         except Exception as exc:
             _record(host, "httpx", ok=False, error=f"{type(exc).__name__}: {exc}", who=who)
             raise
-        finally:
-            request.url, request.extensions = url, ext
         logger.info("backup_route: %s answered %s through %s", host, resp.status_code, proxy)
         resp.stream = _CountedStream(resp.stream, host, resp.status_code, who)
         return resp
@@ -394,10 +447,13 @@ def wrap(transport: httpx.AsyncBaseTransport, *, one_connection: bool = False) -
 
 def install(client: httpx.AsyncClient) -> httpx.AsyncClient:
     """Put the backup route behind a client built without an explicit transport (httpx keeps its
-    default one at ``_transport``; the environment's proxy mounts, if any, stay as they are)."""
+    default one at ``_transport``). The proxies httpx read when it built the client (its mounts) are
+    dropped: that reading is never renewed, and the transport put here asks eye.egress_proxy on every
+    request."""
     t = getattr(client, "_transport", None)
     if isinstance(t, httpx.AsyncBaseTransport) and not isinstance(t, AsyncBackupTransport):
         client._transport = AsyncBackupTransport(t)
+        client._mounts = {}
     return client
 
 
@@ -498,7 +554,7 @@ def annotate(exc: BaseException) -> BaseException:
 
 # ── the standby drill ──────────────────────────────────────────────────────────────────────────────
 
-DRILL_URL = "https://api.github.com/zen"   # what egress2's health checks and the other standby walks GET
+DRILL_URL = "https://api.github.com/zen"   # what own_egress's health checks and the other standby walks GET
 _CURL = "/usr/bin/curl"
 
 
@@ -528,30 +584,30 @@ def drill(limit_s: float, deadline: Optional[float] = None) -> dict:
     """Walk this route once while the airport is up (eye.exit_node.standby_drill runs it after its own,
     after every source-health run; 12-03 to 12-05 nothing had walked it since it went live).
 
-      1. The judgment with the airport taken as down for this one call (``_read_egress2(assume_down=True)``;
+      1. The judgment with the airport taken as down for this one call (``_read_own_egress(assume_down=True)``;
          the state file and the control socket are read as always): the proxy it chooses (``chose``:
-         egress2's mixed port, 7900) and egress2-auto's real ``now`` (on a fallback member the airport is
+         own_egress's mixed port, 7900) and own-egress-auto's real ``now`` (on a fallback member the airport is
          really down: ``main-down``, not drilled).
-      2. One GET of DRILL_URL through the member egress2-auto falls to when the airport is down, the
+      2. One GET of DRILL_URL through the member own-egress-auto falls to when the airport is down, the
          relay exit (state.json ``relay_sg``: a socks5 node at 127.0.0.1:<port>, gen_config.rb), on its
-         own port: while the airport is up, 7900 leaves on the airport, and moving egress2-auto to relay
-         would move the workers' exit with it. That egress2 picks this member itself is egress2's own
+         own port: while the airport is up, 7900 leaves on the airport, and moving own-egress-auto to relay
+         would move the workers' exit with it. That own_egress picks this member itself is own_egress's own
          drill's.
       3. The judgment again without the assumption: it must say not down, back on the airport.
     Nothing kept here changes (the reading, the remembered hosts, the proxied transports, the ledger):
     OmniSeek's own requests meanwhile go on as before. Returns {at, url, outcome, ...}; ``outcome`` is one
     of no-config, no-time, control-down, main-down, walk-failed, passed."""
     res: dict = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "url": DRILL_URL}
-    st, why = _egress2_st()
+    st, why = _own_egress_st()
     relay = (st or {}).get("relay_sg") or {}
     if not (relay.get("name") and isinstance(relay.get("port"), int)):
-        res.update(outcome="no-config", reason=why or "egress2 的 state.json 里没有 relay_sg（备用出口的名字与本机口）")
+        res.update(outcome="no-config", reason=why or "own_egress 的 state.json 里没有 relay_sg（备用出口的名字与本机口）")
         return res
     if deadline is not None and time.monotonic() + limit_s + 2 * _CTL_TIMEOUT_S > deadline:
         res["outcome"] = "no-time"
         return res
-    down_, proxy, now = _read_egress2(assume_down=True)
-    res["egress2_now"] = now
+    down_, proxy, now = _read_own_egress(assume_down=True)
+    res["own_egress_now"] = now
     if not (down_ and proxy):
         res.update(outcome="control-down", reason=now)
         return res
@@ -564,8 +620,8 @@ def drill(limit_s: float, deadline: Optional[float] = None) -> dict:
     if res["walk"].get("status") is None:
         res["outcome"] = "walk-failed"
         return res
-    down2, proxy2, now2 = _read_egress2()
-    res["back"] = {"down": down2, "egress2_now": now2}
+    down2, proxy2, now2 = _read_own_egress()
+    res["back"] = {"down": down2, "own_egress_now": now2}
     if proxy2 is None:
         res.update(outcome="control-down", reason=now2)
     else:

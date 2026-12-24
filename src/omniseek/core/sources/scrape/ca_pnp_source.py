@@ -9,9 +9,10 @@ monitor or query by stream/score.
 Why: the PNPs (esp. their graduate/PhD + tech streams) are a primary Canada PR route alongside
 federal Express Entry, and the score-cutoff history is decision-critical. NOT the federal system —
 keep these SEPARATE from ``ircc_ee_rounds`` (federal CRS): Ontario uses its own OINP score, BC uses
-SIRS (0-200), Alberta its own. All four are plain HTML scrapes and join the broad sweep (MPNP's JS
-interstitial of 2026-07 is gone: 2026-12-02 the plain GET with the base's Accept header answers the 240 KB
-page with its 10 draw cards). One fetch per page serves every query (query_independent).
+SIRS (0-200), Alberta its own. All four are plain HTML scrapes and join the broad sweep. MPNP's site gives
+some addresses a bot check instead of the page (2026-12-24: one exit got it, another the 240 KB page with its
+10 draw cards); the base reports that as a failure, and omniseek_read of the page still reads it. One fetch per
+page serves every query (query_independent).
 
 Structures verified live 2026-06-22:
   * OINP  — 35 tables, header ['Date issued','Number of invitations issued','Date profiles created',
@@ -126,8 +127,8 @@ class OinpInvitationsAdapter(_CaPnpBase):
                     source_id=f"oinp:{stream}:{date_issued}:{score}",
                     url=self.search_url,
                     title=f"OINP {stream} · {date_issued}",
-                    content=(f"安省提名 OINP 抽签 — {stream}. 发出 {invitations} 份邀请, 分数 {score}, "
-                             f"EOI 窗口 {window}. 备注: {notes or '无'}."),
+                    content=(f"OINP Ontario (安省提名抽签) · {stream} · {invitations} ITAs · cutoff {score} · "
+                             f"EOI {window}" + (f" · {notes}" if notes else "")),
                     date=_parse_date(date_issued),
                     tags=["canada", "immigration", "pnp", "ontario"],
                     metadata={"stream": stream, "draw_date": date_issued, "invitations": invitations,
@@ -161,8 +162,8 @@ class BcpnpInvitationsAdapter(_CaPnpBase):
                     source=self.name,
                     source_id=f"bcpnp_pool:{total or len(bands)}",
                     url=self.search_url,
-                    title=f"BCPNP Skills 注册池 SIRS 分数分布 (total {total or 'n/a'})",
-                    content=f"BC 省提名 Skills Immigration 注册池当前 SIRS 分数段分布: {body}.",
+                    title=f"BCPNP Skills: the pool by SIRS score (total {total or 'n/a'})",
+                    content=f"BCPNP British Columbia (BC 省提名注册池分数分布) · Skills Immigration · {body}",
                     tags=["canada", "immigration", "pnp", "british-columbia", "pool"],
                     metadata={"distribution": dict(bands), "total": total},
                 ))
@@ -187,8 +188,8 @@ class BcpnpInvitationsAdapter(_CaPnpBase):
                     source_id=f"bcpnp:{kind}:{stream}:{date_s}:{score}",
                     url=self.search_url,
                     title=f"BCPNP {kind} · {stream} · {date_s}",
-                    content=(f"BC 省提名 {kind} Immigration 抽签 — {stream}. 发出 {inv} 份邀请, "
-                             f"最低 SIRS 分 {score}." + (f" 选择条件: {extra}." if extra else "")),
+                    content=(f"BCPNP British Columbia (BC 省提名抽签) · {kind} Immigration · {stream} · {inv} ITAs · "
+                             f"SIRS cutoff {score}" + (f" · {extra}" if extra else "")),
                     date=_parse_date(date_s),
                     tags=["canada", "immigration", "pnp", "british-columbia"],
                     metadata={"category": kind, "stream": stream, "draw_date": date_s,
@@ -226,7 +227,7 @@ class AaipDrawsAdapter(_CaPnpBase):
                     source_id=f"aaip:{draw_date}:{stream}:{score}",
                     url=self.search_url,
                     title=f"AAIP {stream} · {draw_date}",
-                    content=(f"阿省提名 AAIP 抽签 — {stream}. 发出 {inv} 份邀请, 最低分 {score}."),
+                    content=f"AAIP Alberta (阿省提名抽签) · {stream} · {inv} ITAs · cutoff {score}",
                     date=_parse_date(draw_date),
                     tags=["canada", "immigration", "pnp", "alberta"],
                     metadata={"stream": stream, "draw_date": draw_date,
@@ -292,16 +293,15 @@ class MpnpDrawsAdapter(_CaPnpBase):
                 m = _MPNP_LI.match(lt)
                 if m and not m.group(1).lower().startswith("number of letters"):
                     breakdown[m.group(1).strip()] = m.group(2).replace(",", "")
-            brk_txt = ("招募渠道细分: " + ", ".join(f"{k} {v}" for k, v in breakdown.items()) + ". "
-                       ) if breakdown else ""
-            ee_txt = f"其中 {express_entry} 人声明持有效 Express Entry profile." if express_entry else ""
+            brk_txt = " · " + ", ".join(f"{k} {v}" for k, v in breakdown.items()) if breakdown else ""
+            ee_txt = f" · {express_entry} of them to people with a valid Express Entry profile" if express_entry else ""
             docs.append(Document(
                 source=self.name,
                 source_id=f"mpnp:{draw_no}",
                 url=url,
                 title=f"MPNP EOI Draw #{draw_no} · {stream}",
-                content=(f"曼省提名 MPNP EOI 抽签 #{draw_no} - {stream}. 发出 {laa or '?'} 份 "
-                         f"Letters of Advice to Apply (LAA). {brk_txt}{ee_txt}").strip(),
+                content=(f"MPNP Manitoba (曼省提名抽签) · EOI #{draw_no} · {stream} · {laa or '?'} "
+                         f"Letters of Advice to Apply (LAA){brk_txt}{ee_txt}"),
                 date=_parse_date(draw_date),
                 tags=["canada", "immigration", "pnp", "manitoba"],
                 metadata={"draw_number": draw_no, "draw_date": draw_date, "stream": stream,

@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
+from omniseek.core.curator import candidates as _cand
+
 logger = logging.getLogger(__name__)
 
 _POLICY_PATH = Path(__file__).with_name("admission_policy.json")
@@ -317,8 +319,7 @@ def prepare_owner_case(cand: dict) -> dict:
     rev = evidence.get("reversibility") or {}
     family = (cand.get("proposed_family") or "other").lower()
 
-    draft = cand.get("draft") if isinstance(cand.get("draft"), dict) else None
-    draft_row = draft.get("row") if isinstance(draft, dict) and isinstance(draft.get("row"), dict) else None
+    draft_row = _cand.draft_row(cand)
 
     if draft_row is not None:
         # The draft row is the ready-to-paste block. A declarative row goes to sources.json; a

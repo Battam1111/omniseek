@@ -1,9 +1,9 @@
-"""闲鱼 (goofish.com): second-hand listings on sale, read through the operator's logged-in 闲鱼 小号 on 9222.
+"""闲鱼 (goofish.com): second-hand listings on sale, read through the account logged in in the browser on 9222.
 
 Why a walled source (2026-10-24): goofish.com answers an anonymous search with
 ``RGV587_ERROR::SM`` and a passport login URL (the login wall; recorded in
 the xianyu fixtures in git at f1da87a4 under tests/fixtures/xianyu/), so plain HTTP and web search see none of the live
-listings, prices, seller credit or service tags. the operator asked for it (10-24).
+listings, prices, seller credit or service tags.
 
 How it reads (the acquisition choice, recon 2026-10-24 on xy-site 0.0.179):
   * The search page ``www.goofish.com/search?q=<kw>`` fires its own signed mtop call
@@ -19,7 +19,7 @@ How it reads (the acquisition choice, recon 2026-10-24 on xy-site 0.0.179):
   * The page also fires ``mtop.taobao.idlemessage.pc.loginuser.get`` on load; its answer
     (FAIL_SYS_SESSION_EXPIRED when nobody is logged in) tells a login wall from a risk-control stop.
 
-Account safety (the 小号 is disposable, but must not look automated; spec 2026-10-24):
+Account safety (2026-10-24):
   * the upstream ``goofish`` in upstreams.json gates every call: one at a time, starts at least 5 s
     apart. The gate is held around the whole browser call (``upstreams.egress`` with waiting), not
     tried once at the browser turn, so back-to-back searches queue instead of failing; only this source
@@ -80,7 +80,7 @@ _ROWS_PER_PAGE = 30     # what the site asks for per page (rowsPerPage in the sa
 #   cap 100 a day: one build list is about 7 parts; for each, one search on sale plus one more page
 #   (and later one for sold prices) is about 30 searches; three times that for slack.
 _DAILY_REQ_CAP = 100
-#   breaker 1 h / 4 h / 24 h: the ladder xiaohongshu_cn has used since 2026-06 on its 小号.
+#   breaker 1 h / 4 h / 24 h: the ladder xiaohongshu_cn has used since 2026-06.
 _COOLDOWN_LADDER = (3600, 14400, 86400)
 _CALIBRATE_AFTER_DAYS = 14
 _CALIBRATED = "2026-11-07"   # the reading above
@@ -98,7 +98,8 @@ _BLACKBOX_MAX_BYTES = 256 * 1024
 _SEALED = False
 _SEALED_MSG = "已封存（闲鱼源由源文件里的 _SEALED 关停）"
 
-LOGIN_MSG = "闲鱼未登录：请 the operator 用闲鱼小号的 App 扫登录码（在窗口里要一张，login_qr 截码）"
+LOGIN_MSG = ("闲鱼没登录：要人用闲鱼 App 扫码（在 9222 端口那个浏览器里打开 goofish.com；人不在它跟前，"
+             "用 `python -m omniseek.core.login_qr xianyu --out 图片路径` 截一张码）")
 
 _STATE_DIR = where.state() / "xianyu"
 _lock = threading.Lock()
@@ -653,15 +654,15 @@ class XianyuAdapter(BaseCDPAdapter):
     name = NAME
     description = ("闲鱼 (goofish.com) 二手在售列表：按关键词搜在售商品，每条带挂牌价、原价、成色、卖家昵称、"
                    "鱼小铺或个人、卖家信用、所在地、服务标签（包邮、7天无理由退货、验货宝等）、多少人想要、链接。"
-                   "只有在售挂牌价，没有成交价（网页版没有已卖出列表或行情接口）。走主机 9222 浏览器里登录的闲鱼小号，"
+                   "只有在售挂牌价，没有成交价（网页版没有已卖出列表或行情接口）。走 9222 端口那个浏览器里登录的闲鱼账号，"
                    "一次一个、两次至少隔 5 秒、每天至多 100 次；没登录或要人工验证时回空并在诊断里写明。"
                    "筛选：price（区间）、personal、appraise（验货宝）、brand_new（全新）、free_shipping（包邮）、"
                    "sort（综合 / 新发布 / 价格从低到高 / 价格从高到低）、page（每页 30 条）。"
                    "按价格排时网站不管相关性：把关键词宽松匹配到的整批（多词查询里带任一个词的都算）按价排，"
                    "前面多是擦边的便宜货；要相关的里面最便宜的，用 price 区间加综合排序，拿回来自己按 metadata.price 排、"
                    "要更多就翻页。")
-    explicit_only = ("logged-in 闲鱼小号 on the shared 9222 Chrome, one request at a time (upstream gate "
-                     "goofish) with a daily cap and a risk-control breaker: never in the broad sweep")
+    explicit_only = ("reads Goofish (闲鱼) with the account logged in in the browser on port 9222, one search at a "
+                     "time and at most 100 a day, so that the site does not take it for a robot")
     kind = "lookup"
     domains = ["shopping"]
     regions = ["cn"]

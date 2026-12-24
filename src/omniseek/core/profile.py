@@ -36,7 +36,7 @@ def _load() -> dict:
                 data: dict = {}
                 try:
                     if _PATH.is_file():
-                        d = json.loads(_PATH.read_text(encoding="utf-8"))
+                        d = json.loads(_PATH.read_bytes())   # written by hand: see auth.load
                         if isinstance(d, dict):
                             data = d
                 except Exception:  # noqa: BLE001 — any read/parse error -> all-default
@@ -113,6 +113,13 @@ def is_source_enabled(name: str, *, stability: str = "",
         return False
 
     return bool(src.get("default_enabled", True))
+
+
+def browser_allowed() -> bool:
+    """Whether OmniSeek may drive a browser here at all: ``walled.enabled``. A Chrome with its debugging port
+    open is somebody's own, and 9222 is the port other programs use too, so none is touched before its
+    owner says so; which sources may then read through it is ``bring_your_own``."""
+    return bool(_section("walled").get("enabled", False))
 
 
 def contact_email_fallback() -> "Optional[str]":

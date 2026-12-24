@@ -87,6 +87,118 @@ _EXPLICIT_DEADLINE_S = 45  # When the caller NAMES sources, they chose them → 
 _PAPER_DOMAIN = "papers"
 _PAPER_DEADLINE_S = _EXPLICIT_DEADLINE_S
 
+# Broad-sweep quorum early convergence (default broad searches only; named sources, fresh=True, and
+# explicit deadline_s keep their exact wait budgets). Measured 2026-12-12 over 702 live searches
+# (p50 = 18.3s driven by 1-2 tail stragglers holding the full 11s broad deadline or 45s paper budget
+# even after 85%+ of sources and multiple paper venues already answered). Once the fast majority
+# converges, remaining stragglers detach cleanly to finish warming cache in the background without
+# penalizing them in _LATE_PAUSED. Provisional: recalibrate from _meta.quorum after 14 days.
+_QUORUM_MIN_SOURCES = 8
+_QUORUM_MIN_WAIT_S = 2.8
+_QUORUM_SOFT_CAP_S = 6.5
+_QUORUM_RATIO = 0.85
+_QUORUM_SOFT_RATIO = 0.90
+_QUORUM_MIN_NON_EMPTY = 4
+_QUORUM_MIN_DOCS = 12
+_QUORUM_PAPER_TAIL_CAP_S = 4.0
+
+
+async def _wait_broad_quorum(
+    tasks: "list[asyncio.Task]",
+    task_src: "dict[asyncio.Task, str]",
+    paper_wait: set,
+    deadline: float,
+    t0: float,
+) -> "tuple[set[asyncio.Task], set[asyncio.Task], Optional[dict]]":
+    """Wait on a default broad fan-out with quorum early convergence.
+
+    Returns (done, pending, quorum_meta_or_None). Only converges early when the remaining stragglers
+    are a small tail AND enough independent non-empty sources (plus paper coverage when applicable)
+    have already returned. Never cancels pending tasks.
+    """
+    if len(tasks) < _QUORUM_MIN_SOURCES or deadline <= _QUORUM_MIN_WAIT_S + 0.5:
+        done, pending = await asyncio.wait(tasks, timeout=deadline)
+        return done, pending, None
+
+    done: "set[asyncio.Task]" = set()
+    pending: "set[asyncio.Task]" = set(tasks)
+    total = len(tasks)
+    paper_total = sum(1 for t in tasks if task_src[t] in paper_wait)
+    non_empty = 0
+    doc_count = 0
+    paper_done = 0
+    paper_non_empty = 0
+    paper_docs = 0
+
+    def _tally(newly_done: "set[asyncio.Task]") -> None:
+        nonlocal non_empty, doc_count, paper_done, paper_non_empty, paper_docs
+        for t in newly_done:
+            src = task_src[t]
+            is_paper = src in paper_wait
+            if is_paper:
+                paper_done += 1
+            if t.cancelled() or t.exception() is not None:
+                continue
+            try:
+                docs, _caps, _held = t.result()
+            except Exception:  # noqa: BLE001
+                continue
+            if docs:
+                non_empty += 1
+                doc_count += len(docs)
+                if is_paper:
+                    paper_non_empty += 1
+                    paper_docs += len(docs)
+
+    def _paper_ready() -> bool:
+        if paper_total == 0:
+            return True
+        if paper_done >= paper_total:
+            return True
+        return paper_non_empty >= min(2, paper_total) and paper_docs >= 3
+
+    end_at = t0 + deadline
+    # Phase 1: wait up to _QUORUM_MIN_WAIT_S for all fast sources (returns sooner if all complete).
+    first_slice = max(0.0, min(_QUORUM_MIN_WAIT_S, end_at - time.monotonic()))
+    if first_slice > 0.0 and pending:
+        d, pending = await asyncio.wait(pending, timeout=first_slice)
+        done |= d
+        _tally(d)
+
+    # Phase 2: step through completing tasks until quorum converges or deadline elapses.
+    while pending:
+        now = time.monotonic()
+        elapsed = now - t0
+        left = end_at - now
+        if left <= 0.0:
+            break
+        ratio = len(done) / total
+        quorum_hit = (
+            (elapsed >= _QUORUM_MIN_WAIT_S and ratio >= _QUORUM_RATIO
+             and non_empty >= _QUORUM_MIN_NON_EMPTY and doc_count >= _QUORUM_MIN_DOCS
+             and _paper_ready())
+            or (elapsed >= _QUORUM_SOFT_CAP_S and ratio >= _QUORUM_SOFT_RATIO
+                and non_empty >= 3 and _paper_ready())
+        )
+        if quorum_hit:
+            return done, pending, {
+                "stopped_early": True,
+                "at_s": round(elapsed, 2),
+                "done": len(done),
+                "total": total,
+                "non_empty_sources": non_empty,
+                "docs": doc_count,
+                "paper_non_empty": paper_non_empty,
+                "paper_docs": paper_docs,
+            }
+        step = min(left, 0.35)
+        d, pending = await asyncio.wait(pending, timeout=step, return_when=asyncio.FIRST_COMPLETED)
+        if d:
+            done |= d
+            _tally(d)
+
+    return done, pending, None
+
 
 def _paper_sources(names) -> set:
     """The sources among ``names`` whose domains facet holds "papers" (the adapter's own attr wins,
@@ -357,6 +469,29 @@ def is_enabled_by_profile(name: str) -> bool:
     return a is None or _profile_enabled(name, a)
 
 
+def switched_off(name: str) -> str:
+    """Why the source ``name`` is not asked on this deployment although somebody named it, "" when it may be.
+    Every way to a source asks here (a named search, alone or among others, and a page address it reads): a
+    source that reads through a person's own browser stays off until they say so, also when a Chrome happens
+    to listen on the port."""
+    if is_enabled_by_profile(name):
+        return ""
+    settings = f"{where.show(where.root())}/profile.json"
+    if is_walled_source(name):
+        return (f"not asked: {name} reads through the user's own browser, and is off until the user switches it "
+                f"on in {settings}. How: {where.LOGIN_GUIDE}")
+    return f"not asked: {name} is turned off in {settings} (sources.disable, or a group rule)"
+
+
+def unasked(names: list[str]) -> list[str]:
+    """Those of ``names`` that the HTTP service's own loops (the warmer, the ingest) may read with nobody
+    asking: the profile has the source on, and it does not draw on OpenAlex while there is no key. Without
+    one OpenAlex gives 1000 credits a day, the loops' first pass took most of them, and they are for questions."""
+    from omniseek.core import _openalex  # local import: avoid package-init cycle
+    spare = _openalex.keyed()
+    return [n for n in names if is_enabled_by_profile(n) and (spare or backend_of(n) != "openalex")]
+
+
 # phase 19 health-watchdog state — surfaced (advisory) in list_sources so the agent can
 # route around currently-dead sources. Recent, not instant (watchdog runs 6-hourly).
 _WATCHDOG_STATE = where.state() / "health-watchdog-state.json"
@@ -377,6 +512,8 @@ class SourceAdapter(Protocol):
     name: str
     needs_credentials: bool
     description: str  # Brief description shown in list_sources()
+    # Optional ``key_file``: the credential file (``<key_file>.json``) without which this source answers
+    # nothing. While it is missing the source is not asked (_dispatch_search), and auth.no_key says why.
 
     def search(self, query: str, limit: int = 10) -> list[Document]:
         """Search the source for the query, return up to `limit` documents."""
@@ -499,6 +636,55 @@ def get_adapter(name: str) -> Optional[SourceAdapter]:
     return _adapters.get(name)  # LOCK-FREE hot path: dict.get is atomic; see _registry_lock note.
 
 
+# Names callers wrote for a source that has another one (counted 2026-12-24 over the recorded sessions of
+# both machines: s2 72 times, huggingface_papers 32, twitter_x 24, hf_papers 12, github_repos 12). Each
+# such call searched nothing. Only names with one possible meaning belong here.
+SOURCE_ALIASES = {
+    "s2": "semantic_scholar", "huggingface_papers": "hf_daily_papers", "hf_papers": "hf_daily_papers",
+    "x": "x_search", "twitter": "x_search", "twitter_x": "x_search", "github_repos": "github",
+    "bilibili_search": "bilibili", "1point3acres": "yipinsanfendi", "hn": "hackernews",
+}
+
+
+def _squash(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def resolve_source_name(name: str) -> str:
+    """The registered source a caller's name means: the name itself, its alias, or the one source spelled the
+    same but for case, spaces, dots, hyphens and underscores. A name that means none of them comes back
+    unchanged, for ``unknown_source_text`` to answer."""
+    name = str(name or "").strip()
+    if name in _adapters:
+        return name
+    alias = SOURCE_ALIASES.get(name.lower())
+    if alias in _adapters:
+        return alias
+    same = [n for n in all_adapter_names() if _squash(n) == _squash(name)] if _squash(name) else []
+    return same[0] if len(same) == 1 else name
+
+
+def resolve_source_names(names: Optional[list]) -> Optional[list]:
+    """``resolve_source_name`` over a caller's list, each source once, in the caller's order."""
+    if not names:
+        return names
+    return list(dict.fromkeys(resolve_source_name(n) for n in names))
+
+
+def unknown_source_text(name: str) -> str:
+    """What a call naming no registered source is told: the nearest names, and where to look one up. Not the
+    whole roster: 226 names bury the one that was meant."""
+    import difflib
+    s = _squash(name)
+    names = all_adapter_names()
+    near = [n for n in names if len(s) >= 3 and s in _squash(n)]
+    near += [n for n in difflib.get_close_matches(str(name).lower(), names, n=5, cutoff=0.6) if n not in near]
+    hint = f"nearest names: {', '.join(sorted(near, key=len)[:6])}. " if near else ""
+    if s in ("web", "websearch", "google", "bing"):
+        hint = "OmniSeek has no open-web source; use your own web search for that. "
+    return f"unknown source: {name!r}. {hint}omniseek_sources(query=<topic words>) finds a source by what it covers."
+
+
 def all_adapter_names() -> list[str]:
     with _registry_lock:  # snapshot the keys under the lock, return the materialized copy
         return list(_adapters.keys())
@@ -580,9 +766,21 @@ def _adapter_declares_fetch_url_host(adapter: "SourceAdapter", url: str) -> bool
     return False
 
 
+def _reads_url(adapter: "SourceAdapter", url: str) -> bool:
+    """Whether a page at this address is the adapter's to read, asked without reading it: its own word
+    (``reads_url``), else its declared hosts."""
+    own = getattr(adapter, "reads_url", None)
+    return bool(own(url)) if callable(own) else _adapter_declares_fetch_url_host(adapter, url)
+
+
 def _has_declared_fetch_url_owner(url: str, adapters: list["SourceAdapter"]) -> bool:
-    """Whether any registered adapter has declared ownership of this URL host."""
-    return any(_adapter_declares_fetch_url_host(adapter, url) for adapter in adapters)
+    """Whether any registered adapter has declared ownership of this URL host. An index of a site's pages does
+    not read them: while the browser source that would is switched off, the generic read may try (a post on X
+    comes through it, 2026-12-24)."""
+    owners = [a for a in adapters if _adapter_declares_fetch_url_host(a, url)]
+    if owners and all(_fetch_url_adapter_class(a) == "search-index" for a in owners):
+        return not any(_reads_url(a, url) and switched_off(a.name) for a in adapters)
+    return bool(owners)
 
 
 async def _arun_bounded(coro, timeout: Optional[float]) -> tuple[bool, object]:
@@ -696,9 +894,7 @@ async def _aderive_outcome(source: str, query: str, limit: int, fresh: bool,
     """
     adapter = get_adapter(source)
     if adapter is None:
-        raise ValueError(
-            f"Unknown source: {source!r}. Known: {sorted(_adapters.keys())}"
-        )
+        raise ValueError(unknown_source_text(source))
     from omniseek.core import cache, diag  # local import: avoid package-init import cycle
     from omniseek.core import filters as _flt
     # Typed filters: validated + translated BEFORE the run (a refusal raises FilterError, nothing is
@@ -719,6 +915,7 @@ async def _aderive_outcome(source: str, query: str, limit: int, fresh: bool,
         cache.set_cache_only(cache_only)  # cache-only (cache_only=True): egresses short-circuit at the funnels (mirrors asearch_many)
         _flt.set_upstream(_up)
         diag.enable()  # arm capture in THIS task's context
+        _held: list = []
         try:
             with _guard.deadline_until(_until), _probe.capture_held() as _held:
                 docs = await _dispatch_search(adapter, _q, limit)
@@ -726,11 +923,15 @@ async def _aderive_outcome(source: str, query: str, limit: int, fresh: bool,
                 from omniseek.core import recall  # asearch_many; a cache_only read has NO side effects)
                 await anyio.to_thread.run_sync(recall.maybe_ingest, docs, limiter=portal.IO_LANE)  # its dumps stay off the loop
             _stamp_license(docs, source)
-            return docs, diag.drain(), _probe.summarize_held(_held)
+            return (docs, _with_last_try(source, _q, limit, docs, diag.drain(), cache_only, _held),
+                    _probe.summarize_held(_held))
         except BaseException as exc:  # the adapter raised: note it, attach the trace, RE-RAISE
+            if cache_only and isinstance(exc, Exception) and _nothing_kept(diag.so_far()):
+                return [], _with_last_try(source, _q, limit, [], diag.drain(), True), None  # nothing went wrong
             try:
                 diag.note(f"{source}.search", exc=exc)  # so the contract is byte-identical to before
-                exc._eye_diag = diag.drain()  # type: ignore[attr-defined] (read by the caller below)
+                exc._eye_diag = _with_last_try(  # type: ignore[attr-defined] (read by the caller below)
+                    source, _q, limit, [], diag.drain(), cache_only, _held)
             except Exception:  # noqa: BLE001 (capture must never mask the real error)
                 pass
             raise
@@ -885,16 +1086,16 @@ async def _afetch_one_core(source, query, limit, fresh, deadline_s, cache_only, 
 def _upstream_line(up: dict) -> str:
     """One line for the run's last failed request (``diag.upstream_failure``). A 429, or an error
     answer whose text names a rate limit (the health check's ``_probe`` reads it the same way), is
-    worded as the upstream rate-limiting OmniSeek: the empty is not a parser fault."""
+    worded as the upstream's rate limit: the empty is not a parser fault."""
     st, url, head = up.get("status"), up.get("url") or "", up.get("head") or ""
     where = f"{up['method']} {url}" if up.get("method") else url
-    ra = f"，Retry-After {up['retry_after']}" if up.get("retry_after") else ""
-    tail = f"；原文头：{head}" if head else ""
+    ra = f", Retry-After {up['retry_after']}" if up.get("retry_after") else ""
+    tail = f"; it said: {head}" if head else ""
     if st == 429 or (isinstance(st, int) and _probe.says_rate_limited(head)):
-        return f"上游限流：HTTP {st}（{where}{ra}），先查限速，不改解析{tail}"
+        return f"rate-limited by the upstream: HTTP {st} ({where}{ra}); a limit, not a parser fault{tail}"
     if st is not None:
-        return f"上游出错：HTTP {st}（{where}{ra}）{tail}"
-    return f"请求没有拿到上游的回答（{where}）{tail}"
+        return f"the upstream answered with an error: HTTP {st} ({where}{ra}){tail}"
+    return f"no answer from the upstream ({where}){tail}"
 
 
 def _build_diagnostic(adapter: "SourceAdapter", *, docs: list, captures: list,
@@ -904,8 +1105,8 @@ def _build_diagnostic(adapter: "SourceAdapter", *, docs: list, captures: list,
 
     ``upstream`` (``diag.upstream_failure`` of the run) is the run's last failed request: it rides as
     ``upstream`` {status, url, retry_after, head, ...}, its record is in ``captures``, and an empty
-    otherwise unexplained reads as what the upstream answered ("上游限流：HTTP 429 ..."), not
-    "fetch returned nothing".
+    otherwise unexplained reads as what the upstream answered ("rate-limited by the upstream: HTTP 429
+    ..."), not "fetch returned nothing".
 
     fail-open: any assembly error degrades to None (a diagnostic bug never breaks retrieval)."""
     try:
@@ -915,6 +1116,11 @@ def _build_diagnostic(adapter: "SourceAdapter", *, docs: list, captures: list,
             # neither the agent nor the /eye-fix loop treats it as a broken source.
             return {"adapter_path": _adapter_source_path(adapter), "returned": 0,
                     "captures": [], "sealed": True, "note": sr}
+        keyless = "" if docs else _keyless(captures)
+        if keyless:   # nothing was asked, so there is nothing to repair
+            return {"adapter_path": _adapter_source_path(adapter), "returned": 0, "captures": [], "note": keyless}
+        if not docs and _nothing_kept(captures):   # likewise: a cache-only call asked nobody
+            return {"adapter_path": _adapter_source_path(adapter), "returned": 0, "captures": [], "note": _NOT_KEPT_NOTE}
         if docs and not captures and not timed_out and raised is None:
             return None  # the no-noise success case: results came back, nothing failed → no diagnostic
         up = dict(upstream) if isinstance(upstream, dict) else None
@@ -941,6 +1147,8 @@ def _build_diagnostic(adapter: "SourceAdapter", *, docs: list, captures: list,
             note = f"empty, and the adapter said WHY — see captures: {', '.join(explained)}"
         elif up is not None and not docs:
             note = _upstream_line(up)
+            if up.get("second_try"):
+                note = f"nothing found, and another way that was tried after it failed: {note}"
             up = None   # said as the note itself
         elif not captures and not docs:
             note = ("empty with no captured egress failure: the source likely returned a "
@@ -1653,16 +1861,32 @@ def build_search_plan(catalog: dict, policy: PolicySnapshot, query: str,
 # The helpers of captures that EXPLAIN an empty answer (a search-index venue's, nowcoder's, a filtered
 # search's): not a failure. _build_diagnostic points at them.
 _EXPLAINED_EMPTY = ("engine_empty", "filtered_all", "backend", "no_match", "out_of_coverage")
+# The helpers of captures that hold words only (no status, no exception) and still say that the question was
+# not answered: a login page, a bot check, a refusal, an answer nobody could read. Without this list a source
+# that was logged out read as one that had found nothing.
+_NOT_ANSWERED = ("no_key", "switched_off", "auth_expired", "login", "login_wall", "guest_wall", "captcha", "blocked", "risk",
+                 "refused", "sealed", "breaker", "daily_cap", "gate", "no_answer", "non_json", "unparsed",
+                 "unparseable", "nav", "flow")
+
+
+def _keyless(captures: list) -> str:
+    """What ``_dispatch_search`` said of a source it did not ask because its key is not here, else ""."""
+    return next((str(c.get("body") or "") for c in captures or []
+                 if isinstance(c, dict) and str(c.get("helper") or "").endswith(".no_key")), "")
 
 
 def _fetch_failed(captures: list) -> Optional[str]:
     """Why a source that came back empty was not answered, from its captured egress failures (the last
-    one wins): ``ReadTimeout``, ``HTTP 403``, or the sentence of an exception whose class says nothing
-    (``OpenAlex keyed daily budget exhausted ...``). A 404 / 410 / 400 / 422, an adapter's settled "not there"
-    (``_guard.counts_against_upstream``) and an empty the adapter explained are answers. None: the
-    upstream answered, and empty is what it said."""
+    one wins): ``ReadTimeout``, ``HTTP 403``, or the sentence of an exception of OmniSeek's own or whose class
+    says nothing (``OpenAlex's daily budget is used up ...``) or of a note in ``_NOT_ANSWERED``. A 404 / 410 / 400 / 422,
+    an adapter's settled "not there" (``_guard.counts_against_upstream``) and an empty the adapter explained
+    are answers, and what failed in a ``diag.second_try`` says nothing of the first. None: the upstream
+    answered, and empty is what it said."""
     for c in reversed(captures or []):
-        if not isinstance(c, dict) or str(c.get("helper") or "").rsplit(".", 1)[-1] in _EXPLAINED_EMPTY:
+        if not isinstance(c, dict) or c.get("second_try"):
+            continue
+        noted = str(c.get("helper") or "").rsplit(".", 1)[-1]
+        if noted in _EXPLAINED_EMPTY:
             continue
         if not _guard.counts_against_upstream(status=c.get("status"), settled=bool(c.get("final"))):
             continue
@@ -1672,15 +1896,53 @@ def _fetch_failed(captures: list) -> Optional[str]:
                 return f"HTTP {c['status']}"
             if kind == "RetryError" and " raised " in said:   # tenacity: the last try's own class is in the words
                 return said.rsplit(" raised ", 1)[1].split(">", 1)[0].strip() or kind
-            return (said.strip()[:100] if kind in ("RuntimeError", "Exception", "ValueError", "OSError") else "") or kind
+            words = c.get("ours") or kind in ("RuntimeError", "Exception", "ValueError", "OSError")
+            return (said.strip()[:200] if words else "") or kind
         if c.get("status") is not None:
             return f"HTTP {c['status']}"
+        if noted in _NOT_ANSWERED and c.get("body"):
+            return str(c["body"])[:300]   # a sentence of ours, with the address that says what to do at its end
     return None
+
+
+# THE LAST TRY OF A QUESTION THAT BROUGHT NOTHING BACK. A failure is not kept in the cache (nor is an empty some
+# sources explain), so the second half of fire-then-collect found nothing there: a source that had answered "log
+# in first" a few seconds before read like one still on its way, and the caller went on asking. Kept in memory as
+# long as the cache keeps an unexplained empty (cache.EMPTY_TTL_CAP).
+_EMPTY_HANDED: "dict[tuple, tuple[float, list]]" = {}   # (source, query, limit, filters) -> (when, its captures)
+_NOT_KEPT_NOTE = ("nothing is kept for this question yet: a search still running leaves its answer here (ask again in "
+                  "about 20 s, same query and limit); without staleness=\"cache_only\" it is asked now")
+
+
+def _nothing_kept(captures: list) -> bool:
+    """True when a cache-only run came to something nothing is kept for (``cache.not_kept``)."""
+    from omniseek.core import cache   # here, not above: package-init import cycle
+    return any(isinstance(c, dict) and c.get("helper") == cache.NOT_KEPT for c in captures or [])
+
+
+def _with_last_try(source: str, query: str, limit: int, docs: list, captures: list, cache_only: bool,
+                   held: object = None) -> list:
+    """``captures``, this run's own. A live run that brought nothing back leaves them in ``_EMPTY_HANDED``; a
+    cache-only run that found nothing kept gets those of the last live try of the same question instead. A run a
+    gate ``held`` back is no try: the site was not asked, or only partly."""
+    from omniseek.core import cache   # here, not above: package-init import cycle
+    from omniseek.core import filters as _flt
+    key, now = (source, query, limit, _flt.fingerprint()), time.monotonic()
+    if cache_only:
+        at, left = _EMPTY_HANDED.get(key, (0.0, None))
+        return left if left is not None and not docs and now - at < cache.EMPTY_TTL_CAP and _nothing_kept(captures) \
+            else captures
+    _EMPTY_HANDED.pop(key, None)
+    if not docs and not held:
+        for old in [k for k, (at, _caps) in list(_EMPTY_HANDED.items()) if now - at >= cache.EMPTY_TTL_CAP]:
+            _EMPTY_HANDED.pop(old, None)
+        _EMPTY_HANDED[key] = (now, captures)
+    return captures
 
 
 def _note_held(held: dict, src: str, cap: list, docs: list) -> bool:
     """Record ``src`` in ``_meta.held`` when a gate or an open host breaker refused any of its requests:
-    ``{why: 时限不够 | 闸满 | 主机断路, detail, n, partial}`` (``_probe.held_reason``), ``partial`` when documents
+    ``{why: no time left | own limit | host down, detail, n, partial}`` (``_probe.held_reason``), ``partial`` when documents
     came back anyway. Returns True when the source came back EMPTY because of it: such a source is not
     also listed in ``_meta.empty`` (it was not asked, which is not "nothing found")."""
     summary = _probe.summarize_held(cap)
@@ -1794,8 +2056,22 @@ async def _dispatch_search(adapter: "SourceAdapter", query: str, limit: int) -> 
     256-token _LEGACY_LIMITER, so shared-pool backpressure bounds it (no per-search private pool).
 
     Every source call of OmniSeek passes here (the fan-out, the one-source fetch, the recall ingest, the
-    prewarmer), so this is where a live fetch that worked is recorded (``note_fetched_ok``), and where
-    a request through the airport-down backup route learns its source (eye.backup_route's ledger)."""
+    prewarmer), so this is where a live fetch that worked is recorded (``note_fetched_ok``), where
+    a request through the airport-down backup route learns its source (eye.backup_route's ledger), and
+    where a source is not asked while the deployment has it off (``switched_off``) or, when it answers nothing
+    without its key (``key_file``), while it has none."""
+    off = switched_off(getattr(adapter, "name", ""))
+    if off:
+        from omniseek.core import diag  # local import: avoid package-init cycle
+        diag.note(f"{adapter.name}.switched_off", body=off)
+        return []
+    key_file = getattr(adapter, "key_file", None)
+    if key_file:
+        from omniseek.core import auth, diag  # local import: avoid package-init cycle
+        missing = await anyio.to_thread.run_sync(auth.no_key, key_file, limiter=portal.IO_LANE)
+        if missing:
+            diag.note(f"{adapter.name}.no_key", body=missing)
+            return []
     with _probe.capture_answers() as heard, backup_route.source(getattr(adapter, "name", None)):
         if isinstance(adapter, AsyncSearchCapable):        # native async adapter (the async migration's fourth step onward)
             from omniseek.core import cache  # local import: avoid package-init cycle
@@ -1966,7 +2242,9 @@ async def asearch_many(
         # source's longer budget is for its ANSWER, not for a place in its own gate's line: with the line
         # counted too, the third of three sweeps at once sat 20 s behind dblp's 10 s crawl delay, and one
         # sat 45 s behind zenodo's Retry-After (2026-12-02). In that line at the deadline, it reads held.
-        with _guard.deadline_until(_deadline_at), _guard.initiator(_who):
+        # What follows its answer (the parse's process lane, a cache flight) waits to the paper budget.
+        with _guard.answer_deadline_until(_answer_at.get(source)), \
+                _guard.deadline_until(_deadline_at), _guard.initiator(_who), _guard.swept(not _named):
             return await _aone_body(source)
 
     async def _aone_body(source: str) -> tuple[list[Document], list]:
@@ -1979,10 +2257,11 @@ async def asearch_many(
         cache.set_cache_only(cache_only)  # cache-only (cache_only=True): egresses short-circuit
         adapter = get_adapter(source)
         if adapter is None:
-            raise ValueError(f"unknown source: {source!r}")
+            raise ValueError(unknown_source_text(source))
         diag.enable()  # arm per-source capture in THIS task's context
         _q, _up = _fq.get(source, (query, None))
         _flt.set_upstream(_up)  # this task's context only (copied into a worker thread by AnyIO)
+        _held: list = []
         try:
             with _probe.capture_held() as _held:   # what the gates refused (_meta.held)
                 docs = await _dispatch_search(adapter, _q, limit_per_source)  # capability dispatch
@@ -1994,9 +2273,14 @@ async def asearch_many(
                 await anyio.to_thread.run_sync(recall.maybe_ingest, docs, limiter=portal.IO_LANE)
             _stamp_license(docs, source)
             _result_times[source] = time.monotonic()  # #6: stamp completion (advisory timing)
-            return docs, diag.drain(), _held
+            return docs, _with_last_try(source, _q, limit_per_source, docs, diag.drain(), cache_only, _held), _held
         except Exception as exc:  # noqa: BLE001 -- stash captures so the assembly can diagnose
-            exc._eye_diag = diag.drain()  # type: ignore[attr-defined]
+            if cache_only and _nothing_kept(diag.so_far()):   # a way out refused: nothing went wrong
+                return [], _with_last_try(source, _q, limit_per_source, [], diag.drain(), True), []
+            diag.note(f"{source}.search", exc=exc)
+            exc._eye_diag = _with_last_try(  # type: ignore[attr-defined]
+                source, _q, limit_per_source, [], diag.drain(), cache_only, _held)
+            exc._eye_held = _held  # type: ignore[attr-defined]
             raise
         finally:
             cache.set_fresh(False)  # mirror _one; harmless here (this task's copied context dies after)
@@ -2011,14 +2295,18 @@ async def asearch_many(
     diagnostics: dict[str, dict] = {}  # named-search only: per-source /eye-fix evidence
     held: dict[str, dict] = {}  # sources a gate (or an open host breaker) held back: _meta.held
     failed: dict[str, str] = {}  # sources that came back empty because the fetch failed: _meta.failed
+    no_key: list[str] = []  # broad sweep only: sources not asked because their key is not here: _meta.no_key
+    not_kept: list[str] = []  # cache-only: sources nothing is kept for yet (they were not asked): _meta.not_kept
     paper_wait: Optional[dict] = None  # _meta.paper_wait: set only when late paper sources were waited for
-    _who = _guard.current_initiator() or "检索"
+    _who = _guard.current_initiator() or "search"
 
     # ORDERED source -> task mapping (upholds the SETTLED invariant: results / errored /
     # diagnostics follow CATALOG order, NOT the hash-unordered asyncio.wait done/pending SETS). Insertion
     # order == target/catalog order; create_task COPIES the context per source (per-source isolation).
     t0 = time.monotonic()
     _deadline_at = t0 + deadline  # a straggler's gate waits end here: it is not sent after the caller left
+    # the paper sources this sweep waits for past its deadline (a paused one is not waited for)
+    _answer_at = {s: t0 + _paper_deadline for s in _paper_wait if _LATE_PAUSED.get(s, 0.0) <= t0}
     try:
         src_to_task: "dict[str, asyncio.Task]" = {
             s: asyncio.create_task(_aone(s)) for s in target_sources}
@@ -2032,24 +2320,47 @@ async def asearch_many(
             _BROAD_ENDS.pop(_slot, None)
             _BROAD_LIMITER.release_on_behalf_of(_slot)
         raise
-    # DEADLINE + PARTIAL-RETURN (wait(timeout=deadline) -> done/not_done). Use
-    # done / pending ONLY for the membership test below; ASSEMBLE by the ordered src_to_task walk.
+    # DEADLINE + QUORUM CONVERGENCE + PARTIAL-RETURN. Use done / pending ONLY for the membership
+    # test below; ASSEMBLE by the ordered src_to_task walk.
     _default_broad = sources is None and deadline_s is None and not fresh
     _paused = {t for s, t in src_to_task.items() if _default_broad and _LATE_PAUSED.get(s, 0.0) > t0}
     _first = [t for t in src_to_task.values() if t not in _paused] or list(src_to_task.values())
-    done, pending = await asyncio.wait(_first, timeout=deadline)
+    _task_src = {t: s for s, t in src_to_task.items()}
+    quorum_meta: Optional[dict] = None
     if _default_broad:
+        done, pending, quorum_meta = await _wait_broad_quorum(_first, _task_src, _paper_wait, deadline, t0)
+    else:
+        done, pending = await asyncio.wait(_first, timeout=deadline)
+    if _default_broad and quorum_meta is None:
+        # Only pause stragglers that actually missed the full deadline, never ones cut short by quorum.
         _LATE_PAUSED.update({s: time.monotonic() + _LATE_PAUSE_S for s, t in src_to_task.items()
                              if t in pending and s not in _paper_wait})
     pending = {t for t in src_to_task.values() if not t.done()}
-    _task_src = {t: s for s, t in src_to_task.items()}
     _late = [t for t in pending if _task_src[t] in _paper_wait]
     for t in _late:
         t.add_done_callback(functools.partial(_note_paper_late, _task_src[t], t0 + _paper_deadline))
     _late = [t for t in _late if t not in _paused and _LATE_PAUSED.get(_task_src[t], 0.0) <= time.monotonic()]
-    if _late:  # the late paper sources get the rest of their budget
-        await asyncio.wait(_late, timeout=max(0.0, t0 + _paper_deadline - time.monotonic()))
-        _LATE_PAUSED.update({_task_src[t]: time.monotonic() + _LATE_PAUSE_S for t in _late if not t.done()})
+    if _late:  # late paper sources: keep full 45s budget when paper coverage is thin, cap tail when already rich
+        _p_non_empty = 0
+        _p_docs = 0
+        for s in _paper_wait:
+            pt = src_to_task.get(s)
+            if pt is not None and pt.done() and not pt.cancelled() and pt.exception() is None:
+                try:
+                    pdocs, _, _ = pt.result()
+                    if pdocs:
+                        _p_non_empty += 1
+                        _p_docs += len(pdocs)
+                except Exception:  # noqa: BLE001
+                    pass
+        if _default_broad and _p_non_empty >= 2 and _p_docs >= 4:
+            _late_budget = min(_QUORUM_PAPER_TAIL_CAP_S, max(0.0, t0 + _paper_deadline - time.monotonic()))
+        else:
+            _late_budget = max(0.0, t0 + _paper_deadline - time.monotonic())
+        if _late_budget > 0.0:
+            await asyncio.wait(_late, timeout=_late_budget)
+        if not (_default_broad and _p_non_empty >= 2 and _p_docs >= 4):
+            _LATE_PAUSED.update({_task_src[t]: time.monotonic() + _LATE_PAUSE_S for t in _late if not t.done()})
         paper_wait = _paper_wait_meta(t0, _paper_deadline, [(_task_src[t], t.done()) for t in _late])
         pending = {t for t in pending if not t.done()}
     for src, task in src_to_task.items():  # ORDERED walk
@@ -2072,7 +2383,11 @@ async def asearch_many(
         try:
             r, caps, hcap = task.result()
         except Exception as exc:  # noqa: BLE001 -- record it, don't kill the search
-            errored[src] = f"{type(exc).__name__}: {exc}"[:80]
+            refused = list(getattr(exc, "_eye_held", None) or [])
+            if any(said == str(exc)[:300] for _kind, said in refused):
+                hcap = refused   # it is a gate's own refusal that came up as the error: held, not broken
+            else:
+                errored[src] = f"{type(exc).__name__}: {exc}"[:80 if src in _adapters else 400]   # a wrong name: its hint whole
             r = []
             caps = list(getattr(exc, "_eye_diag", None) or [])
             raised_exc = exc
@@ -2081,7 +2396,11 @@ async def asearch_many(
         results[src] = kept
         if not _note_held(held, src, hcap, r) and not kept and raised_exc is None:
             why = None if r else _fetch_failed(caps)
-            if why:
+            if not r and _nothing_kept(caps):
+                not_kept.append(src)
+            elif why and not _named and _keyless(caps):
+                no_key.append(src)   # the same few at every sweep: their names are enough
+            elif why:
                 failed[src] = why
             else:
                 empty.append(src)
@@ -2107,7 +2426,7 @@ async def asearch_many(
         fast_count, slow_count = 0, 0
 
     meta = {
-        "searched": len(target_sources),
+        "searched": len(target_sources) - len(no_key),
         "elapsed_s": round(time.monotonic() - t0, 1),
         "empty": sorted(empty),
         "timed_out": sorted(timed_out),
@@ -2125,8 +2444,14 @@ async def asearch_many(
         meta["held"] = held
     if failed:  # the fetch failed (not "empty": nothing was answered)
         meta["failed"] = failed
+    if no_key:  # not asked: each one's row in list_sources says which key it needs
+        meta["no_key"] = sorted(no_key)
+    if not_kept:  # cache-only: nothing kept yet (not "empty": still on its way, or never asked)
+        meta["not_kept"] = sorted(not_kept)
     if paper_wait:
         meta["paper_wait"] = paper_wait
+    if quorum_meta:
+        meta["quorum"] = quorum_meta
     if _steps_late:
         meta["steps_timed_out"] = dict(_steps_late)
     _stamp_filter_meta(meta, _fplan, results, empty, _named, diagnostics, deadline)
@@ -2327,7 +2652,7 @@ def _apply_seen_before(ranked: list[Document],
 # taps). The recall arm runs off-loop via asyncio.create_task over anyio.to_thread; the seen_before DB
 # read + the fold's as_of DB read hop off-loop via anyio.to_thread.
 def _build_recall_arm(query: str, sources: Optional[list[str]], limit: int,
-                      semantic: Optional[bool], cache_only: bool):
+                      semantic: Optional[bool], cache_only: bool, early: dict):
     """Build the perception-index recall ARM (scope + the callable that runs it), SHARED by both twins.
 
     Returns ``(route_catalog, route_policy, recall_task, index_skipped)``:
@@ -2336,6 +2661,7 @@ def _build_recall_arm(query: str, sources: Optional[list[str]], limit: int,
         falls back to building its own (byte-identical there).
       - ``recall_task``: a zero-arg callable that runs the recall (semantic=False -> lexical only;
         None/True -> the hybrid), or None when no arm should run (cache_only, or an empty scope).
+        The hybrid leaves its lexical half in ``early`` on the way (recall.hybrid).
       - ``index_skipped``: the honest-absence stamp when the scope is empty (no arm ran), else None.
 
     The CALLER (asearch_ranked) owns HOW the task runs: it kicks it
@@ -2377,7 +2703,7 @@ def _build_recall_arm(query: str, sources: Optional[list[str]], limit: int,
             _i = recall.search(query, k=_k, sources=_recall_scope)
             _info = {"lexical": len(_i), "vector": 0, "mode": "lexical"}
         else:
-            _i, _info = recall.hybrid(query, k=_k, sources=_recall_scope)
+            _i, _info = recall.hybrid(query, k=_k, sources=_recall_scope, early=early)
         _now = time.time()
         return _i, {**_info,
                     "queued_ms": round((_started - _armed_at) * 1000, 1),
@@ -2907,8 +3233,8 @@ async def asearch_ranked(
     only its read runs there, the documents are stamped here on the loop) and the step takes its
     fail-open path: no recall arm, no index watermark, no first_seen (seen_before null), no graph
     stamps. The ranking past its budget ends its worker process (anyio's cancellable to_process, so a
-    stuck worker is replaced by a fresh one) and the documents come back deduplicated in their
-    unranked order with ``rank_error``. ``_meta.steps_timed_out`` names every step that ran out and its
+    stuck worker is replaced by a fresh one) and the documents come back ranked on their titles and the
+    heads of their bodies (rank.FALLBACK_BODY_CHARS) with ``rank_error``. ``_meta.steps_timed_out`` names every step that ran out and its
     budget. Before this a call whose step waited on a worker thread could wait forever: on 11-17 an
     omniseek_search waited 89 minutes for a slot of the IO lane that never came free.
     Leaf helpers: _build_recall_arm / _recall_remaining_budget / _fold_recall_index / merge_rank /
@@ -2928,8 +3254,9 @@ async def asearch_ranked(
     # observe one generation) + the arm callable + the honest skip stamp. contextvars (fresh /
     # cache_only / diag) propagate through anyio.to_thread. Past its budget: no arm this search (the
     # fan-out builds its own snapshot).
+    early: dict = {}   # the recall's lexical half, there before the vector half is
     ok, arm = await _abounded_step(late, "recall_arm", _STEP_BUDGET_S["recall_arm"],
-                                   _build_recall_arm, query, sources, limit, semantic, cache_only)
+                                   _build_recall_arm, query, sources, limit, semantic, cache_only, early)
     if ok:
         _route_catalog, _route_policy, _recall_task, _index_skipped = arm
     else:
@@ -2963,14 +3290,17 @@ async def asearch_ranked(
         # executor.shutdown(wait=False): on the budget elapsing, DETACH the task (do NOT cancel) so the
         # recall thread finishes + warms the index; _reap drops the ref + CONSUMES the outcome so a late
         # raise never emits an "exception never retrieved" ERROR. Same fail-open modes as sync (an empty
-        # idx -> an explicit degraded stamp, never a missing key).
+        # idx -> an explicit degraded stamp, never a missing key). What the words found is taken without
+        # the vectors: a model still loading used to throw it away too.
         _remaining = _recall_remaining_budget(deadline_s, fresh, sources, t0_wall)
         _done, _pending = await asyncio.wait({_recall_fut}, timeout=_remaining)
         if _recall_fut in _pending:
-            logger.debug("recall arm exceeded remaining budget (%.1fs) -> no-index degrade", _remaining)
+            logger.debug("recall arm exceeded remaining budget (%.1fs)", _remaining)
             _DETACHED.add(_recall_fut)
             _recall_fut.add_done_callback(_reap)
-            idx, info = [], {"lexical": 0, "vector": 0, "mode": "timeout"}
+            idx = early.get("docs") or []
+            info = ({"lexical": len(idx), "vector": 0, "mode": "lexical", "vector_skipped": "late"}
+                    if "docs" in early else {"lexical": 0, "vector": 0, "mode": "timeout"})
         else:
             try:
                 idx, info = _recall_fut.result()
@@ -3001,8 +3331,8 @@ async def asearch_ranked(
     # merge_rank's text half (tokenize + BM25 over every document's title and content: 0.6 to 0.75 s
     # for a broad search, measured) runs in the process lane; dedup and the
     # blend stay here. A dead worker is recorded in _meta (rank_error) and nothing is ranked: the
-    # loop never takes the scoring back. Past _RANK_BUDGET_S the worker is ended and the documents
-    # come back in their unranked (deduplicated) order.
+    # loop never takes the whole scoring back. Past _RANK_BUDGET_S the worker is ended and the
+    # documents are ranked on their titles and body heads here (rank.FALLBACK_BODY_CHARS).
     try:
         ranked = await rank.amerge_rank(results, query, limit, backend_of=backend_of, timeout=_RANK_BUDGET_S)
     except anyio.BrokenWorkerProcess as exc:
@@ -3011,8 +3341,9 @@ async def asearch_ranked(
     except rank.RankTimeout as exc:
         late["rank"] = _RANK_BUDGET_S
         meta["rank_error"] = (f"timeout: the text scoring did not finish within {_RANK_BUDGET_S:g}s; "
-                              "documents in their unranked order")
-        logger.warning("asearch_ranked: rank exceeded %.1fs, returning the unranked order", _RANK_BUDGET_S)
+                              f"documents ranked on titles and the first {rank.FALLBACK_BODY_CHARS} "
+                              "characters of their bodies")
+        logger.warning("asearch_ranked: rank exceeded %.1fs, ranked on titles and body heads", _RANK_BUDGET_S)
         ranked = exc.docs
     _stamp_license(ranked)  # recalled index docs carry no stamp yet (live docs keep theirs)
     meta["deduped"] = {"in": total_in, "out": len(ranked)}
@@ -3124,6 +3455,7 @@ def list_sources(live: Optional[dict] = None, domain: Optional[str] = None,
     needs_credentials, ``explicit_only`` (excluded from broad search, name it to include) plus
     ``explicit_only_reason`` (the WHY string, present only when excluded; the full catalog of
     exclusion reasons search's _meta.excluded_count does not ship per query),
+    ``no_key`` (only while a source that answers nothing without its key has none: what to put where),
     an optional ``param_hint`` (the structured query a VERTICAL source wants — a stock code, a
     ticker, an author's full name — so a named call is filled right the first try; absent for a
     free-text source),
@@ -3156,6 +3488,7 @@ def list_sources(live: Optional[dict] = None, domain: Optional[str] = None,
     keywords, ranked best-first) to get the NARROWED set WITH descriptions; or ``verbose=True`` to
     force descriptions on the full list.
     """
+    from omniseek.core import auth  # local import: avoid package-init cycle
     fails, tracked, as_of = _watchdog_health()
     unmeasured = _watchdog_unmeasured()
     unverified = _watchdog_unverified()
@@ -3203,6 +3536,9 @@ def list_sources(live: Optional[dict] = None, domain: Optional[str] = None,
             "health_as_of": as_of,
             **({"sealed": True, "sealed_reason": _sealed} if _sealed else {}),
         }
+        _missing = auth.no_key(adapter.key_file) if getattr(adapter, "key_file", None) else ""
+        if _missing:
+            entry["no_key"] = _missing   # not asked until this key is here (_dispatch_search)
         # Structured-query hint (the vertical param an agent should put in ``query`` on a NAMED call),
         # present only when the source declares one (see _param_hint). OmniSeek's idiom for a typed
         # per-vertical param schema: it teaches a one-shot-correct named call (e.g. eastmoney wants a
@@ -3370,6 +3706,8 @@ async def _afetch_url_via_adapters_with_reason(
     ``url_reason`` is the first reason an adapter recorded about THIS url (a record whose url is the
     read's own), i.e. an adapter that took the URL as its own and failed on it; a record about another
     address (an RSS bundle's feed it scans for the link) does not count.
+
+    An adapter this deployment has switched off is not tried; when the page is its to read, that is the reason.
     """
     adapters_snapshot = fetch_url_route(url)
     adapter_reason: Optional[str] = None
@@ -3383,6 +3721,13 @@ async def _afetch_url_via_adapters_with_reason(
             adapter_class == "fulltext"
             and _adapter_declares_fetch_url_host(adapter, url)
         )
+        off = switched_off(adapter.name)
+        if off:
+            if _reads_url(adapter, url):
+                adapter_reason = adapter_reason or off
+                url_reason = url_reason or off
+                fulltext_missed = fulltext_missed or fulltext_attempt
+            continue
         search_index_fallback = adapter_class == "search-index" and fulltext_missed
         budget = getattr(adapter, "fetch_timeout", _FETCH_URL_TIMEOUT_S)
 
@@ -3531,8 +3876,10 @@ async def afetch_url_with_reason(url: str) -> "tuple[Optional[Document], Optiona
     URL CACHE: every route passes through here, so this is the one place a successful read is kept
     (``cache.set_url_read``, the whole document, ``cache.URL_READ_TTL`` seconds, keyed by the URL
     without its #fragment, plus the language asked for when there is one, see ``read_language``). A repeat read within that window (an agent's head-then-section calls)
-    comes from the cache and makes no network call. A failed, empty or stand-in read is never kept,
-    nor one whose address carries a credential (it would sit on disk in the cached document).
+    comes from the cache and makes no network call. A failed, empty, stand-in or degraded read (one
+    without its full text for a passing reason, see ``cache.url_read_cacheable``) is never kept, nor
+    one whose address carries a credential (it would sit on disk in the cached document); a kept copy
+    that the same rule refuses is read again.
     A cache that raises is passed over: the read goes out as usual and the trouble is noted. What the
     cache did is reported through ``url_read_receipt`` when the caller opened one. An adapter that
     answers from its own cache says so (``note_source_cache_hit``): the answer is then reported cached,
@@ -3561,6 +3908,11 @@ async def afetch_url_with_reason(url: str) -> "tuple[Optional[Document], Optiona
             # "Verifying your browser"): never hand it back, read the URL again.
             logger.info("url cache: skipped a kept challenge page (%r) %s", marker, url)
             hit = None
+    if hit is not None and not _cache.url_read_cacheable(hit[0]):
+        # A degraded read kept before set_url_read learned to refuse it (12-08: an OpenReview abstract
+        # kept after a PDF 429): read the URL again; a read that degrades again comes back as it is.
+        logger.info("url cache: skipped a kept degraded read %s", url)
+        hit = None
     if hit is not None:
         receipt["cached"] = True
         receipt["fetched_at"] = hit[1]
@@ -3617,6 +3969,10 @@ async def _afetch_url_live_with_reason(url: str) -> "tuple[Optional[Document], O
     with _registry_lock:
         adapters_snapshot = list(_adapters.values())
     if _has_declared_fetch_url_owner(url, adapters_snapshot):
+        owners = [a for a in adapters_snapshot if _adapter_declares_fetch_url_host(a, url)]
+        if adapter_reason is None and all(_fetch_url_adapter_class(a) == "search-index" for a in owners):
+            adapter_reason = (f"no source reads this page: {', '.join(a.name for a in owners)} finds pages of this "
+                              "site through a search engine and gives their summaries only")
         return None, adapter_reason
     # No adapter claimed it. LAST RESORT: a generic web read, diag armed to capture its failure reason.
     # Lazy import keeps bs4 off the hot adapter path.
@@ -3640,7 +3996,7 @@ async def _afetch_url_live_with_reason(url: str) -> "tuple[Optional[Document], O
 
 # one JSON line per live generic web read in <logs>/web-reads.log: the
 # url (credential values masked by omniseek.redact, OmniSeek's one list), which path answered
-# (render:plain / render:jina / format:json), how many characters came back, how long it took, or
+# (render:plain / render:jina / render:data / format:json), how many characters came back, how long it took, or
 # why nothing came back. No body. infra_jobs.rotate_logs caps it like every other eye log. Before
 # this, the generic read left no record: sampling pages for the extractor comparison had to dig
 # URLs out of worker transcripts, and an Anubis wall read back as content showed nowhere.
@@ -3678,13 +4034,21 @@ async def _asafe_health(adapter: SourceAdapter) -> tuple[Optional[bool], str]:
     stands, and a True is never touched. So an adapter that reads every failure as "down" (most of
     them: the shared http helpers return None on a 429) still reports a rate limit as not verified.
     The ledger rides a ContextVar: the awaits of the check and the legacy-lane thread of a blocking
-    source's sync ``health_check`` (anyio runs it in a copy of this context) all record into it."""
-    with _probe.watching() as led, _guard.initiator("健康检查"), backup_route.source(getattr(adapter, "name", None)):
+    source's sync ``health_check`` (anyio runs it in a copy of this context) all record into it.
+    For the same reason many of them have no HTTP status to give ("no results envelope" for a refused key):
+    a failed check gets the last one its requests met."""
+    from omniseek.core import diag
+    with diag.tap() as seen, _probe.watching() as led, _guard.initiator("health check"), \
+            backup_route.source(getattr(adapter, "name", None)):
         try:
             ok, msg = await adapter.ahealth_check()
         except Exception as exc:  # noqa: BLE001
             ok, msg = False, f"health_check raised: {type(exc).__name__}: {exc}"
-    return _probe.reread(ok, msg, led)
+    ok, msg = _probe.reread(ok, msg, led)
+    met = [r["status"] for r in seen if isinstance(r.get("status"), int) and r["status"] >= 400]
+    if met and not ok and not re.search(rf"\b{met[-1]}\b", msg or ""):
+        msg = f"{msg} (HTTP {met[-1]})"
+    return ok, msg
 
 
 _HEALTH_TIMEOUT_S = 25   # DEFAULT per-source hard cap for a LIVE health probe. Bounds a genuinely

@@ -27,7 +27,7 @@ import logging
 from typing import Optional
 
 
-from omniseek.core import diag, http
+from omniseek.core import diag, http, portal
 from omniseek.core.normalize import Document
 from omniseek.core.sources.api._bulk_funding import UA, BulkFundingBase, is_ai_relevant, year_of
 
@@ -67,14 +67,10 @@ class SSHRCAwardsAdapter(BulkFundingBase):
         role = (row.get("Role-Rôle") or "").strip()
         year = (row.get("Fiscal_Year-Exercice_financier") or "").strip()
         cle = (row.get("cle") or "").strip()
-        parts = [f"SSHRC 经费. 获奖人: {name} ({inst}{', ' + province if province else ''}). "
-                 f"Program: {program}." + (f" 角色: {role}." if role else "")]
-        if discipline or area:
-            parts.append(f"学科: {discipline}. 方向: {area}.")
-        if amount:
-            parts.append(f"金额: CAD {amount}.")
-        if keywords:
-            parts.append(f"关键词: {keywords}.")
+        # A line without labels: a label's words ("project", "status") would match every query that has them.
+        parts = [" · ".join(x for x in (
+            "SSHRC", f"{name} ({inst}{', ' + province if province else ''})" + (f", {role}" if role else ""),
+            program, discipline, area, f"CAD {amount}" if amount else "", keywords) if x) + "."]
         return Document(
             source=self.name,
             source_id=f"sshrc:{self._version}:{cle or (name + title)[:48]}",
@@ -110,32 +106,21 @@ class SSHRCAwardsAdapter(BulkFundingBase):
         return _FALLBACK_CSV
 
     async def _abuild_subset_docs(self) -> list[Document]:
-        """Async ``_build_subset_docs`` The RAW httpx.get -> http.aget (the shared async leaf): the
-        FY2024 CSV is ~6.9MB, well under http's 30MB cap, so routing through it gains the pooled client +
-        SSRF guard + cache_only for free; http.aget already logs + diag.notes a network / non-2xx failure
-        (label "http.get"), so a None here is the same failure -> [] contract. The decode is kept EXACT as
-        r.content.decode("utf-8-sig") (NOT aget_text: the BOM strip must stay explicit, else the first
-        column header would keep its BOM), inside a try so a corrupt body -> [] like the sync path. The
-        csv parse + row mapping are pure CPU, byte-identical, and stay ON the loop."""
+        """The FY2024 CSV is ~6.9MB, well under http's 30MB cap, so it goes through http.aget (pooled
+        client, SSRF guard, cache_only), which logs and notes a network or non-2xx failure itself (a None
+        here -> []). The decode, the csv parse and the row mapping run in a worker process
+        (portal.run_bulk); a corrupt body -> []."""
         url = await self._aresolve_csv_url()
         resp = await http.aget(url, headers={"User-Agent": UA}, timeout=85, follow_redirects=True)
         if resp is None:
             logger.warning("sshrc_awards: CSV fetch failed or unavailable (%s)", url)
             return []
         try:
-            text = resp.content.decode("utf-8-sig", errors="replace")
-        except Exception as exc:  # noqa: BLE001 — a corrupt body -> [] (the contract), mirrors the sync try
-            logger.warning("sshrc_awards: CSV decode failed (%s): %s", url, exc)
+            docs = await portal.run_bulk(_subset_of, resp.content)
+        except Exception as exc:  # noqa: BLE001 — a corrupt body -> [] (the contract)
+            logger.warning("sshrc_awards: CSV parse failed (%s): %s", url, exc)
             diag.note("sshrc_awards.csv", url=url, status=resp.status_code, exc=exc)
             return []
-        docs: list[Document] = []
-        for row in csv.DictReader(io.StringIO(text)):
-            if is_ai_relevant(row.get("Title-Titre"), row.get("Keywords-Mots-clés"),
-                              row.get("SSHRC_Discipline_EN"), row.get("SSHRC_Area_of_Research"),
-                              row.get("CRDC_Field_of_Research")):
-                d = self._row_to_doc(row)
-                if d is not None:
-                    docs.append(d)
         logger.info("sshrc_awards: built %d comp-ling/NLP docs from FY2024", len(docs))
         return docs
 
@@ -144,6 +129,21 @@ class SSHRCAwardsAdapter(BulkFundingBase):
         if isinstance(data, dict) and (data.get("result") or {}).get("resources"):
             return True, "OK (open.canada package_show resolves)"
         return False, "package_show did not resolve resources"
+
+
+def _subset_of(content: bytes) -> list[Document]:
+    """Runs IN a worker process: the AI/NLP rows of the annual CSV. The BOM is stripped here, or the first
+    column's name would keep it."""
+    source = SSHRCAwardsAdapter()
+    docs: list[Document] = []
+    for row in csv.DictReader(io.StringIO(content.decode("utf-8-sig", errors="replace"))):
+        if is_ai_relevant(row.get("Title-Titre"), row.get("Keywords-Mots-clés"),
+                          row.get("SSHRC_Discipline_EN"), row.get("SSHRC_Area_of_Research"),
+                          row.get("CRDC_Field_of_Research")):
+            d = source._row_to_doc(row)
+            if d is not None:
+                docs.append(d)
+    return docs
 
 
 from omniseek.core.fetcher import register_adapter  # noqa: E402

@@ -1,35 +1,16 @@
-"""小红书 (xiaohongshu.com) adapter — CDP-based, uses the operator's logged-in session.
+"""小红书 (xiaohongshu.com) adapter: reads through the user's own logged-in browser.
 
-Connects (via `cdp_call`) to the persistent real Chrome over CDP and drives a
-search inside the logged-in session.
+Connects (via `cdp_call`) to a persistent real Chrome over CDP and searches inside the logged-in session, at the
+pace and by the path of a person. It only reads: it never likes, follows, comments or posts. The site watches how
+a page is used more than which driver uses it, hence:
+1. **Navigation**: go to the homepage first, move the mouse to the search box, click, type the query character by
+   character, press Enter (instead of `goto(search_result?keyword=...)`).
+2. **Pace**: randomized log-normal delays, reading dwell, and multi-step scrolling (see `_human`).
+3. **Frequency gate**: 6h content cache, a min-interval between live calls, and a multi-hour hard backoff when a
+   login wall or a captcha is seen.
+4. **patchright** drop-in in `_cdp.py`.
 
-## 🔒 SEALED 2026-05-29 → phase 13 stealth overhaul
-
-This adapter was sealed after 小红书 officially warned that automated browsing
-was detected (ban risk). Two research passes (red team + blue team)
-concluded:
-- The `connect_over_cdp` + **real Chrome + real profile + real residential IP**
-  base is the *correct* stealth foundation (MediaCrawler 30k★ uses the same).
-- The `Runtime.enable` CDP leak is **already fixed on our Chrome 148**
-  (empirically A/B-verified: both vanilla playwright and patchright undetected).
-- The real detection vector was the **behavioral layer**: direct-goto search
-  URLs, a fixed 3.5s wait, zero mouse/scroll/dwell, and no rate limiting.
-
-phase 13 fixes (this file):
-1. **Human navigation** — go to the homepage first, move the mouse to the
-   search box, click, type the query character-by-character, press Enter
-   (instead of `goto(search_result?keyword=...)`).
-2. **Human behavior** — randomized log-normal delays, reading dwell, and
-   multi-step scrolling (see `_human`).
-3. **Frequency gate** — 6h content cache, a min-interval burst guard, and a
-   multi-hour hard backoff if a login wall / captcha is seen.
-4. **patchright** drop-in in `_cdp.py` (defense-in-depth).
-
-✅ UN-SEALED 2026-05-29 — offline checks + ONE clean burner test on rednote.com
-(24 real "读博" results, no captcha / login wall / risk signal) passed, with
-operator approval. The conservative frequency gate (6h cache, 15s min-interval,
-6h captcha backoff) keeps live usage human-paced. Re-seal in an emergency:
-set `_SEALED = True` (makes every entry point inert, zero CDP / zero network).
+`_SEALED = True` closes every entry point (zero CDP, zero network), whatever is registered.
 """
 
 from __future__ import annotations
@@ -49,12 +30,12 @@ from bs4 import BeautifulSoup
 import anyio
 
 from omniseek.core import cache, diag, portal
+from omniseek.core.cache import CacheOnlyMiss
 from omniseek.core.sources._base import SourceBase
 from omniseek.core.normalize import Document, mk_signal
 from omniseek.core.sources.walled import _cdp, _human
 from omniseek.core.sources.walled._cdp import (
     VIDEO_PLAYER_SELECTORS,
-    CacheOnlyMiss,
     attach_video_sniffer,
     cdp_call,
     cdp_health,
@@ -104,38 +85,13 @@ def _goto_note_dual_host(page, url: str) -> None:
                   body="rednote.com goto failed at the network layer; retrying the tokened note on xiaohongshu.com (guest-readable)")
     page.goto(fallback, wait_until="domcontentloaded", timeout=30000)
 
-# Isolated xhs-ONLY CDP Chrome — port 9223, fresh <root>/chrome-xhs profile
-# (launchd com.omniseek.cdp.xhs). PHYSICALLY separate from the shared 9222 Chrome
-# (zhihu/一亩三分地/大号 residue) so the 小号 gets a fresh b1 and never re-exposes the
-# other CDP sources. See scripts/launch_cdp_xhs.sh + the safety research note.
+# Xiaohongshu has a Chrome of its own: port 9223, profile <root>/chrome-xhs, apart from the one on 9222 that holds
+# the other logins. The site ties its accounts to the device it saw them on, so two of them in one profile are
+# linked, and what happens to one can reach the other. A profile of its own lowers that risk and does not remove it:
+# the machine and its network address stay the same.
 _XHS_CDP_URL = "http://127.0.0.1:9223"
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 🔓 UN-SEALED 2026-05-29 after the stealth overhaul + a CLEAN single burner
-# test (rednote.com, 24 real results, no captcha / no login wall / no risk
-# signal — operator-approved). The frequency gate below keeps usage human-paced.
-# EMERGENCY RE-SEAL: set _SEALED = True — every entry point goes inert
-# (zero CDP / zero network) regardless of registration.
-# 🔒 RE-SEALED 2026-05-31: 大号 got 违规处理 because the SHARED 9222 profile had both
-#    大号 + 小号 logged in → device graph linked them. (History; see git/research note.)
-# 🔓 UN-SEALED 2026-06-03 — the operator's INFORMED decision (D), executed the SAFEST way:
-#    a FULLY ISOLATED instance, NOT the shared 9222 profile.
-#    • Dedicated Chrome on port 9223 + fresh <root>/chrome-xhs profile (NEVER had
-#      the 大号; launchd com.omniseek.cdp.xhs) → fresh b1, and zhihu/一亩三分地 are
-#      NOT re-exposed. The 小号 logs in fresh here via VNC.
-#    • READ-ONLY only — this adapter never likes/follows/comments/posts.
-#    • Frequency gate below keeps it human-paced.
-# ⚠️ HONEST RESIDUAL RISK (xhs-safety research wf_d76576c5 →
-#    docs/platform-notes/xiaohongshu-safety-research.md): "万无一失" is NOT
-#    achievable on this host. Two IRREDUCIBLE high-magnitude risks remain:
-#    (1) the server-side device-graph edge (大号↔小号↔device/IP, written when the 大号
-#        was penalized — no client action erases it); (2) hardware-fingerprint sameness
-#        (Canvas/WebGL/audio/CPU of this physical machine, identical regardless of
-#        profile/IP); + same egress IP as the 大号. Net: this LOWERS the probability of
-#        active punishment, it does NOT sever the association. The operator accepts this
-#        residual (informed choice 2026-06-03).
-# EMERGENCY RE-SEAL: set _SEALED = True — every entry point inert (zero CDP / zero network).
-# ──────────────────────────────────────────────────────────────────────────────
+# True closes every entry point (zero CDP, zero network), whatever is registered.
 _SEALED = False
 # Time the search flow may spend reaching the homepage, retries included (_cdp.goto_retrying). The
 # flow runs under cdp_call(timeout=150); the steps after the homepage need at most about 61 s in the
@@ -143,7 +99,7 @@ _SEALED = False
 # 10 s of dwell, typing and four scrolled screens, from _human's fast bounds), and connecting to the
 # browser up to 10 s: 150 - 61 - 10 = 79, kept at 75 so the flow ends on its own, not on the cap.
 _NAV_BUDGET_S = 75.0
-_SEALED_MSG = "xiaohongshu adapter SEALED (小红书封号风险) — no browsing performed"
+_SEALED_MSG = "xiaohongshu is closed in its source file (_SEALED): the site was not asked"
 
 # ── frequency gate + anomaly backoff (account safety) ─────────────────────────
 CACHE_TTL = 21600          # 6h — identical queries hit cache, no live request
@@ -161,7 +117,7 @@ _USE_XHR_CAPTURE = True
 # _load_comments' expander-click loop + the DOM bs4 harvest. We FORGE nothing (the page fetches its
 # own signed comment pages on scroll; we read the responses, same pattern as the search capture),
 # and we do FEWER interactions than _load_comments (no expander clicks) -> faster AND lighter on the
-# 小号. The body text stays a DOM read (#detail-title / #detail-desc); there is no note-body XHR. The
+# account. The body text stays a DOM read (#detail-title / #detail-desc); there is no note-body XHR. The
 # 2026-06-18 probe also said rednote has no __INITIAL_STATE__; it read the global with page.evaluate in
 # patchright's isolated world, where no page global is ever visible (2026-10-24). The note page's HTML
 # carries window.__INITIAL_STATE__ with the note's full imageList (2026-10-08, read by
@@ -314,7 +270,7 @@ def _state_note_from_html(html: str, note_id: str | None) -> dict | None:
 
 # ── authors and profile pages ──────────────────────────────────────────────────────────────────
 # A user id is 24 hex characters, like a note id. Profile links are built on rednote.com, where the
-# 小号's session lives (a xiaohongshu.com profile link is read there too, see _read_url). A profile
+# account's session lives (a xiaohongshu.com profile link is read there too, see _read_url). A profile
 # link carries the xsec_token the platform handed out with the author when there was one; the
 # xsec_source names where it came from, as the front end's own links do.
 _PROFILE_PATH_RE = re.compile(r"^/user/profile/([0-9a-f]{24})/?$")
@@ -1049,14 +1005,14 @@ def _note_scene(page, boxes: list, responses: list) -> None:
 # Jittered min-interval between LIVE calls (burst guard). A FIXED interval is itself a bot
 # signature (humans aren't metronomic), so roll a fresh value per call. The operator set the 5-11s
 # band (2026-06-11): no fixed signature, ~1.7x faster than a fixed 15s, still leaves a safety
-# margin on the penalized 小号 (vs a flat 5s).
+# margin on the account (vs a flat 5s).
 MIN_INTERVAL_LO, MIN_INTERVAL_HI = 5.0, 11.0
 # Additive-only anti-ban jitter ON TOP of the operator's tuned 5-11s base band (never replaces it).
 # Rationale: the base band is already non-metronomic, but its 5-11s spread is itself a learnable
 # fingerprint over many calls (a fixed-width uniform has a recognizable shape). This adds a small,
 # right-skewed extra wait that ONLY ever LENGTHENS the gap; the floor stays 5s and the resulting
 # interval is always >= a plain base-band draw, so the change is strictly more human and can never
-# burst the penalized 小号. Capped well under _GATE_QUEUE_TIMEOUT (75s) so the worst case
+# burst the account. Capped well under _GATE_QUEUE_TIMEOUT (75s) so the worst case
 # (11 + EXTRA_JITTER_MAX) leaves ample headroom and never starves a queued live call into a []
 # (preserves breadth, 铁律 1). Tiny floor keeps it non-degenerate; lognormal gives the human long tail.
 EXTRA_JITTER_MIN, EXTRA_JITTER_MAX = 0.0, 4.0
@@ -1070,7 +1026,7 @@ _consec_cdp_err = 0          # consecutive cdp_call failures (NOT login walls) �
 _CDP_ERR_THRESHOLD = 3       # sustained CDP failures look like an anomaly worth backing off
 
 
-# Single-flight slot for LIVE 小号 calls. The isolated 9223 小号 Chrome serves ONE flow at a
+# Single-flight slot for LIVE calls. The 9223 Chrome serves ONE flow at a
 # time ("9223 pool = 1"), and a single Chrome's CDP message pump is single-threaded anyway, so
 # concurrent name-called walled requests (the operator's planned parallel walled) must QUEUE — never
 # race. This lock serializes them; the min-interval is enforced by WAITING in that queue.
@@ -1081,20 +1037,20 @@ _GATE_QUEUE_TIMEOUT = 75.0   # max a queued live call waits for the slot before 
 
 @contextmanager
 def _live_slot(timeout: float = _GATE_QUEUE_TIMEOUT):
-    """Acquire the single live-call slot for the isolated 小号 Chrome (9223): serialize every
+    """Acquire the single live-call slot for the 9223 Chrome: serialize every
     live call + enforce the jittered min-interval by WAITING in a queue, never by rejecting.
 
     Two concurrency faults this rules out: (a) rejecting drops BREADTH — a concurrent name-called
     xhs call within the interval would get [] (silently, looking like 'no results') instead of
     waiting its turn (铁律 1); (b) a NON-ATOMIC check-then-act lets two concurrent calls both pass
-    the check before either marks, then fire at once → a burst that bans the penalized 小号. Here
+    the check before either marks, then fire at once → a burst that bans the account. Here
     both are impossible: one flow at a time,
     each spaced a full jittered interval AFTER the previous flow ended.
 
     Yields ``(ok, reason)``. On ok=True the caller runs its live flow inside the ``with``; the
     slot auto-releases on EVERY exit (return / exception) so it can never deadlock. ``backoff``
     is a hard stop (not queued). On timeout the caller honestly returns []/None (overflow that
-    the one 小号 Chrome physically cannot serve fast — the correct ceiling, not a silent drop)."""
+    the one Chrome physically cannot serve fast — the correct ceiling, not a silent drop)."""
     global _last_live_call, _next_interval
     now = time.time()
     with _rate_lock:
@@ -1134,7 +1090,7 @@ def _trip_backoff(reason: str) -> None:
 def _note_cdp_result(ok: bool) -> None:
     """Track consecutive CDP failures (timeouts / wedged Chrome / captcha-throws — NOT clean
     login walls, which back off on their own). Sustained failures trip the same hard backoff
-    so we stop retrying the walled 小号 site every MIN_INTERVAL (account safety)."""
+    so we stop retrying the site every MIN_INTERVAL (account safety)."""
     global _consec_cdp_err
     with _rate_lock:
         if ok:
@@ -1327,7 +1283,7 @@ _DECLARED_JS = r"""
 # Reply-expander matcher (text-based, class-name-proof). Deliberately reply-anchored
 # ("展开 X 条回复" / "更多回复" / "查看…回复" / "加载更多") so it never clicks a bare "回复"
 # (which would open a reply BOX — an interaction) or "查看全部评论" (which can navigate away).
-# The 小号 reads on rednote.com, whose interface may be English: "View 6 replies", "View more
+# The account reads on rednote.com, whose interface may be English: "View 6 replies", "View more
 # replies", "Show more replies", "Load more" (2026-11-11); a bare "Reply" stays unmatched.
 _EXPANDER_JS_RE = (r"""/展开|更多回复|加载更多|查看.{0,8}回复"""
                    r"""|\bview\s+(\d+\s+|more\s+)?repl(y|ies)\b|\bshow\s+more\s+repl(y|ies)\b"""
@@ -1482,8 +1438,8 @@ class XiaohongshuAdapter(SourceBase):
             # A cache-only collect that missed is a miss, not a browser failure: stop BEFORE the
             # live slot. Going on into cdp_call raises
             # CacheOnlyMiss, which the except below would count as a CDP failure; three such
-            # collects in 20s tripped the 6h 小号 backoff (2026-10-07 17:45 CST).
-            diag.note("xiaohongshu.cache_only", body="cache-only collect: no cached result yet (no live call, not a query miss)")
+            # collects in 20s tripped the 6h account backoff (2026-10-07 17:45 CST).
+            cache.not_kept()
             return []
 
         with _live_slot() as (ok, why):
@@ -1495,7 +1451,7 @@ class XiaohongshuAdapter(SourceBase):
             return self._search_live(query, limit, key)
 
     def _search_live(self, query: str, limit: int, key: str) -> list[Document]:
-        """Live (CDP) half of search(), run while holding the single 小号 slot (_live_slot
+        """Live (CDP) half of search(), run while holding the single live slot (_live_slot
         serializes + rate-gates it). Split out so the slot's ``with`` auto-releases on EVERY
         return path below — no manual release bookkeeping, so no deadlock."""
         # C: accumulate items from EVERY /search/notes XHR the page fires (one per scroll
@@ -1638,7 +1594,7 @@ class XiaohongshuAdapter(SourceBase):
             _note_cdp_result(True)
         except Exception as exc:  # noqa: BLE001
             if not isinstance(exc, CacheOnlyMiss):  # a suppressed live call says nothing about Chrome
-                _note_cdp_result(False)  # sustained CDP failures trip backoff (don't hammer 小号)
+                _note_cdp_result(False)  # sustained CDP failures trip backoff (leave the account alone)
             logger.warning("Xiaohongshu search failed: %s", exc)
             diag.note("xiaohongshu.cdp", exc=exc, body="CDP search flow raised (9223 Chrome wedged / timeout?)")
             return []
@@ -1652,10 +1608,11 @@ class XiaohongshuAdapter(SourceBase):
         if status == "login":
             _trip_backoff("login wall during search")
             logger.warning("Xiaohongshu login wall — re-login needed in CDP Chrome")
-            # THE key legibility fix: a logged-out 小号 session looked identical to a query miss.
+            # THE key legibility fix: a logged-out session looked identical to a query miss.
             diag.note("xiaohongshu.login_wall",
-                      body="小号 logged OUT of the isolated 9223 CDP Chrome — re-login required (QR via login_qr, or VNC). "
-                           "xiaohongshu data path is DARK until then (this is NOT a query miss / empty result).")
+                      body="the account is logged OUT of the isolated 9223 CDP Chrome — log in again (QR via login_qr, or by "
+                           "hand in that Chrome). xiaohongshu data path is DARK until then (this is NOT a query miss / "
+                           "empty result).")
             return []
         if status == "nav":
             # html carries the URL the page stayed on. Not a query miss and not a login wall:
@@ -1728,8 +1685,8 @@ class XiaohongshuAdapter(SourceBase):
             return None
         if cache.cache_only():
             # Same reason as in search(): a cache-only read never reaches the browser, so it
-            # must not enter the live slot or count against the 小号.
-            diag.note("xiaohongshu.cache_only", url=url, body="cache-only read: no live call")
+            # must not enter the live slot or count against the account.
+            cache.not_kept(url)
             return None
 
         with _live_slot() as (ok, why):
@@ -1744,9 +1701,9 @@ class XiaohongshuAdapter(SourceBase):
 
     def _fetch_profile_live(self, url: str, user_id: str) -> Document | None:
         """Read one author's profile page (``/user/profile/<id>`` on either host) while holding the
-        single 小号 slot: nickname, bio, the three numbers, and the posted notes, one card per line.
+        single live slot: nickname, bio, the three numbers, and the posted notes, one card per line.
 
-        The page is opened on rednote.com (the 小号's session; a xiaohongshu.com link is moved there
+        The page is opened on rednote.com (the account's session; a xiaohongshu.com link is moved there
         with its query, like a note link, and falls back to xiaohongshu.com only at the network
         layer). The profile and the first notes come from the page's own ``__INITIAL_STATE__`` (in
         the page HTML, see _state_from_html); the rest of the list from the page's own user_posted
@@ -1855,13 +1812,14 @@ class XiaohongshuAdapter(SourceBase):
             diag.note("xiaohongshu.login_wall" if status == "login" else "xiaohongshu.risk", url=url,
                       body=(f"profile read hit a {why}"
                             + (f" ({answers['refused']})" if answers["refused"] else "")
-                            + "; live 小号 calls paused 6 h. A login wall needs a re-login (QR via login_qr, or VNC)."))
+                            + "; live calls of the account paused 6 h. A login wall needs a new login (QR via "
+                              "login_qr, or by hand in the 9223 Chrome)."))
             if status != "ok":
                 return None
         if status == "guest_wall":
             diag.note("xiaohongshu.guest_wall", url=url,
                       body="the profile page landed on xiaohongshu.com and was shown to a GUEST behind a "
-                           "login wall (rednote.com unreachable); nothing charged to the 小号")
+                           "login wall (rednote.com unreachable); nothing charged to the account")
             return None
         if status == "refused":
             diag.note("xiaohongshu.refused", url=url, body=_refused_reason(html))
@@ -1915,9 +1873,9 @@ class XiaohongshuAdapter(SourceBase):
         )
 
     def _fetch_url_live(self, url: str) -> Optional[Document]:
-        """Live (CDP) half of fetch_url(), run while holding the single 小号 slot (see
+        """Live (CDP) half of fetch_url(), run while holding the single live slot (see
         _search_live / _live_slot). The ``with`` auto-releases on every return path below."""
-        # This adapter owns rednote.com and xiaohongshu.com URLs (see fetch_url). The 小号's login session lives on rednote.com only,
+        # This adapter owns rednote.com and xiaohongshu.com URLs (see fetch_url). The account's login session lives on rednote.com only,
         # so a xiaohongshu.com NOTE link is navigated to https://www.rednote.com/explore/<id> with
         # its query string kept (xsec_token, xsec_source, ...). Read as given, xiaohongshu.com
         # showed this Chrome the GUEST view: first comment page only, and the reply expanders send
@@ -2019,7 +1977,7 @@ class XiaohongshuAdapter(SourceBase):
                 has_content = False
             if not has_content and _login_wall(page):
                 if (urlparse(page.url or "").hostname or "").endswith("xiaohongshu.com"):
-                    # The 小号 session lives on rednote.com; a wall on a page that LANDED on
+                    # The account session lives on rednote.com; a wall on a page that LANDED on
                     # xiaohongshu.com (the network-layer fallback, or a non-note link there) is the
                     # GUEST view of one link, so it must not trip the 6h account backoff.
                     return ("guest_wall", None, [], {}, (None, None))
@@ -2082,13 +2040,13 @@ class XiaohongshuAdapter(SourceBase):
             _note_cdp_result(True)
         except Exception as exc:  # noqa: BLE001
             if not isinstance(exc, CacheOnlyMiss):  # a suppressed live call says nothing about Chrome
-                _note_cdp_result(False)  # sustained CDP failures trip backoff (don't hammer 小号)
+                _note_cdp_result(False)  # sustained CDP failures trip backoff (leave the account alone)
             logger.warning("Xiaohongshu fetch_url failed: %s", exc)
             diag.note("xiaohongshu.cdp", exc=exc, body="CDP fetch_url flow raised (9223 Chrome wedged / timeout?)")
             return None
 
         # Unpacked OUTSIDE the CDP try on purpose. The shape of our own return tuple is OUR bug;
-        # inside that try a ValueError here is charged to the browser -- it trips the 小号 backoff
+        # inside that try a ValueError here is charged to the browser -- it trips the account backoff
         # and files a diagnostic blaming a wedged Chrome. Out here it surfaces as an adapter error
         # the fetcher records with a real traceback.
         status, html, images, cdata, video = flow_result
@@ -2099,18 +2057,18 @@ class XiaohongshuAdapter(SourceBase):
             login_log.record("xiaohongshu", "out", by="adapter", path="fetch_url", marks=fetch_marks)
             _trip_backoff("login wall during fetch_url")
             diag.note("xiaohongshu.login_wall",
-                      body="小号 logged OUT of the 9223 CDP Chrome — re-login required (QR via login_qr, or VNC; "
-                           "note body unreadable until then)")
+                      body="the account is logged OUT of the 9223 CDP Chrome — log in again (QR via login_qr, or by hand "
+                           "in that Chrome; note body unreadable until then)")
             return None
         if status == "guest_wall":
             diag.note("xiaohongshu.guest_wall", url=url,
                       body="the page landed on xiaohongshu.com (rednote.com unreachable, or not a note "
-                           "link) and was shown to a GUEST behind a login wall (the 小号 session lives "
-                           "on rednote.com). Nothing charged to the 小号; re-find the note "
+                           "link) and was shown to a GUEST behind a login wall (the account session lives "
+                           "on rednote.com). Nothing charged to the account; re-find the note "
                            "with omniseek_search(sources=['xiaohongshu']) and read the rednote.com link it returns.")
             return None
         if status == "refused":
-            # The platform's word on this link, not on the session: nothing is charged to the 小号.
+            # The platform's word on this link, not on the session: nothing is charged to the account.
             diag.note("xiaohongshu.refused", url=url, body=_refused_reason(_nav["landed"]))
             return None
         if status != "ok" or not html:
@@ -2237,7 +2195,7 @@ class XiaohongshuAdapter(SourceBase):
         not xiaohongshu, so a reachable one is None (not verified), never True.
         """
         if _SEALED:
-            return False, "SEALED (小红书封号风险): disabled until CDP is undetectable"
+            return False, _SEALED_MSG
         cdp_ok, cdp_msg = cdp_health(_XHS_CDP_URL, ensure=True)
         if not cdp_ok:
             return False, f"CDP not reachable: {cdp_msg}"

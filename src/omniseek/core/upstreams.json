@@ -87,13 +87,13 @@
     "max_concurrency": "未公布",
     "min_interval_s": 0.01,
     "windows": [],
-    "daily_quota": "with a free key $1.00/day (10,000 credits); without a key $0.10/day (1,000 credits); resets midnight UTC. Cost per call: get-by-id free, list+filter $0.0001, search $0.001, content download $0.01",
+    "daily_quota": "with a free key $1.00/day (10,000 credits); without a key $0.10/day (1,000 credits); resets at midnight UTC by the documentation, the keyless one at the moment x-ratelimit-reset reports, which differs by network address. Cost per call: get-by-id free, list+filter $0.0001, search $0.001, content download $0.01",
     "auth": "a free key raises the daily budget 10x; keyed and keyless budgets are counted apart",
     "quote": "making more than 100 requests per second",
     "url": "https://help.openalex.org/api-reference/authentication",
     "checked": "2026-09-28",
     "where_checked": "max concurrency: not stated on the authentication, pricing, example-costs or LLM quick reference pages",
-    "notes": "Pricing: help.openalex.org/access/pricing/ (2026-08-11) and /access/example-costs/ (2026-08-09); authentication page updated 2026-08-19. Headers observed 2026-09-28 on a keyless call: x-ratelimit-limit 1000, x-ratelimit-limit-usd 0.1, x-ratelimit-remaining, x-ratelimit-remaining-usd, x-ratelimit-reset (s to midnight UTC), x-ratelimit-cost-usd, x-ratelimit-credits-used. GET /rate-limit needs a key (401 without). Largest page (works list): per-page 100, `page` pages on to the first 10,000 results; per-page 200 is deprecated legacy (https://docs.openalex.org/how-to-use-the-api/get-lists-of-entities/paging, read 2026-12-01). The openalex source pages when asked for more than 100; each page is one search call of the daily budget."
+    "notes": "Pricing: help.openalex.org/access/pricing/ (2026-08-11) and /access/example-costs/ (2026-08-09); authentication page updated 2026-08-19. Headers observed 2026-09-28 on a keyless call: x-ratelimit-limit 1000, x-ratelimit-limit-usd 0.1, x-ratelimit-remaining, x-ratelimit-remaining-usd, x-ratelimit-reset (seconds; read 2026-12-24 from two addresses at 11:34 UTC: 32466 and 77703, so not midnight UTC), x-ratelimit-cost-usd, x-ratelimit-credits-used. GET /rate-limit needs a key (401 without). Largest page (works list): per-page 100, `page` pages on to the first 10,000 results; per-page 200 is deprecated legacy (https://docs.openalex.org/how-to-use-the-api/get-lists-of-entities/paging, read 2026-12-01). The openalex source pages when asked for more than 100; each page is one search call of the daily budget."
    },
    "gate": {
     "max_inflight": 16,
@@ -1119,7 +1119,7 @@
      "blind", "glassdoor", "hardwarezone", "linkedin_posts", "maimai", "quora", "x_search",
      "xiaohongshu_search", "yipin_search", "zhihu_search", "nowcoder"
    ],
-   "tools": ["search-index venues and nowcoder site search (shared web-search backend)"],
+   "tools": ["search-index venues, nowcoder site search and, when the caller names reddit, reddit-wide search (shared web-search backend)"],
    "terms": {
     "max_concurrency": "未公布",
     "min_interval_s": "未公布",
@@ -1338,10 +1338,11 @@
     "min_interval_s": "未公布",
     "windows": "未公布",
     "daily_quota": "未公布",
-    "auth": "未公布",
-    "url": "https://gtr.ukri.org/resources/gtrapi2.html",
-    "checked": "2026-09-28",
-    "where_checked": "no number; users are asked not to flood the service"
+    "auth": "none: no API key or account",
+    "quote": "We apply rate limits on API usage to protect service availability",
+    "url": "https://gtr.ukri.org/find-research-and-innovation/getting-started-with-the-gtr-api",
+    "checked": "2026-12-22",
+    "where_checked": "no number published (the guide page and https://gtr.ukri.org/openapi.yaml, which lists a 429 answer); the v2 API at /gtr/api answers 410 since it was replaced by /api/v3"
    }
   },
   "cordis": {
@@ -1763,7 +1764,7 @@
    }
   },
   "goofish": {
-   "name": "闲鱼 goofish.com (logged-in 小号 on the shared 9222 browser)",
+   "name": "闲鱼 goofish.com (logged-in account on the shared 9222 browser)",
    "kind": "walled",
    "hosts": ["www.goofish.com", "h5api.m.goofish.com"],
    "sources": ["xianyu"],
@@ -1781,7 +1782,7 @@
    "gate": {
     "max_inflight": 1,
     "min_interval_s": 5.0,
-    "provisional": "2026-10-24: one at a time on the 小号; starts at least 5 s apart, the upper end of the 3 to 5 s a third-party 闲鱼 tool advises (seen only in a web-search summary, not opened). Recalibrate two weeks after going live from <state>/xianyu/risk-events.jsonl: no trip keeps it, any trip doubles min_interval_s (and halves the source's daily cap); the reading goes into brain note eye-recon-xianyu"
+    "provisional": "2026-10-24: one at a time on the account; starts at least 5 s apart, the upper end of the 3 to 5 s a third-party 闲鱼 tool advises (seen only in a web-search summary, not opened). Recalibrate two weeks after going live from <state>/xianyu/risk-events.jsonl: no trip keeps it, any trip doubles min_interval_s (and halves the source's daily cap); the reading goes into brain note eye-recon-xianyu"
    }
   },
   "smzdm_api": {
@@ -2881,7 +2882,43 @@
     "url": "https://blog.iclr.cc/robots.txt",
     "checked": "2026-09-28",
     "where_checked": "ordinary web pages / RSS or Atom feeds, not an API: no published request rate or quota. Checked: robots.txt of each host (2026-09-28 sweep); Crawl-delay enforced as host gates (design decision, 2026-09-29): blog.iclr.cc 20s, blog.icml.cc 20s, blog.neurips.cc 20s",
-    "robots_crawl_delay_s": {"blog.iclr.cc": 20.0, "blog.icml.cc": 20.0, "blog.neurips.cc": 20.0}
+    "robots_crawl_delay_s": {"blog.iclr.cc": 20.0, "blog.icml.cc": 20.0, "blog.neurips.cc": 20.0},
+    "notes": "The three hosts are one server (69.72.136.195, openresty) that puts a JS bot check in front of every path, robots.txt included, for OmniSeek's exit IP on and off (on 2026-07 to 2026-12-01, off 2026-12-02, on again 2026-12-08); an xml-only Accept gets 415, any other gets the 'One moment, please' page with HTTP 200. The W3C feed validator read all three feeds as valid RSS on 2026-12-08, so the check is on our exit, not the feeds. Since 2026-12-08 OmniSeek reads ICML and ICLR through the wordpress_com_public_api entry and the NeurIPS post list from the neurips.cc home page (web:neurips_blog); no source fetches these three hosts now, they stay listed (with their Crawl-delay gates) because the sources' post links point at them and a read of a post goes there"
+   }
+  },
+  "wordpress_com_public_api": {
+   "name": "WordPress.com public REST API",
+   "kind": "api",
+   "hosts": ["public-api.wordpress.com"],
+   "sources": ["ml_conferences"],
+   "terms": {
+    "max_concurrency": "未公布",
+    "min_interval_s": "未公布",
+    "windows": "未公布",
+    "daily_quota": "未公布",
+    "auth": "no key for public posts",
+    "quote": "Some requests (e.g. listing public posts) do not need to be authenticated",
+    "url": "https://developer.wordpress.com/docs/api/getting-started/",
+    "checked": "2026-12-08",
+    "where_checked": "developer.wordpress.com/docs/api/ and its getting-started page (2026-12-08): the API covers WordPress.com sites and self-hosted sites connected through Jetpack, listing public posts needs no authentication, no rate, concurrency or quota is published. public-api.wordpress.com/robots.txt is 'User-agent: * Disallow: /' (read 2026-12-08); the developer docs name this host for programs, which is the instruction followed here (as export.arxiv.org)",
+    "notes": "ml_conferences reads /wp/v2/sites/blog.icml.cc/posts and /wp/v2/sites/blog.iclr.cc/posts (Jetpack site ids 251414653 and 199901179, from the com-wordpress:feed-additions site element of their RSS), one request per site per 6 h bundle refresh. blog.neurips.cc is not connected (invalid_site / unknown_blog, 2026-12-08)"
+   }
+  },
+  "web:neurips_blog": {
+   "name": "neurips_blog (plain web)",
+   "kind": "web",
+   "hosts": ["neurips.cc"],
+   "sources": ["neurips_blog"],
+   "terms": {
+    "max_concurrency": "未公布",
+    "min_interval_s": "未公布",
+    "windows": "未公布",
+    "daily_quota": "未公布",
+    "auth": "未公布",
+    "url": "https://neurips.cc/robots.txt",
+    "checked": "2026-12-08",
+    "where_checked": "an ordinary web page, not an API: no published request rate or quota. Checked: neurips.cc/robots.txt (2026-12-08): User-agent * may fetch / (disallowed: /static, /admin, /search, ?page= variants); its Crawl-delay lines (10 s, bingbot 5 s) are for named crawlers only, none for User-agent *",
+    "notes": "neurips_blog reads the home page https://neurips.cc/ (about 176 KB, served without a bot check on 2026-12-08) once per 6 h and takes the server-rendered 'Latest NeurIPS Blog Entries' list (div.rssfeed-modern a.rssfeed-item: title, date, link to blog.neurips.cc; 6 entries). It replaced blog.neurips.cc/feed/ in ml_conferences, which the bot check on that host blocks (web:ml_conferences)"
    }
   },
   "web:ml_eval_safety": {

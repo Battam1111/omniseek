@@ -1,19 +1,17 @@
-"""X / Twitter — curated ML researchers via twscrape (direct GraphQL, burner cookie).
+"""X / Twitter — curated ML researchers via twscrape (direct GraphQL, one account's cookie).
 
 2026-05-31: migrated OFF RSSHub (its twitter route stayed unstable on public AND
 self-hosted instances through 2026). Uses **twscrape** against X's GraphQL Web API
-with a BURNER account's ``auth_token`` plus a **self-generated ct0** — X's CSRF is a
+with an account's ``auth_token`` plus a **self-generated ct0** — X's CSRF is a
 double-submit check (it only verifies the ct0 cookie matches the x-csrf-token
 header, not the value), so a random ct0 used consistently works and we never need
 the account's real ct0.
 
-Account safety (the burner must not get banned) — LOW frequency BY DESIGN:
+Account safety — LOW frequency BY DESIGN:
   * 1h result cache → X is hit at most once/hour for the whole handle set;
   * a small random jitter between per-handle fetches (no fixed cadence);
-  * residential IP (the host machine); twscrape queues requests respecting X's
-    per-endpoint rate windows.
-Treat the burner as disposable — if X flags it the account goes read-only/inactive,
-health_check reports it, and the health watchdog alerts.
+  * twscrape queues requests respecting X's per-endpoint rate windows.
+When X stops an account it goes read-only/inactive; health_check reports it.
 
 asyncio isolation: twscrape is async; SourceAdapter.search is sync and may run on
 FastMCP's event-loop thread, so every twscrape call goes through ``_run_async``
@@ -82,19 +80,12 @@ _DEFAULT_HANDLES = [
     "AnthropicAI", "GoogleDeepMind", "huggingface", "VectorInst",
 ]
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 🔓 UN-SEALED 2026-06-04 — FRESH burner auth_token provisioned by the operator + verified
-# working (resolves handles in ~2s each, no hang). The prior token had died X-side
-# (local active=1 was a stale flag). ⚠️ ON A TOKEN SWAP you MUST first clear the old
-# twscrape account row (`DELETE FROM accounts` in twscrape_accounts.db) — else
-# _ensure_account sees the stale active=1 and never adds the new cookie.
-# SAFE-USE DISCIPLINE: explicit_only (never broad fan-out) + 1h cache + WEEKLY digest
-# only (NOT the 6h content-watchtower — tweet volume is noisy) + health watchdog probes
-# just ONE handle / 6h. Handles = 45 workflow-curated high-signal accounts in twitter_x.json.
-# EMERGENCY RE-SEAL: set _SEALED = True (every entry point inert, zero X network).
-# ──────────────────────────────────────────────────────────────────────────────
+# ⚠️ ON A TOKEN SWAP first clear the old twscrape account row (`DELETE FROM accounts` in
+# twscrape_accounts.db) — else _ensure_account sees the stale active=1 and never adds the new cookie.
+# explicit_only (never broad fan-out) + 1h cache; the health check probes just ONE handle.
+# True closes every entry point (zero X network), whatever is registered.
 _SEALED = False
-_SEALED_MSG = "twitter_x adapter SEALED (operator, 2026-06-03) — no X access performed"
+_SEALED_MSG = "twitter_x is closed in its source file (_SEALED): X was not asked"
 
 
 # Single-flight guard for twscrape's SQLite-backed account DB. When a call TIMES OUT we
@@ -157,7 +148,7 @@ def _run_async(coro, timeout: float | None = None):
 
 def _config() -> dict:
     try:
-        return json.loads(CRED.read_text(encoding="utf-8"))
+        return json.loads(CRED.read_bytes())
     except Exception:  # noqa: BLE001
         return {}
 
@@ -179,7 +170,7 @@ def _api():
 
 
 async def _ensure_account(api) -> bool:
-    """Ensure an ACTIVE burner account exists. Adds it (auth_token + self-gen ct0)
+    """Ensure an ACTIVE account exists. Adds it (auth_token + self-gen ct0)
     if missing/inactive. Returns False if the auth_token is missing or rejected."""
     info = await api.pool.accounts_info()
     if any(a.get("active") for a in info):
@@ -228,9 +219,10 @@ def _tweet_media(tw) -> list[str]:
 class TwitterXAdapter(SourceBase):
     name = "twitter_x"
     needs_credentials = True
-    explicit_only = "low-frequency burner (account-rate-sensitive)"
+    explicit_only = ("reads X with one account's cookie, at most once an hour, so that the account stays in good "
+                     "standing")
     description = (
-        "X/Twitter 顶级 ML 研究者 + 加拿大/SG AI 信号 (twscrape 直连 burner cookie, "
+        "X/Twitter 顶级 ML 研究者 + 加拿大/SG AI 信号 (twscrape 直连, 用一个账号的 cookie, "
         f"低频). 起步 curated 名单, 可配 {where.show(where.credentials())}/twitter_x.json handles"
     )
 
@@ -241,7 +233,7 @@ class TwitterXAdapter(SourceBase):
     async def _fetch_all(self, handles: list[str], per: int) -> list[Document]:
         api = _api()
         if not await _ensure_account(api):
-            logger.warning("twitter_x: no active burner account (auth_token missing/rejected)")
+            logger.warning("twitter_x: no active account (auth_token missing/rejected)")
             return []
         id_cache = _load_id_cache()  # handle→id: skip the rate-limited resolve when cached
         dirty = False
@@ -341,7 +333,7 @@ class TwitterXAdapter(SourceBase):
 
     def health_check(self) -> tuple[bool, str]:
         if _SEALED:
-            return False, "SEALED (operator, 2026-06-03): disabled until a fresh burner auth_token is provisioned"
+            return False, _SEALED_MSG
         if not _config().get("auth_token"):
             return False, "no auth_token in twitter_x.json"
         try:
@@ -351,8 +343,8 @@ class TwitterXAdapter(SourceBase):
             return False, "probe timed out (twscrape queue/network stalled)"
         except Exception as exc:  # noqa: BLE001
             return False, f"{type(exc).__name__}: {exc}"
-        return (True, "OK (twscrape; burner active)") if ok else \
-               (False, "burner inactive — auth_token likely expired/flagged")
+        return (True, "OK (twscrape; the account is active)") if ok else \
+               (False, "the account is not active: its auth_token has probably expired or been refused")
 
     # ----------------------------------------------------------- normalize
     def _tweet_to_doc(self, tw, handle: str) -> Document:

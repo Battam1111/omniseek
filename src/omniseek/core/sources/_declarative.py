@@ -442,7 +442,7 @@ class DeclarativeAPIAdapter(SourceBase):
 
         The row names the HEADER (``auth_header``); the SECRET stays in the credentials file, which is
         the house pattern for every keyed source (adzuna / core / semantic_scholar / ... all ship a
-        template in docs/credential-templates.md) and keeps the key out of sources.json, a file OmniSeek's
+        template in docs/credential_templates.md) and keeps the key out of sources.json, a file OmniSeek's
         generalization path publishes. Absent / unreadable / empty file = keyless, i.e. EXACTLY the
         previous behaviour, so a row can carry auth_header before any key exists and simply upgrades
         itself the moment the file appears. Resolved once per process (a restart picks up a new key)."""
@@ -452,7 +452,7 @@ class DeclarativeAPIAdapter(SourceBase):
             key = ""
             try:
                 path = where.credentials() / f"{self.name}.json"
-                key = str((json.loads(path.read_text(encoding="utf-8")) or {}).get("api_key") or "")
+                key = str((json.loads(path.read_bytes()) or {}).get("api_key") or "")
             except Exception:  # noqa: BLE001 — no key is a normal state, never an error
                 key = ""
             self._auth_hdrs = {self.auth_header: f"{self.auth_prefix}{key}"} if key else {}

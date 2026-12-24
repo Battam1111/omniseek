@@ -251,6 +251,7 @@ def _job_to_document(job: dict, label: str, subdomain: str,
 class FeishuJobsAdapter(SourceBase):
     name = "feishu_jobs"
     needs_credentials = False
+    stability = "scrape"   # the sites' own open JSON, no login, no browser, although this file is in walled/
     description = (
         "Feishu 招聘：6 个 Tier 1 大模型 startup (MiniMax/智谱/01.AI/生数/"
         "无问芯穹/百川), 549+ 活跃岗位; 与 mokahr_ats + bytedance_seed 互补"

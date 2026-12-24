@@ -184,7 +184,9 @@ class OpenAlexAdapter(SourceBase):
                 params: dict = {
                     "per-page": n,
                     "page": index + 1,
-                    "sort": "relevance_score:desc",
+                    # Relevance only exists for a search: a filter-only call (an author's works, empty
+                    # query) sorted by relevance_score is refused with 400, so it goes by citations.
+                    "sort": "relevance_score:desc" if search_text else "cited_by_count:desc",
                 }
                 # Only send `search` when there's actual free text — a filter-only query is valid on its own,
                 # and an empty `search=` would needlessly skew relevance ranking.

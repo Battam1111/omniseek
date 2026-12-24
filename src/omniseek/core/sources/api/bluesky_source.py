@@ -17,24 +17,36 @@ import time
 from typing import Optional
 from urllib.parse import urlparse
 
-from atproto import AsyncClient, models
-from atproto_client.client.session import Session
-from atproto_client.models.utils import get_model_as_dict, get_or_create
+import anyio
 
-from omniseek.core import _probe, auth, backup_route, cache, http, paging, upstreams
+from omniseek.core import _probe, auth, backup_route, cache, http, paging, portal, upstreams
 from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
-from omniseek import where
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
 
-# Template dropped on first import for user discoverability
+# The atproto package builds every lexicon model when it is imported (1.2 to 1.6 s on a laptop, a sixth of
+# the whole server's start), and only a deployer with a Bluesky credential ever calls it. So these names
+# are filled at the first login (_load_atproto), on a worker thread: the event loop never waits for it.
+AsyncClient = models = Session = get_model_as_dict = get_or_create = None
+
+
+def _load_atproto() -> None:
+    global AsyncClient, models, Session, get_model_as_dict, get_or_create
+    if AsyncClient is not None:
+        return
+    from atproto import AsyncClient as client, models as lexicon
+    from atproto_client.client.session import Session as session
+    from atproto_client.models.utils import get_model_as_dict as as_dict, get_or_create as create
+    models, Session, get_model_as_dict, get_or_create = lexicon, session, as_dict, create
+    AsyncClient = client  # last: a caller that sees it finds the others filled too
+
 auth.register_template(
     "bluesky",
     {
         "handle": "your-handle.bsky.social",
         "app_password": "xxxx-xxxx-xxxx-xxxx",
-        "_help": "App passwords at https://bsky.app/settings/app-passwords",
+        "_help": "Posts on Bluesky. Your handle and an app password: https://bsky.app/settings/app-passwords",
     },
 )
 
@@ -113,6 +125,7 @@ def _xrpc_error(exc) -> Optional[str]:
 class BlueskyAdapter(SourceBase):
     name = "bluesky"
     needs_credentials = True
+    key_file = "bluesky"
     description = "Bluesky: academic Twitter migration target, AT Protocol open API"
 
     _client: Optional[AsyncClient] = None
@@ -157,6 +170,7 @@ class BlueskyAdapter(SourceBase):
                 return None
             self._login_error = None
             try:
+                await anyio.to_thread.run_sync(_load_atproto, limiter=portal.IO_LANE)
                 self._client = AsyncClient()
                 self._request_s = self._wire_progress(self._client)
                 # Every atproto call takes the declared Bluesky gate (upstreams.json "bluesky": the
@@ -284,7 +298,7 @@ class BlueskyAdapter(SourceBase):
         the search refuses (401 / 403 / expired token) is logged in again ONCE, as a fresh client
         would; a failed re-login is False."""
         if not auth.is_configured("bluesky"):
-            return False, f"credentials not configured: {where.show(where.credentials())}/bluesky.json ({auth.template_hint('bluesky')})"
+            return False, auth.no_key("bluesky")
         kept = self._client is not None
         client = await self._aensure_client()
         if client is None:

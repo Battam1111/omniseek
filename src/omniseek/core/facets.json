@@ -45,6 +45,7 @@
 
   "conference_deadlines": {"kind": "lookup", "domains": ["deadlines"], "modes": ["STRUCTURE", "MONITOR"]},
   "ml_conferences": {"domains": ["deadlines", "news"], "modes": ["RECALL", "MONITOR"]},
+  "neurips_blog": {"domains": ["deadlines", "news"], "modes": ["RECALL", "MONITOR"]},
   "wikicfp_nlp": {"domains": ["deadlines"], "modes": ["MONITOR"]},
 
   "a_happy_phd": {"domains": ["methodology"], "modes": ["RECALL", "MONITOR"]},

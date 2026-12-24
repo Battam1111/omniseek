@@ -124,9 +124,13 @@ REHEARSAL_ENV = "OMNISEEK_REHEARSAL"
 
 
 def account_home() -> Path:
-    """The account's own home directory from the user database, whatever HOME says."""
+    """The account's own home directory from the user database, whatever HOME says. Windows keeps no such
+    database a program can read, so there it is the home directory itself."""
     import os
-    import pwd
+    try:
+        import pwd
+    except ImportError:
+        return Path.home()
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
 
@@ -136,6 +140,8 @@ def not_live_reason() -> str:
     switch = (os.environ.get(REHEARSAL_ENV) or "").strip()
     if switch and switch != "0":
         return f"{REHEARSAL_ENV}={switch}"
+    if not has_table():
+        return ""   # an ordinary install has no services of its own to keep apart from, wherever HOME points
     try:
         live = account_home().resolve()
     except (ImportError, KeyError, OSError) as exc:
@@ -272,12 +278,12 @@ def relay_device_key() -> Optional[Path]:
     return _at("relay-watch", _none, part="services", child=".secrets/device.json")
 
 
-def egress2_state() -> Optional[Path]:
-    """The second exit egress2's state file (its generator writes it on every start): the exit-node sweep
+def own_egress_state() -> Optional[Path]:
+    """The second exit own_egress's state file (its generator writes it on every start): the exit-node sweep
     (eye.exit_node) reads its test port ``probe``, test group ``probe_group`` and ``control_sock`` there;
     the airport-down backup route (eye.backup_route) its ``control_sock``, ``group``, ``relay_sg``,
-    ``last_group`` and mixed port ``mixed``. None when the deployment has no egress2."""
-    return _at("egress2-state", _none, part="services")
+    ``last_group`` and mixed port ``mixed``. None when the deployment has no own_egress."""
+    return _at("own-egress-state", _none, part="services")
 
 
 def proxy_control() -> Optional[Path]:
@@ -347,6 +353,10 @@ def icloud_drive() -> Path:
     return Path.home() / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
 
 
+# The page that says how to read a site through one's own logged-in browser.
+LOGIN_GUIDE = "https://github.com/Battam1111/omniseek/blob/main/docs/walled-sources.md"
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────────────────────────
 
 def show(path) -> str:
@@ -381,7 +391,7 @@ NAMES: Dict[str, Callable[[], Optional[Path]]] = {
     "notify-outlet": notify_outlet,
     "cubox-puller-state": cubox_puller_state,
     "services-table": services_table,
-    "egress2-state": egress2_state,
+    "own-egress-state": own_egress_state,
     "relay-device-key": relay_device_key,
     "proxy-control": proxy_control,
     "launch-agents": launch_agents,

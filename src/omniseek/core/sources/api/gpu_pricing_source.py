@@ -18,8 +18,8 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import re
 from typing import Optional
-
 
 from omniseek.core import http
 from omniseek.core.normalize import Document, mk_signal
@@ -63,6 +63,23 @@ async def _aload() -> list[dict]:
     return rows
 
 
+def _select(rows: list[dict], query: str) -> list[dict]:
+    """The rows that match every query word the table knows: a word matches where a word of the row's
+    cloud, GPU type, architecture or instance name starts with it, or, when it has a digit (a model
+    number: 4000 in RTX4000), anywhere in one. A word that matches no row at all
+    ("price", "per", "hour", 价格) says nothing about which rows and is ignored; when every word is such
+    a word there is no match. An empty query is the whole table."""
+    words = [" " + " ".join(re.findall(r"[a-z0-9]+", " ".join(
+        (r.get(k) or "") for k in ("Cloud", "GPU Type", "GPU Arch", "Name")).lower())) for r in rows]
+    asked = [t if re.search(r"\d", t) else " " + t
+             for t in re.findall(r"[a-z0-9]+|[^\W\d_a-z]+", (query or "").lower())
+             if t not in ("gpu", "gpus")]   # every row is a GPU; only one cloud writes it into its instance names
+    known = [t for t in asked if any(t in w for w in words)]
+    if asked and not known:
+        return []
+    return [r for r, w in zip(rows, words) if all(t in w for t in known)]
+
+
 class GPUPricingAdapter(SourceBase):
     name = "gpu_pricing"
     needs_credentials = False
@@ -89,14 +106,7 @@ class GPUPricingAdapter(SourceBase):
         rows = await _aload()
         if not rows:
             return []
-        terms = [t for t in (query or "").strip().lower().split() if t]
-
-        def match(r: dict) -> bool:
-            blob = " ".join((r.get(k, "") or "") for k in
-                            ("Cloud", "GPU Type", "GPU Arch", "Name")).lower()
-            return all(t in blob for t in terms)
-
-        sel = [r for r in rows if match(r)] if terms else list(rows)
+        sel = _select(rows, query)
 
         def keyf(r: dict):
             return (_price(r.get("Per-GPU")) or _price(r.get("On-demand"))

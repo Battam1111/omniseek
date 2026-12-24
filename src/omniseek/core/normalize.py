@@ -152,6 +152,8 @@ def is_blocked(text: str) -> tuple[bool, str]:
 
 # ── base64-image hygiene (borrowed: Steel stripBase64Images) ──────────────────────────────────
 _DATA_IMG_MD = re.compile(r"(!\[[^\]]*\])\(\s*data:image/[^)]*?;base64,[^)]*\)", re.IGNORECASE)
+# The same picture still in its tag: src="data:..." or src='data:...' (html_to_md).
+_DATA_SRC = re.compile(r"""(\bsrc\s*=\s*)(?:"\s*data:[^"]*"|'\s*data:[^']*')""", re.IGNORECASE)
 
 
 def strip_base64_images(md: str) -> str:
@@ -213,6 +215,19 @@ def html_fragment_text(fragment: Any) -> str:
         tag.unwrap()
     soup.smooth()
     return " ".join(soup.get_text(" ").split())
+
+
+def html_to_md(html: str) -> str:
+    """HTML -> Markdown for ``Document.content``: the one conversion every source uses. Raises what
+    markdownify raises; each caller falls back to its own plain text. ``_`` and ``*`` stay as written:
+    markdownify escapes them by default for text that goes back into a Markdown renderer, which nothing
+    here does, and the escapes turned every identifier in prose into ``num\\_max\\_tokens``, which no
+    grep and no search finds (reported 2026-12-17 on a DeepEP source file). A picture written into its
+    own ``src`` (a data: address, base64 or a whole SVG spelled out) keeps its alt text only: one blog's
+    SVGs filled every grep window of the page."""
+    from markdownify import markdownify
+    html = _DATA_SRC.sub(r'\1"inline-image-removed"', html)
+    return markdownify(html, heading_style="ATX", escape_asterisks=False, escape_underscores=False).strip()
 
 
 # ── declarative HTML extraction (borrowed: crawl4ai JsonCssExtractionStrategy, MINUS eval/LLM) ──
@@ -413,6 +428,21 @@ def keyword_score_filter(docs: list[Document], query: str) -> list[Document]:
     """
     from omniseek.core.relevance import filter_rank  # local import: keep normalize dependency-free
     return filter_rank(docs, query)
+
+
+async def akeyword_score_filter(docs: list[Document], query: str) -> list[Document]:
+    """``keyword_score_filter`` for a caller on the event loop: the same result, the scoring through
+    ``sources._base.aparse`` (on the loop when its measured rate says it is short, else in a worker of
+    the process lane, sent only the (title, content) pairs). Called on the loop, the BM25 of a large
+    holding stalls every other call of OmniSeek (cordis_eu, 3576 documents: 0.34 s of CPU per query,
+    2026-12-08)."""
+    from omniseek.core import relevance  # local imports: keep normalize dependency-free
+    from omniseek.core.sources._base import aparse
+    if not relevance.query_terms(query or ""):
+        return docs
+    pairs = [(d.title, d.content) for d in docs]
+    order = await aparse(sum(len(t or "") + len(c or "") for t, c in pairs), relevance.filter_order, pairs, query)
+    return [docs[i] for i in order]
 
 
 def mk_signal(name: str, value, kind: str = 'engagement', by: str = '', unit: Optional[str] = None) -> dict:

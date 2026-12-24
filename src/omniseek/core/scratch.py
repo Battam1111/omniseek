@@ -65,7 +65,23 @@ _SERVER_STARTED = re.compile(rb"Started server process \[(\d+)\]")
 _CS_DARWIN_USER_TEMP_DIR = 65537
 
 
+def _alive_windows(pid: int) -> bool:
+    """Asked of the kernel: on Windows os.kill(pid, 0) is not a question, 0 is Ctrl+C and gets sent."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    handle = k32.OpenProcess(0x00100000, False, pid)          # SYNCHRONIZE: enough to ask whether it ended
+    if not handle:
+        return ctypes.get_last_error() == 5                   # access denied: it runs, as somebody else
+    handle = ctypes.c_void_p(handle)
+    try:
+        return k32.WaitForSingleObject(handle, 0) == 0x102    # WAIT_TIMEOUT: not ended
+    finally:
+        k32.CloseHandle(handle)
+
+
 def alive(pid: int) -> bool:
+    if os.name == "nt":
+        return _alive_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

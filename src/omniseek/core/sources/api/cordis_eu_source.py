@@ -20,7 +20,7 @@ DESIGN — OmniSeek's bulk-file pattern (shared via _bulk_funding, as NSERC/SSHR
     coordinator (name/country/city), and cache THOSE docs query-independent. A query then BM25-filters
     the cached subset (zero network). A non-AI Horizon project is intentionally out of scope.
   * The ~35MB zip bypasses http.get's 30MB cap (direct httpx); it lives in memory only transiently
-    during the monthly refresh. Parse (project + coordinator join) is a few seconds once in memory.
+    during the monthly refresh. Parse (project + coordinator join) is a few seconds, in a worker process.
 
 Only Horizon Europe (2021-2027, the ACTIVE programme) is ingested; the closed H2020 (2014-2020) is a
 separate same-shape zip that could be a sibling later. In the broad sweep like nsf_awards /
@@ -40,7 +40,7 @@ from typing import Optional
 
 import httpx
 
-from omniseek.core import diag, http
+from omniseek.core import diag, http, portal
 from omniseek.core.normalize import Document, to_utc
 from omniseek.core.sources.api._bulk_funding import UA, BulkFundingBase, is_ai_relevant
 
@@ -84,11 +84,8 @@ class CordisEuAdapter(BulkFundingBase):
     _version = "horizon-2021-2027"
 
     async def _abuild_subset_docs(self) -> list[Document]:
-        """Native-async ``_build_subset_docs`` ONLY the raw ~35MB httpx.get -> await
-        _aget_client().get (same UA / timeout / follow_redirects); the zip parse + coordinator join +
-        row->doc mapping below are pure CPU held ON the loop, byte-identical to _build_subset_docs (a
-        monthly cache-miss event; the conversion pattern keeps csv/parse on the loop). KEEP IN SYNC
-        with _build_subset_docs if its parse/join ever changes."""
+        """Fetch the ~35MB zip on this module's own client; the unzip, the coordinator join and the
+        row->doc mapping run in a worker process (portal.run_bulk)."""
         try:
             r = await _aget_client().get(
                 _CSV_ZIP, headers={"User-Agent": UA}, timeout=85, follow_redirects=True)
@@ -100,32 +97,11 @@ class CordisEuAdapter(BulkFundingBase):
             diag.note("cordis_eu.zip", url=_CSV_ZIP, status=st, exc=exc)
             return []
         try:
-            zf = zipfile.ZipFile(io.BytesIO(content))
-            proj_text = zf.read("project.csv").decode("utf-8-sig", errors="replace")
-            org_text = zf.read("organization.csv").decode("utf-8-sig", errors="replace")
+            docs = await portal.run_bulk(_subset_of, content)
         except Exception as exc:  # noqa: BLE001
             logger.warning("cordis_eu: zip parse failed: %s", exc)
             return []
-        projects: dict[str, dict] = {}
-        for row in csv.DictReader(io.StringIO(proj_text), delimiter=";"):
-            if is_ai_relevant(row.get("title"), row.get("objective"), row.get("keywords")):
-                pid = (row.get("id") or "").strip()
-                if pid:
-                    projects[pid] = row
-        # Join the coordinator org (first coordinator row) for the kept projects only.
-        coords: dict[str, dict] = {}
-        for orow in csv.DictReader(io.StringIO(org_text), delimiter=";"):
-            if (orow.get("role") or "") == "coordinator":
-                pid = (orow.get("projectID") or "").strip()
-                if pid in projects and pid not in coords:
-                    coords[pid] = orow
-        docs: list[Document] = []
-        for pid, proj in projects.items():
-            d = self._row_to_doc(proj, coords.get(pid))
-            if d is not None:
-                docs.append(d)
-        logger.info("cordis_eu: built %d AI/ML/NLP docs from Horizon Europe (of %d projects)",
-                    len(docs), len(projects))
+        logger.info("cordis_eu: built %d AI/ML/NLP docs from Horizon Europe", len(docs))
         return docs
 
     @staticmethod
@@ -149,14 +125,12 @@ class CordisEuAdapter(BulkFundingBase):
         coord_country = (coord.get("country") or "").strip() if coord else ""
         coord_city = (coord.get("city") or "").strip() if coord else ""
         loc = coord_country + (", " + coord_city if coord_city else "")
-        parts = [f"CORDIS EU 经费 (Horizon Europe). 项目: {acronym + ' — ' if acronym else ''}{title}."]
-        if coord_name:
-            parts.append(f"协调机构: {coord_name}{' (' + loc + ')' if loc else ''}.")
-        parts.append(f"资助方案: {scheme}. Call: {master_call}. 状态: {status}.")
-        if ec_max or total_cost:
-            parts.append(f"EC 出资: EUR {ec_max}. 总成本: EUR {total_cost}.")
-        if keywords:
-            parts.append(f"关键词: {keywords}.")
+        # A line without labels: a label's words ("project", "status") would match every query that has them.
+        parts = [" · ".join(x for x in (
+            "CORDIS, Horizon Europe", (acronym + ": " if acronym else "") + title,
+            coord_name + (f" ({loc})" if loc else ""), scheme, master_call, status,
+            f"EUR {ec_max or 0} from the EU" + (f" of EUR {total_cost}" if total_cost.strip("0,.") else ""),
+            keywords) if x) + "."]
         if objective:
             parts.append(objective)
         tags = ["funding", "eu", "horizon-europe"]
@@ -188,6 +162,29 @@ class CordisEuAdapter(BulkFundingBase):
             return ok, f"HTTP {r.status_code}" + ("" if ok else " (not a zip / unreachable)")
         except Exception as exc:  # noqa: BLE001
             return False, f"{type(exc).__name__}: {str(exc)[:80]}"
+
+
+def _subset_of(content: bytes) -> list[Document]:
+    """Runs IN a worker process: the AI/ML/NLP projects of the zip, each with its coordinator. Raises what
+    a broken zip raises."""
+    zf = zipfile.ZipFile(io.BytesIO(content))
+    proj_text = zf.read("project.csv").decode("utf-8-sig", errors="replace")
+    org_text = zf.read("organization.csv").decode("utf-8-sig", errors="replace")
+    projects: dict[str, dict] = {}
+    for row in csv.DictReader(io.StringIO(proj_text), delimiter=";"):
+        if is_ai_relevant(row.get("title"), row.get("objective"), row.get("keywords")):
+            pid = (row.get("id") or "").strip()
+            if pid:
+                projects[pid] = row
+    # Join the coordinator org (first coordinator row) for the kept projects only.
+    coords: dict[str, dict] = {}
+    for orow in csv.DictReader(io.StringIO(org_text), delimiter=";"):
+        if (orow.get("role") or "") == "coordinator":
+            pid = (orow.get("projectID") or "").strip()
+            if pid in projects and pid not in coords:
+                coords[pid] = orow
+    docs = (CordisEuAdapter._row_to_doc(proj, coords.get(pid)) for pid, proj in projects.items())
+    return [d for d in docs if d is not None]
 
 
 from omniseek.core.fetcher import register_adapter  # noqa: E402

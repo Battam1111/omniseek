@@ -34,7 +34,7 @@ _STATE = where.state()
 _LOG_DIR = where.logs()
 
 
-# ── tiny local state helpers (the _sentinel_common load/save idiom, atomic) ───────────────────────
+# ── tiny local state helpers (atomic) ─────────────────────────────────────────────────────────────
 # Atomic load_state/save_state/should_alert: the state-file FORMATS and cooldown semantics stay stable.
 
 def _load_state(path: Path) -> dict:
@@ -71,8 +71,7 @@ def _save_state(path: Path, data: dict) -> None:
 
 
 def _should_alert(key: str, alerts: dict, cooldown: int) -> bool:
-    """True at most once per ``cooldown`` seconds for ``key`` (mutates ``alerts``). The
-    _sentinel_common gate, transplanted."""
+    """True at most once per ``cooldown`` seconds for ``key`` (mutates ``alerts``)."""
     if time.time() - alerts.get(key, 0) < cooldown:
         return False
     alerts[key] = time.time()
@@ -128,8 +127,8 @@ HEALTH_BUDGET_S = 900                   # the job's wall-clock budget (jobs.py r
 CDP_LANE_EVERY_S = 24 * 3600            # the CDP lane's cadence: once a day
 
 # CDP (logged-in browser) sources -- probed INDIVIDUALLY + SERIALLY (login-state visibility).
-# xiaohongshu lives on the ISOLATED 9223 Chrome (小号); the rest on the shared 9222.
-# xianyu (2026-10-24): its check is a real search on a 小号 with a daily cap, so it rides the
+# xiaohongshu lives on the ISOLATED 9223 Chrome; the rest on the shared 9222.
+# xianyu (2026-10-24): its check is a real search on an account with a daily cap, so it rides the
 # daily serial lane, not the 6-hourly one (four checks a day would be four account touches).
 _CDP_SOURCES = {"xiaohongshu", "zhihu", "zhihu_users", "yipinsanfendi", "xianyu"}
 # CDP-Chrome instances to liveness-check directly (label -> CDP URL). None = default 9222.
@@ -380,45 +379,33 @@ def _cdp_label_map() -> dict:
         return {"9222-shared": where.label("cdp-cn-forums"), "9223-xhs": where.label("cdp-xhs")}
 
 
-def _heal_cdp_chrome() -> list[str]:
-    """Relaunch any DEAD CDP Chrome BEFORE probing, so the probes see live browsers (the chrome
-    launchd agents don't auto-relaunch a clean exit). Returns the launchd services it FAILED to bring
-    back -- a failed self-heal means the CDP safety net itself is down, so the caller escalates those
-    to an alert (otherwise the failure is silent)."""
-    import subprocess
-    from omniseek.core.sources.walled._cdp import cdp_health
+def _heal_cdp_chrome() -> list[tuple[str, str]]:
+    """Start any CDP Chrome that is not running BEFORE probing, so the probes see live browsers.
+    Starts through _cdp.ensure_browser, the one on-demand start path the sources themselves use since
+    08-29 (browsers run on demand and the reaper stops idle ones): it polls readiness up to its own
+    ceiling instead of one fixed sleep. The old kickstart -k + sleep 8 + one look judged a browser
+    dead that came up a few seconds later (12-11 03:52 both instances, alert 03:54, both answering
+    by the CDP probes of the same run). Returns (instance label, launchd service) pairs it could not
+    bring up; the caller alerts only on those still down after the CDP probes. Only where these browsers are
+    services of the deployment itself (the parts table)."""
+    if not where.has_table():
+        return []
+    from omniseek.core.sources.walled._cdp import DEFAULT_CDP_URL, ensure_browser
     not_live = where.not_live_reason()
     if not_live:
         log.info("self-heal: skipped, this process is not the live eye (%s)", not_live)
         return []
     launchd = _cdp_label_map()
-    failed: list[str] = []
+    failed: list[tuple[str, str]] = []
     for label, url in _CDP_INSTANCES.items():
         service = launchd.get(label)
         if not service:
             continue
         try:
-            alive = (cdp_health(url) if url else cdp_health())[0]
-        except Exception:  # noqa: BLE001
-            alive = False
-        if alive:
-            continue
-        try:
-            r = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{service}"],
-                               timeout=15, capture_output=True)
-            time.sleep(8)
-            try:  # VERIFY it came up -- kickstart returning 0 does NOT guarantee a live browser
-                alive2 = (cdp_health(url) if url else cdp_health())[0]
-            except Exception:  # noqa: BLE001
-                alive2 = False
-            if alive2:
-                log.info("self-heal: %s was down -> relaunched OK", service)
-            else:
-                log.warning("self-heal: %s kickstart ran (rc=%s) but STILL down", service, r.returncode)
-                failed.append(service)
+            ensure_browser(url or DEFAULT_CDP_URL)
         except Exception as exc:  # noqa: BLE001
-            log.warning("self-heal: failed to relaunch %s: %s", service, exc)
-            failed.append(service)
+            log.warning("self-heal: %s not up yet: %s", service, exc)
+            failed.append((label, service))
     return failed
 
 
@@ -477,7 +464,8 @@ def run_source_health(scope: Optional[str] = None) -> dict:
     # its alive-again signal, and the 6-hourly probes of a dead host only kept opening its host breaker
     # (sg_immigration's iasg.com.sg).
     noncdp = [n for n in names if n not in _CDP_SOURCES and n not in sealed and (full or n not in retired)]
-    cdp = [n for n in names if n in _CDP_SOURCES and n not in sealed] if full else []  # CDP ones, retired or not: full lane only
+    # The CDP ones, retired or not, that this deployment has switched on: full lane only.
+    cdp = [n for n in names if n in _CDP_SOURCES and n not in sealed and fetcher.is_enabled_by_profile(n)] if full else []
 
     # name -> the failure records its probe noted (_probe_tapped): the addresses a source failed on,
     # read by the exit-node sweep below.
@@ -495,7 +483,7 @@ def run_source_health(scope: Optional[str] = None) -> dict:
         results[n] = _probe_tapped(n, fetcher.get_adapter(n), noted)
 
     infra: dict[str, tuple[bool, str]] = {}
-    if full:
+    if full and where.has_table():
         from omniseek.core.sources.walled._cdp import cdp_health
         for label, url in _CDP_INSTANCES.items():
             try:
@@ -531,7 +519,10 @@ def run_source_health(scope: Optional[str] = None) -> dict:
 
     # Escalate a FAILED self-heal -- the CDP safety net is down; every CDP source on that instance
     # stays silently offline until the operator intervenes.
-    for svc in heal_failed:
+    for label, svc in heal_failed:
+        if infra.get(label, (False, ""))[0]:  # came up by the time the CDP probes ran: not a failed heal
+            log.info("self-heal: %s slow to start but up after the CDP probes", svc)
+            continue
         if _should_alert(f"heal_fail:{svc}", alerts, REALERT_COOLDOWN_S):
             _alert(f"CDP 自愈失败 · {svc}",
                   f"launchctl 无法拉起 {svc} -- 该实例所有 CDP 源静默离线,需登录主机检查",
@@ -730,6 +721,8 @@ def run_source_health(scope: Optional[str] = None) -> dict:
             exit_node.return_from_last(time.monotonic() + left, why=f"源体检[{scope}]")
         except Exception as exc:  # noqa: BLE001 -- the check never breaks the health run
             log.warning("source-health[%s]: exit-node return check failed: %s", scope, exc)
+    else:
+        exit_node.note_return_after_switch(swept, why=f"源体检[{scope}]")
     # While the airport is up, walk the last resort and the way back without moving the selector
     # (exit_node.standby_drill; 12-03 nothing had walked either before the line went down).
     try:
@@ -949,17 +942,15 @@ def _warm_one(p, label: str, cdp: str, home: str, search_tpl: str, key: str, pro
 
 
 # The 9222 shared-Chrome FORUM sources (cn-forums Chrome) had NO proactive maintenance: only the
-# 小号 Chromes were warmed above, so a silently-expired 一亩三分地 / zhihu session stayed dark
+# 9223 Chrome was warmed above, so a silently-expired 一亩三分地 / zhihu session stayed dark
 # until a user query hit it (the root cause of the 2026-07-06 mis-diagnosis). Warm them the SAME way
 # the reactive path heals: a benign search THROUGH the adapter. An autofill-backed source (login_url
-# set, e.g. yipinsanfendi) self-heals inside search() and alerts on its own if that relogin fails; a
-# non-autofill source (zhihu: QR/SMS login, cannot auto-heal) treats a 0-result warm as its proactive
-# fail-loud signal, and the alert below is the operator's cue to VNC re-login. (label, source, query.)
+# set, e.g. yipinsanfendi) self-heals inside search() and alerts on its own if that relogin fails; for the
+# others (zhihu: QR/SMS login; douban: account and password), which only a person can log in again, the
+# alert below is the operator's cue. (label, source, query.)
 _FORUM_WARMERS = [
     ("一亩三分地", "yipinsanfendi", "实习"),
     ("知乎", "zhihu", "读博"),
-    # douban: non-autofill (account/password login, no login_url) like zhihu, so a 0-result warm is its
-    # proactive fail-loud signal and the Bark below is the cue to VNC re-login the 9222 douban session.
     ("豆瓣小组", "douban_groups", "上海租房"),
 ]
 
@@ -976,21 +967,24 @@ def _warm_forum_one(source_name: str, label: str, query: str) -> dict:
            "acw_tc": False, "web_session": False, "self_heals": False}
     ad = get_adapter(source_name)
     if ad is None:
-        res["reason"] = f"adapter '{source_name}' not registered"
-        return res
+        return {**res, "unprobed": True, "reason": f"adapter '{source_name}' not registered"}
     res["self_heals"] = bool(getattr(ad, "login_url", ""))
     try:
         docs = ad.search(query, 3) or []
     except Exception as exc:  # noqa: BLE001 -- per-instance isolation
-        res["reason"] = f"search raised: {exc!r}"
         login_log.record(source_name, "unknown", by="warmer", path="adapter_search", raised=repr(exc)[:200])
-        return res
+        return {**res, "unprobed": True, "reason": f"search raised: {exc!r}"}
     res["ok"] = len(docs) > 0
-    # The warmer's own reading (the adapter's search above recorded what the site answered).
-    login_log.record(source_name, "in" if res["ok"] else "out", by="warmer", path="adapter_search",
-                     results=len(docs))
+    # The adapter's search above recorded what the site answered, so a logout is on record by now. A search that
+    # brought nothing back without one says nothing about the login: read as a logout, it asked the operator to
+    # log in again on 2026-11-29, 12-07 and 12-10, five times, for accounts that were logged in all along.
+    out = not res["ok"] and login_log.is_down(source_name)
+    login_log.record(source_name, "in" if res["ok"] else "out" if out else "unknown", by="warmer",
+                     path="adapter_search", results=len(docs))
     if not res["ok"]:
-        res["reason"] = f"degraded: {source_name} search returned 0 (logged out / blocked / empty)"
+        res["unprobed"] = not out
+        res["reason"] = (f"{source_name} is logged out" if out else
+                         f"{source_name} brought nothing back, and the site did not say that nobody is logged in")
     return res
 
 
@@ -1272,18 +1266,15 @@ def run_session_warmer() -> dict:
         from omniseek.core import login_log
         if (login_log.claim_push(r["source"]) if login_log.account_of(r.get("source", ""))
                 else _should_alert(f"session_degraded:{r['label']}", alerts, _WARMER_COOLDOWN_S)):
-            seen = "暖号搜索见到登录墙" if r.get("kind") == "login_wall" else "暖号验证失败"
+            site = login_log.label_of(r.get("source") or r["label"])
             from omniseek.core import login_qr
             if r.get("source") in login_qr.SOURCES:  # a QR login comes back from the operator's phone, no VNC
-                _alert(f"{r['label']} session 退化",
-                       f"{seen}:{r['reason']}。登录态可能已失效，可以扫码重登：在窗口里要一张 {r['label']} 的登录码"
-                       f"（login_qr），用手机 App 扫。", group="OmniSeek-Health",
-                       questions=[f"请在窗口里要一张 {r['label']} 的登录码，用手机 App 扫"])
+                ask = f"请在任意一扇窗口里说「给我{site}的登录码」，再用手机上的 App 扫一下"
             else:
-                _alert(f"{r['label']} session 退化",
-                      f"{seen}:{r['reason']}。登录态可能已失效,需 VNC 进主机重新扫码登录该账号"
-                      f"({r['label']} 的 Chrome 窗口)。", group="OmniSeek-Health",
-                      questions=[f"请 VNC 进主机，在 {r['label']} 的 Chrome 窗口重新扫码登录该账号"])
+                ask = f"请用远程桌面（VNC）连上跑眼的那台电脑，在那边的浏览器里登录一次{site}"
+            _alert(f"{site}要重新登录",
+                   f"{site}的登录过期了，登回来之前搜不到它的内容。这次过期只提醒这一遍。",
+                   group="OmniSeek-Health", questions=[ask])
 
     state["_alerts"] = alerts
     state["_blank_streak"] = streaks
@@ -1403,8 +1394,12 @@ def run_log_rotation() -> dict:
 # snapshot). A failed check keeps the snapshot in use and makes this job fail (so the scheduler records
 # it and runs it once more the next day, its retry_after_s in jobs.py); the source's health_check reports
 # the snapshot stale once it is more than 14 days old, and source-health carries that to the usual alert.
+# An ordinary install has no snapshot until somebody names the source, which starts the first build itself;
+# the weekly check does nothing there before that, since a build downloads about 170 MB.
 def run_aiid_snapshot() -> dict:
     from omniseek.core.sources.api import ai_incidents_source as aiid
+    if not where.has_table() and aiid.current_meta() is None:
+        return {"outcome": "skipped", "why": "nobody has asked for this source here"}
     summary = aiid.refresh()
     log.info("aiid-snapshot: %s", {k: summary.get(k) for k in
                                    ("outcome", "latest_listed", "in_use", "incidents", "timings_s", "error")})

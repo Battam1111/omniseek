@@ -15,12 +15,11 @@ daemon drain thread (``yield-tap-writer``) owns the counters dict + ``yield.json
 only mutator and the only writer) so the folds need no lock (one mutator); ``_LOCK`` guards only
 the atomic write against a future phase 3 reader. Drop-oldest on ``queue.Full``. Batched debounced flush.
 
-Gating (REUSES recall.writer.WRITES_ENABLED, one source of truth, never a second "am I live"
-flag): ``record_search`` no-ops when WRITES_ENABLED is False, and the drain thread is started ONLY
-from ``serve_http.main`` under that guard. A cron/CLI process (watchtower / digest / health,
-digest DOES call search_ranked) imports fresh -> WRITES_ENABLED False -> the tap is a silent no-op
-AND no drain thread runs, so even a stray enqueue is drained by nobody and fills+drops. The
-``record_yield=False`` kwarg on search_ranked closes the in-process synthetic-search hole
+Gating: ``record_search`` does nothing in a process whose drain thread was not started, and that thread is
+started ONLY from ``serve_http.main``. A cron/CLI process (watchtower / digest / health, digest DOES call
+search_ranked) and a server an app starts over stdio never start it, so nothing is counted there (the
+latter does write what it finds into the recall index; these counters are for the audit of a deployment's
+sources). The ``record_yield=False`` kwarg on search_ranked closes the in-process synthetic-search hole
 (cache-only pickups via cache_only=True; any future prewarm-driven search): process-gating catches cron,
 intent-gating catches in-process synthetic traffic.
 """
@@ -170,14 +169,13 @@ def _build_bundle(query: str, ranked, results, meta) -> dict:
 
 
 def record_search(query: str, ranked, results, meta) -> None:
-    """Hot-path hook spliced at the return of ``search_ranked``. NO-OP unless WRITES_ENABLED (so
-    cron/CLI processes that hit the same chokepoint write nothing). ENQUEUE-ONLY: it builds an
-    immutable fact bundle and ``put_nowait``s it: it mutates nothing shared inline, performs no
-    I/O, and NEVER raises into the caller (an exception here would break every search)."""
+    """Hot-path hook spliced at the return of ``search_ranked``. NO-OP unless the drain thread was started
+    in this process (see Gating). ENQUEUE-ONLY: it builds an immutable fact bundle and ``put_nowait``s
+    it: it mutates nothing shared inline, performs no I/O, and NEVER raises into the caller (an exception
+    here would break every search)."""
+    if not _writer_started:
+        return
     try:
-        from omniseek.core.recall import writer as _recall_writer
-        if not _recall_writer.WRITES_ENABLED:
-            return
         bundle = _build_bundle(query, ranked, results, meta)
         try:
             _queue.put_nowait(bundle)
@@ -303,8 +301,8 @@ def _idle_timeout(pending: int, last_flush: float, now: "float | None" = None) -
 
 
 def start_writer() -> None:
-    """Start the single drain daemon (idempotent). Called ONCE from serve_http.main() under the
-    WRITES_ENABLED guard, never from a cron/CLI import."""
+    """Start the single drain daemon (idempotent), and with it the counting. Called ONCE from
+    serve_http.main() beside the recall writer, never from a cron/CLI import."""
     global _writer_started
     with _start_lock:
         if _writer_started:

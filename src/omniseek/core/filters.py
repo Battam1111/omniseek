@@ -81,8 +81,8 @@ class Unsupported(FilterError):
     """Raised by a source's ``translate_filters`` for a declared field (or operator) it cannot send."""
 
     def __init__(self, field_name: str, why: str = "") -> None:
-        super().__init__(f"该源不支持这个过滤: {field_name}" + (f" ({why})" if why else ""),
-                         [{"field": field_name, "reason": "该源不支持这个过滤" + (f": {why}" if why else "")}])
+        super().__init__(f"this source cannot filter by {field_name}" + (f" ({why})" if why else ""),
+                         [{"field": field_name, "reason": "this source cannot filter by it" + (f": {why}" if why else "")}])
         self.field = field_name
 
 
@@ -132,11 +132,11 @@ _EXPR_RE = re.compile(r"^\s*([A-Za-z_][\w.\-]*)\s*(>=|<=|~|=)\s*(.*?)\s*$", re.D
 def _parse_expr(expr: str) -> tuple[str, str, Any]:
     m = _EXPR_RE.match(expr or "")
     if not m:
-        raise FilterError(f"看不懂的过滤表达式: {expr!r} (写法: k=v, k=a,b, k>=n, k<=n, k=n..m, k~text)",
+        raise FilterError(f"cannot read the filter {expr!r} (write k=v, k=a,b, k>=n, k<=n, k=n..m or k~text)",
                           [{"expr": expr, "reason": "syntax"}])
     k, op, v = m.group(1), m.group(2), m.group(3)
     if v == "":
-        raise FilterError(f"过滤 {k} 没有值: {expr!r}", [{"field": k, "reason": "empty value"}])
+        raise FilterError(f"the filter {k} has no value: {expr!r}", [{"field": k, "reason": "empty value"}])
     if op == "~":
         return k, "text", v
     if op == ">=":
@@ -158,7 +158,7 @@ def _from_dict_value(k: str, v: Any) -> list[tuple[str, str, Any]]:
     if isinstance(v, dict):
         keys = set(v)
         if not keys or not keys <= {"eq", "any", "gte", "lte", "text"}:
-            raise FilterError(f"过滤 {k} 的写法不对: {v!r} (可用 eq / any / gte / lte / text)",
+            raise FilterError(f"cannot read the filter {k}: {v!r} (its keys are eq, any, gte, lte, text)",
                               [{"field": k, "reason": "syntax"}])
         out = []
         if "eq" in v:
@@ -195,7 +195,7 @@ def parse(filters: Any) -> list[RawClause]:
     elif isinstance(filters, str):
         items.append(_parse_expr(filters))
     else:
-        raise FilterError(f"filters 要是 dict 或表达式列表, 收到 {type(filters).__name__}",
+        raise FilterError(f"filters takes a dict or a list of expressions, not {type(filters).__name__}",
                           [{"reason": "syntax"}])
     merged: dict[str, RawClause] = {}
     order: list[str] = []
@@ -214,13 +214,13 @@ def parse(filters: Any) -> list[RawClause]:
                     merged[k] = RawClause(k, "range", (v, hi) if op == "gte" else (lo, v))
                     from_bounds.discard(k)
                     continue
-            raise FilterError(f"同一字段只能写一次 (>= 与 <= 可合并): {k}",
+            raise FilterError(f"name a field once (one >= and one <= together are a range): {k}",
                               [{"field": k, "reason": "repeated field"}])
         if k in merged:
-            raise FilterError(f"同一字段只能写一次 (>= 与 <= 可合并): {k}",
+            raise FilterError(f"name a field once (one >= and one <= together are a range): {k}",
                               [{"field": k, "reason": "repeated field"}])
         if op == "any" and not v:
-            raise FilterError(f"过滤 {k} 的取值列表是空的", [{"field": k, "reason": "empty value"}])
+            raise FilterError(f"the filter {k} has an empty list of values", [{"field": k, "reason": "empty value"}])
         merged[k] = RawClause(k, op, v)
         order.append(k)
     return [merged[k] for k in order]
@@ -238,7 +238,7 @@ def _date_span(v: Any) -> tuple[date, date]:
         return v, v
     m = _DATE_RE.match(str(v).strip())
     if not m:
-        raise ValueError("日期要写成 YYYY、YYYY-MM 或 YYYY-MM-DD")
+        raise ValueError("write a date as YYYY, YYYY-MM or YYYY-MM-DD")
     y = int(m.group(1))
     if m.group(2) is None:
         return date(y, 1, 1), date(y, 12, 31)
@@ -253,24 +253,24 @@ def _typed(v: Any, typ: str):
     if typ in ("keyword", "text"):
         s = str(v).strip()
         if not s:
-            raise ValueError("值是空的")
+            raise ValueError("the value is empty")
         return s
     if typ == "int":
         if isinstance(v, bool):
-            raise ValueError("要整数")
+            raise ValueError("needs a whole number")
         if isinstance(v, int):
             return v
         s = str(v).strip()
         if not re.fullmatch(r"[+-]?\d+", s):
-            raise ValueError("要整数")
+            raise ValueError("needs a whole number")
         return int(s)
     if typ == "number":
         if isinstance(v, bool):
-            raise ValueError("要数")
+            raise ValueError("needs a number")
         try:
             return float(v)
         except (TypeError, ValueError):
-            raise ValueError("要数") from None
+            raise ValueError("needs a number") from None
     if typ == "bool":
         if isinstance(v, bool):
             return v
@@ -279,10 +279,10 @@ def _typed(v: Any, typ: str):
             return True
         if s in _FALSE:
             return False
-        raise ValueError("要 true/false/yes/no/1/0")
+        raise ValueError("needs true/false/yes/no/1/0")
     if typ == "date":
         return _date_span(v)
-    raise ValueError(f"未知类型 {typ}")
+    raise ValueError(f"unknown type {typ}")
 
 
 def _op_allowed(raw: RawClause, ops: set) -> bool:
@@ -309,7 +309,7 @@ def type_clause(raw: RawClause, spec: dict) -> Clause:
     typ = spec.get("type")
     ops = set(spec.get("ops") or ())
     if not _op_allowed(raw, ops):
-        raise FilterError(f"字段 {raw.field} 不允许运算符 {_op_label(raw)} (允许: {sorted(ops)})",
+        raise FilterError(f"the field {raw.field} does not take {_op_label(raw)} (it takes {', '.join(sorted(ops))})",
                           [{"field": raw.field, "reason": f"operator {_op_label(raw)} not allowed",
                             "ops": sorted(ops)}])
     try:
@@ -320,7 +320,7 @@ def type_clause(raw: RawClause, spec: dict) -> Clause:
         elif raw.op == "text":
             value = str(raw.value).strip()
             if not value:
-                raise ValueError("值是空的")
+                raise ValueError("the value is empty")
         else:
             lo, hi = raw.value
             if typ == "date":
@@ -330,10 +330,10 @@ def type_clause(raw: RawClause, spec: dict) -> Clause:
                 lo = _typed(lo, typ) if lo is not None else None
                 hi = _typed(hi, typ) if hi is not None else None
             if lo is not None and hi is not None and lo > hi:
-                raise ValueError("下界大于上界")
+                raise ValueError("the lower bound is above the upper one")
             value = (lo, hi)
     except ValueError as exc:
-        raise FilterError(f"字段 {raw.field} 的值类型不对 ({typ}): {exc}",
+        raise FilterError(f"the value of {raw.field} is not right for its type ({typ}): {exc}",
                           [{"field": raw.field, "reason": f"bad {typ} value: {exc}"}]) from None
     allowed = spec.get("values")
     if allowed and typ == "keyword" and raw.op in ("eq", "any"):
@@ -341,7 +341,7 @@ def type_clause(raw: RawClause, spec: dict) -> Clause:
         vals = (value,) if raw.op == "eq" else value
         bad = [x for x in vals if str(x).lower() not in canon]
         if bad:
-            raise FilterError(f"字段 {raw.field} 的值不在已知取值里: {bad} (可用: {list(allowed)})",
+            raise FilterError(f"{raw.field} has no value {bad} (it has {list(allowed)})",
                               [{"field": raw.field, "reason": f"value not in values: {bad}"}])
         fixed = tuple(canon[str(x).lower()] for x in vals)
         value = fixed[0] if raw.op == "eq" else fixed
@@ -420,14 +420,14 @@ def out_of_coverage(clauses: list[Clause], coverage: dict) -> Optional[str]:
                     or (until is not None and lo is not None and lo > until)):
                 outside = False
         if outside:
-            return (f"在覆盖范围外: {c.field} 的范围整段落在本源覆盖 "
-                    f"[{since or '?'} .. {until or 'now'}] 之外")
+            return (f"out of coverage: this source covers {since or '?'} to {until or 'now'}, and the whole range "
+                    f"asked of {c.field} lies outside")
     return None
 
 
 # ── as_of: point-in-time replay (only what already existed at a moment) ──────────────────────────
 
-AS_OF_SIGNALS = ("现值，非当时值: citations, upvotes, stars and other signals are today's values, "
+AS_OF_SIGNALS = ("citations, upvotes, stars and other signals are today's values, "
                  "not the values at as_of")
 
 
@@ -455,7 +455,7 @@ def parse_as_of(value: Any) -> Optional[AsOf]:
         return None
 
     def bad(why: str) -> FilterError:
-        return FilterError(f"as_of 写法不对: {value!r} ({why})", [{"field": "as_of", "reason": why}])
+        return FilterError(f"cannot read as_of {value!r} ({why})", [{"field": "as_of", "reason": why}])
 
     if _AS_OF_DAY_RE.match(s):
         try:
@@ -479,7 +479,7 @@ def as_of_out_of_coverage(as_of: AsOf, coverage: dict) -> Optional[str]:
     holds existed then), else None. An unknown ``since`` never excludes."""
     since = _iso((coverage or {}).get("since"))
     if since is not None and as_of.day < since:
-        return f"在覆盖范围外: as_of {as_of.day.isoformat()} 早于本源覆盖起点 {since.isoformat()}"
+        return f"out of coverage: this source begins on {since.isoformat()}, after as_of {as_of.day.isoformat()}"
     return None
 
 
@@ -490,7 +490,7 @@ def merge_as_of(clauses: list[Clause], field_name: str, spec: dict,
     when the caller's own range lies wholly after as_of (nothing in it existed yet: nothing is sent)."""
     typ = spec.get("type")
     bound = as_of.day if typ == "date" else as_of.day.year
-    after = f"晚于 as_of: {field_name} 的过滤范围整段在 as_of {as_of.text} 之后"
+    after = f"after as_of: the whole range asked of {field_name} is later than as_of {as_of.text}"
     out: list[Clause] = []
     found = False
     for c in clauses:
@@ -667,7 +667,7 @@ def plan(raws: list[RawClause], adapters: dict, query: str, named: bool,
             else:
                 p.invalid[name] = str(exc)
     if named and problems:
-        raise FilterError("过滤没通过校验, 没有发出任何请求", problems, available)
+        raise FilterError("a filter does not fit the source it names; nothing was sent", problems, available)
     if not named and raws:
         declared_any = {f for a in adapters.values() for f in declared_filters(a)}
         unknown = [f for f in fields if f not in declared_any]
@@ -679,7 +679,7 @@ def plan(raws: list[RawClause], adapters: dict, query: str, named: bool,
             else:
                 probs = [{"source": n, "reason": r} for n, r in sorted(p.invalid.items())] or [
                     {"reason": "no searched source declares all of these fields"}]
-            raise FilterError("没有哪个源能执行这组过滤, 没有发出任何请求", probs, avail)
+            raise FilterError("no source can apply these filters; nothing was sent", probs, avail)
     return p
 
 

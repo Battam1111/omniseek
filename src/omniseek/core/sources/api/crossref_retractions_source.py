@@ -45,7 +45,7 @@ class CrossrefRetractionsAdapter(BaseAPIAdapter):
         "注意整体偏生物医学, AI/NLP 信号稀疏：当可过滤的 firehose 用, 非预筛 NLP 榜. 命名钻取 (omniseek_search 单源 raw). "
         "补 omniseek_paper_enrich (查单篇论文撤稿/诚信) 的逆向: 给最近撤稿的流."
     )
-    explicit_only = "Crossref 撤稿 MONITOR firehose (偏生物医学); 命名钻取 (omniseek_search 单源 raw) 按主题查最近撤稿"
+    explicit_only = "Crossref's stream of retraction notices (mostly biomedical); name it to read the newest on a topic"
     cache_ttl = 21600  # 6h: a retraction stream moves slowly
     rank_locally = False  # crossref sorts by created(desc) [no query] or relevance [query]; preserve it
     url_host = "crossref.org"
@@ -103,8 +103,8 @@ class CrossrefRetractionsAdapter(BaseAPIAdapter):
                  for a in authors if isinstance(a, dict)]
         author = author_line(names) or (publisher or None)
         url = (raw.get("URL") or (f"https://doi.org/{doi}" if doi else "")).strip()
-        content = (f"撤稿通知. 被撤论文 DOI: {retracted_doi or 'n/a'}. "
-                   f"期刊: {journal or 'n/a'}. 出版商: {publisher or 'n/a'}.")
+        content = (f"Retraction notice. DOI of the retracted paper: {retracted_doi or 'n/a'}. "
+                   f"Journal: {journal or 'n/a'}. Publisher: {publisher or 'n/a'}.")
         return Document(
             source=self.name,
             source_id=doi or url or title,

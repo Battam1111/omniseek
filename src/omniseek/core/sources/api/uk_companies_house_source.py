@@ -36,7 +36,6 @@ from typing import Any, Optional
 from omniseek.core import auth, http, paging
 from omniseek.core.normalize import Document, jsonsafe, to_utc
 from omniseek.core.sources.api._base import BaseAPIAdapter
-from omniseek import where
 
 logger = logging.getLogger(__name__)
 
@@ -49,19 +48,17 @@ WEB = "https://find-and-update.company-information.service.gov.uk"
 # companies-house-public-data-api/reference, each list operation's items_per_page / start_index).
 _PAGE_MAX = 100
 
-# Drop a credential template on first import (free key from the developer portal).
-auth.register_template(
-    "uk_companies_house",
-    {"_comment": "FREE API key from https://developer.company-information.service.gov.uk/ "
-                 "(register an application, create a 'REST' / Live key). Sent as HTTP Basic "
-                 "with the key as username and an empty password.",
-     "api_key": ""},
-)
+# Sent as HTTP Basic, with the key as the user name and an empty password.
+auth.register_template("uk_companies_house", {
+    "api_key": "",
+    "_help": "Companies registered in the UK and their filings. Free: register an application and make a live REST "
+             "key: https://developer.company-information.service.gov.uk/"})
 
 
 class UkCompaniesHouseAdapter(BaseAPIAdapter):
     name = "uk_companies_house"
     needs_credentials = True
+    key_file = "uk_companies_house"
     description = (
         "UK Companies House: the official company register (free key). Name search returns UK "
         "companies (number/status/type/incorporation date/registered office); drill a company by "
@@ -269,7 +266,7 @@ class UkCompaniesHouseAdapter(BaseAPIAdapter):
         """Liveness: a tiny keyed name search. Without a key, report unconfigured (the endpoint is
         fine, the host just has no credential yet) rather than failing the source outright."""
         if not self._api_key():
-            return False, f"no api_key (set {where.show(where.credentials())}/uk_companies_house.json)"
+            return False, auth.no_key("uk_companies_house")
         try:
             data = await self._aget("/search/companies", {"q": "tesco", "items_per_page": 1})
         except Exception as exc:  # noqa: BLE001

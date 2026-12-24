@@ -211,7 +211,8 @@ class GitHubAdapter(SourceBase):
                     # GitHub's answer for this issue / pull request is "not there" (deleted, never existed,
                     # or in a repository we cannot see): end the read here, not on github.com's 404 page.
                     diag.note("github.fetch_url", url=url, final=True,
-                              body=f"GitHub 上没有这个公开的 {kind}/{num}（{owner}/{repo}：不存在、已删或仓库不公开）")
+                              body=f"GitHub has no public {kind}/{num} in {owner}/{repo}: it never existed, was "
+                                   "deleted, or the repository is private")
                 return None
             if kind == "discussions":
                 return await self._discussion_by_number(owner, repo, num, url)
@@ -561,7 +562,8 @@ class GitHubAdapter(SourceBase):
             if any(isinstance(e, dict) and e.get("type") == "NOT_FOUND" for e in errors):
                 # GraphQL's NOT_FOUND: no such repository or discussion that this token can see.
                 diag.note("github.fetch_url", url=url or None, final=True,
-                          body=f"GitHub 上没有这个公开的 discussions/{num}（{owner}/{repo}：不存在、已删或仓库不公开）")
+                          body=f"GitHub has no public discussions/{num} in {owner}/{repo}: it never existed, was "
+                               "deleted, or the repository is private")
             return None
         cat = (d.get("category") or {}).get("name")
         full = f"{owner}/{repo}"

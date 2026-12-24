@@ -131,6 +131,9 @@ _PAGE_MAX = 2000
 # transport (http._one_connection_transport, because the declared terms say max_concurrency 1), so no
 # idle connection is left open after a response in either the sync or the async pool.
 _CONNECTION_CLOSE = {"Connection": "close"}
+# The opening of _read_html's reason when the download itself failed (429, 5xx, timeout): the one
+# HTML-route outcome that may pass, so the abstract standing in for it is not marked fulltext_lasting.
+_HTML_READ_FAILED = "the HTML read failed: "
 # HOW LONG A CALLER MAY WAIT (2026-11-11): the gate is a line; the permit wait and the
 # 3 s start wait together run until the caller's own deadline. The module keeps no wait constant of its
 # own (it had 20 s for the permit plus 12 s for the start, then the declared max_wait_s of
@@ -489,7 +492,7 @@ class ArxivAdapter(BaseAPIAdapter):
     def _no_match(sets: list) -> None:
         """A legal empty answer, noted with the word sets sent."""
         diag.note("arxiv.no_match", url=_API,
-                  body=f"上游回 0 条（试过的词组：{_relax.tried_text(sets)}）: arXiv answered an "
+                  body=f"arXiv has nothing for these words (tried: {_relax.tried_text(sets)}): it answered an "
                        "Atom feed with totalResults 0")
 
     def _to_document(self, raw) -> Document:
@@ -510,7 +513,8 @@ class ArxivAdapter(BaseAPIAdapter):
         asked = _relax.answerable_terms(terms)
         if not asked:
             diag.note("arxiv.no_match", url=_API, body=(
-                f"没有发：{_relax.tried_text([terms])} 里能配上英文题名与摘要的词不足两个（中日韩文字的词配不上）"))
+                f"not asked: fewer than two words of {_relax.tried_text([terms])} can match an English title or "
+                "abstract (Chinese, Japanese and Korean words cannot)"))
             return []
         entries = await _afeed(_search_params(query, limit, terms=asked), limit)
         if entries is None:
@@ -603,6 +607,10 @@ class ArxivAdapter(BaseAPIAdapter):
         diag.note("arxiv.fulltext", url=url, body=f"abstract only for {arxiv_id}: {html_reason}")
         meta = dict(abstract.metadata or {})
         meta.update({"fulltext": False, "fulltext_reason": html_reason})
+        if not html_reason.startswith(_HTML_READ_FAILED):
+            # arXiv has no HTML text of this paper (a 404, no LaTeXML render, no paper text in it): the
+            # eye's URL cache may keep the abstract. A failed read (429, 5xx, timeout) is read again.
+            meta["fulltext_lasting"] = True
         return abstract.model_copy(update={"metadata": meta})
 
     def _read_pdf(self, url: str, arxiv_id: str) -> tuple[Optional[Document], str]:
@@ -647,7 +655,7 @@ class ArxivAdapter(BaseAPIAdapter):
             except Exception as exc:  # noqa: BLE001
                 if getattr(exc, "status", None) == 404:
                     return None, f"export.arxiv.org has no HTML version of {arxiv_id} (HTTP 404 from {src})"
-                return None, f"the HTML read failed: {_arxiv_fulltext.failure_reason(exc)}"
+                return None, f"{_HTML_READ_FAILED}{_arxiv_fulltext.failure_reason(exc)}"
             page = _arxiv_fulltext.read_html_file(dest)
         got = _arxiv_fulltext.html_to_markdown(page)
         if got is None:

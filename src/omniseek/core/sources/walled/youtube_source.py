@@ -312,7 +312,9 @@ def _fetch_transcript(video_id: str, requested: str = "", info: Optional[dict] =
     original language (see _choose_track).
 
     Returns {text, track, tracks, original_language, original_language_from, note?}, or None when the
-    video has no transcript / disabled subtitles / is unavailable. The original language is, in order:
+    video has no transcript / disabled subtitles / is unavailable, or {failed: reason} when listing or
+    fetching the captions raised for a reason that may pass (network, rate limit, block): the read then
+    says ``transcript_incomplete`` and OmniSeek's URL cache does not keep it. The original language is, in order:
     yt-dlp's ``language`` for the video, the language of YouTube's auto-generated track (it speech-
     recognises the audio in the language spoken), the script of the title (``info``).
 
@@ -341,7 +343,7 @@ def _fetch_transcript(video_id: str, requested: str = "", info: Optional[dict] =
     except Exception as exc:  # noqa: BLE001
         # TRANSIENT (network / API error / blocked), NOT a proven no-transcript: no 24h sentinel.
         logger.debug("Transcript list raised for %s: %s", video_id, exc)
-        return None
+        return {"failed": f"listing the caption tracks failed: {type(exc).__name__}"}
     manual = [t for t in tlist if not t.is_generated]
     generated = [t for t in tlist if t.is_generated]
     original, original_from = hint, hint_from
@@ -359,7 +361,7 @@ def _fetch_transcript(video_id: str, requested: str = "", info: Optional[dict] =
         text = "\n".join(s.text.strip() for s in fetched if s.text and s.text.strip())
     except Exception as exc:  # noqa: BLE001
         logger.debug("Transcript fetch raised for %s (%s): %s", video_id, chosen.language_code, exc)
-        return None
+        return {"failed": f"fetching the {chosen.language_code} caption track failed: {type(exc).__name__}"}
     if not text:
         return None
     out = {"text": text, "track": {**_track_card(chosen), "chosen_by": chosen_by},
@@ -374,6 +376,7 @@ def _fetch_transcript(video_id: str, requested: str = "", info: Optional[dict] =
 class YouTubeAdapter(SourceBase):
     name = "youtube"
     needs_credentials = False
+    stability = "scrape"   # no login, no browser, although this file is in walled/: on without anybody opting in
     # OWN the YouTube hosts (same declaration zhihu/xiaomuchong make). Without it the fetcher
     # cannot tell "nobody claimed this URL" from "the adapter that owns it failed", so a blocked
     # YouTube fetch fell through to the generic renderer and came back as a page shell with
@@ -461,7 +464,8 @@ class YouTubeAdapter(SourceBase):
             logger.warning("YouTube metadata fetch failed for %s: %s", url, exc)
 
         picked = _fetch_transcript(video_id, requested=fetcher.requested_language(), info=info)
-        transcript = picked["text"] if picked else None
+        failed = (picked or {}).get("failed")
+        transcript = picked["text"] if picked and not failed else None
 
         if info is None:
             if not transcript:
@@ -486,6 +490,8 @@ class YouTubeAdapter(SourceBase):
                 doc.metadata["transcript_note"] = picked["note"]
         else:
             doc.metadata["has_transcript"] = False
+            if failed:
+                doc.metadata["transcript_incomplete"] = failed
 
         # Augment with a bounded TOP-COMMENTS preview on the single video doc.
         # (The standalone per-comment docs come from search(<video ref>); here we

@@ -33,8 +33,8 @@ from typing import Optional
 
 LEVELS = ("brief", "head", "section", "full")
 TOKEN_RULE = "est_tokens = ceil(chars / 4): an estimate from the character count, not a tokenizer"
-FULL_TEXT_TITLE = "全文"
-FRONT_TITLE = "开头"
+FULL_TEXT_TITLE = "Full text"
+FRONT_TITLE = "Front matter"
 # The brief's abstract is its payload and an abstract's last sentences carry the results, so it is kept
 # whole up to the longest abstract arXiv accepts (1920 characters, info.arxiv.org/help/prep.html); a
 # longer first paragraph standing in for one is cut at a sentence end inside that.

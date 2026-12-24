@@ -33,11 +33,9 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
-from markdownify import markdownify as html_to_md
-
 from omniseek.core import _probe, auth, cache, diag, http, upstreams
 from omniseek.core._guard import GateBusy, deadline_refusal
-from omniseek.core.normalize import Document, html_fragment_text, jsonsafe, mk_signal
+from omniseek.core.normalize import Document, html_fragment_text, html_to_md, jsonsafe, mk_signal
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +48,10 @@ ANSWERS_PER_QUESTION = 3  # cap: only the top-3 votes-ranked answers, mindful of
 # (never committed), injected on every SE GET when present. Absent → the cluster runs keyless (300/day)
 # and the guard's breaker below absorbs the exhaustion. Register: https://stackapps.com/apps/oauth/register
 auth.register_template("stackexchange", {
-    "_comment": "FREE key from https://stackapps.com/apps/oauth/register (raises quota 300->10000/day "
-                "per IP). Register an app (any name + description; OAuth Domain can be 'stackexchange.com'); "
-                "paste the 'Key' field here. Not a secret, but host-only — never committed.",
     "key": "",
+    "_help": "Stack Overflow and its sister sites answer 10,000 questions a day instead of 300. Free: register an app "
+             "with any name (OAuth Domain: stackexchange.com) and copy its Key: "
+             "https://stackapps.com/apps/oauth/register",
 })
 _SE_KEY = (auth.load("stackexchange") or {}).get("key") or ""
 
@@ -130,8 +128,7 @@ def _cache_only_skip(url: str) -> bool:
     Exchange sources were skipped for the breaker's whole window."""
     if not cache.cache_only():
         return False
-    diag.note("stackexchange.cache_only", url=url,
-              body="cache-only collect: no cached Stack Exchange answer, no live request made")
+    cache.not_kept(url)
     return True
 
 
@@ -185,7 +182,7 @@ def _body_md(body_html: str) -> str:
     if not body_html:
         return ""
     try:
-        return html_to_md(body_html, heading_style="ATX").strip()
+        return html_to_md(body_html)
     except Exception:  # noqa: BLE001
         return html_fragment_text(body_html)
 

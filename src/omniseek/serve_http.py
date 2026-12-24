@@ -69,7 +69,7 @@ def _load_token() -> str:
             f"refusing to start: token file {_TOKEN_PATH} is group/other-accessible "
             f"(mode {oct(st.st_mode & 0o777)}); run: chmod 600 {_TOKEN_PATH}")
     try:
-        tok = (json.loads(_TOKEN_PATH.read_text()) or {}).get("token")
+        tok = (json.loads(_TOKEN_PATH.read_bytes()) or {}).get("token")
     except Exception:  # noqa: BLE001
         tok = None
     if not isinstance(tok, str) or len(tok) < 16:
@@ -195,8 +195,8 @@ def _start_background_services() -> None:
     reach the async core through omniseek.core.portal.run: started before the bind,
     their first calls would fail (a plain thread with no bound loop raises NoEventLoopError). The
     lifespan startup runs before uvicorn opens the listener, so the
-    boot stays fast. Only this HTTP service starts them (the stdio path never does), so
-    only this process ever writes."""
+    boot stays fast. Only this HTTP service starts them: a server an app starts over stdio lives as long as
+    the app, and starts the index's writer alone (server._do_without_a_service)."""
     # Background cache warmer, tied to THIS always-on service (replaces the standalone launchd
     # cron, which was observed to fire only once — see omniseek.core.prewarm): warm the
     # query-independent slow sources on startup + every 30min so Lever B's caches stay hot.
@@ -266,6 +266,8 @@ def _raise_fd_limit(want: int = 16384) -> None:
     headroom (256 concurrent sockets plus the DB / logs / CDP / listener fds must all fit). Fail-open:
     a platform that refuses the raise keeps the old limit, and egress stays bounded, so the worst
     case is queueing, never a wrong result."""
+    if os.name == "nt":
+        return   # Windows has no such limit
     try:
         import resource
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -280,6 +282,10 @@ def _raise_fd_limit(want: int = 16384) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # Quiet per-request stateless MCP and low-level HTTP INFO chatter; warnings and errors stay.
+    for _noisy in ("mcp.server.lowlevel.server", "mcp.server.streamable_http",
+                   "mcp.server.streamable_http_manager", "httpx", "httpcore"):
+        logging.getLogger(_noisy).setLevel(logging.WARNING)
     from omniseek.core import _lograte, scratch
     _lograte.install_on_root()  # no single logger may flood the boot log (fresh-install OpenAlex storm)
     scratch.install()  # this process's own temp directory; ended processes' leftovers go (eye.scratch)

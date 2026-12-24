@@ -203,9 +203,9 @@ def capture_answers():
 _held_var: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
     "omniseek_eye_held_capture", default=None)
 
-HELD_FULL = "闸满"          # a module's own in-process cap or breaker turned it away (not a declared gate)
-HELD_LATE = "时限不够"      # a declared gate: the caller's deadline came before the request could start
-HELD_DOWN = "主机断路"      # the host's breaker is open (see upstreams.HostDown)
+HELD_FULL = "own limit"     # a module's own in-process cap or breaker turned it away (not a declared gate)
+HELD_LATE = "no time left"  # a declared gate: the caller's deadline came before the request could start
+HELD_DOWN = "host down"     # the host's breaker is open (see upstreams.HostDown)
 
 # The words every declared gate's refusal carries (``_guard.deadline_refusal``): since a
 # full gate is a line, the caller's deadline is the only reason a declared gate turns a request away.
@@ -230,6 +230,12 @@ def capture_held():
             _held_var.reset(token)
         except (ValueError, RuntimeError):  # reset from another context: the value dies with it
             pass
+
+
+def held_so_far() -> bool:
+    """True when a gate of OmniSeek or an open host breaker has turned away a request of the source call that is
+    running: its answer, an empty one above all, does not say what the site has."""
+    return bool(_held_var.get())
 
 
 def held_reason(kind: str, detail: str) -> str:

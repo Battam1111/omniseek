@@ -37,8 +37,8 @@ class S2SnippetAdapter(SourceBase):
         "(论文级) 与 omniseek_paper_enrich (单篇全文) 的中间层: passage 级. 英文 CS/AI 语料. 命名钻取 (omniseek_search 单源 raw)."
     )
     explicit_only = (
-        "S2 passage 级全文检索; 命名钻取 (omniseek_search 单源 raw); 段落检索是定向文献综述动作, 不进广扇出 "
-        "(每 broad query 不付 S2 一次调用)"
+        "searches inside the full text of papers, passage by passage; name it when the question is which papers "
+        "say something (each call spends one of Semantic Scholar's)"
     )
     cache_ttl = 21600  # 6h: the OA full-text corpus moves slowly
 

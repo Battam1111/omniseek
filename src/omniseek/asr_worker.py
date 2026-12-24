@@ -24,12 +24,16 @@ so starting it costs nothing the job does not need, and OmniSeek's process can i
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import os
 import re
 import sys
 import threading
 import time
+
+# Suppress funasr/tqdm progress bar spam to stderr (avoids tens of MB of ANSI bars in daemon error logs).
+os.environ.setdefault("TQDM_DISABLE", "1")
 
 MODEL = "iic/SenseVoiceSmall"
 VAD = "fsmn-vad"
@@ -143,10 +147,20 @@ class Models:
     def _load(self, name: str, **kw):
         AutoModel = _auto_model()
         last = None
+        extra: dict = {}
+        try:
+            sig = inspect.signature(AutoModel)
+            has_vk = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if has_vk or "disable_pbar" in sig.parameters:
+                extra["disable_pbar"] = True
+            if has_vk or "disable_log" in sig.parameters:
+                extra["disable_log"] = True
+        except Exception:  # noqa: BLE001
+            pass
         for dev in ("mps", "cpu"):
             try:
                 t0 = time.monotonic()
-                m = AutoModel(device=dev, disable_update=True, **kw)
+                m = AutoModel(device=dev, disable_update=True, **extra, **kw)
                 _log(f"{name} loaded on {dev} in {time.monotonic() - t0:.1f}s")
                 return m
             except Exception as exc:  # noqa: BLE001

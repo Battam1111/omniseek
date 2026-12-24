@@ -12,13 +12,21 @@ Two-tier, cheapest-first:
   1. Plain ``http.get`` + a static-HTML text extraction (the same bs4 path news_scraper uses).
      If the page is server-rendered, that text is the whole content and we stop (no 2nd call).
      A JSON answer (``application/json`` or a ``+json`` type) is data, not a page: its body is the
-     content as is (pretty-printed when it parses), tagged ``format:json``, never sent to Jina.
+     content as is (pretty-printed when it parses), tagged ``format:json``, never sent to Jina. A plain
+     text answer (``text/*`` other than HTML / XML: source code, a README, a CSV) is the same: its body
+     is the content byte for byte, indentation included, tagged ``format:text``.
   2. Only if the extracted text is THIN (a JS-wall / SPA shell whose body is client-rendered),
      re-fetch through ``https://r.jina.ai/<url>`` (Jina Reader runs real headless Chrome and
      returns LLM-ready markdown; free, keyless at 20 RPM, no key wired). We return that markdown.
 A page that is not there is no content on either tier: a plain 404 / 410 (or a 400 / 422, the request
 itself refused) stops before Jina, and a Jina render whose header says the target answered 4xx / 5xx is
 that error page, never a read.
+
+Before both tiers, a page of a client-rendered site listed in ``_SITE_DATA_READERS`` is read through
+the data call the page itself makes for its body (``render:data``): its HTML is an empty shell and
+Jina's render of it is not the article (qwen.ai/blog, see ``_read_qwen_blog``). Such a page is read
+that way or not at all. A github.com file, commit or compare page is read as the text it shows (the
+raw file, the ``.patch``) when GitHub serves that as text, else as the page (``_github_text_url``).
 
 THE RAZOR: this RETRIEVES and returns raw page text / markdown. It renders NO judgment about
 what the page MEANS; the agent reads the returned content and judges. The thin-trigger is a
@@ -35,7 +43,7 @@ from urllib.parse import urlparse
 
 from omniseek.core import _netguard, cache, diag, dns_absence, http, safeurl
 from omniseek.core._guard import counts_against_upstream
-from omniseek.core.normalize import Document, jsonsafe, strip_base64_images
+from omniseek.core.normalize import Document, html_to_md, jsonsafe, strip_base64_images
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +98,10 @@ _CHALLENGE_MARKERS = (
     # reformparty.uk from every exit we have and through Jina: no check to pass, the request is refused.
     "Sorry, you have been blocked",
 )
+# A bot check whose one sign is its title: Imunify360's page, HTTP 200, no text of its own, reloading itself every
+# five seconds (seen 2026-12-24 on immigratemanitoba.com, from one exit only). Compared with the whole title: in a
+# text the same words could open a story.
+_CHALLENGE_TITLES = ("One moment, please...",)
 
 # Error screens a site's own framework shows when the page failed to load. Seen 2026-09-25 (routing
 # audit): a Jina render came back reading "This page couldn’t load" (U+2019), was returned as a
@@ -116,6 +128,8 @@ _NOT_THERE = (404, 410)
 # safe_fetch failures with no answer from the host: the connection or TLS handshake (fetch_error, timeout)
 # or the local resolver (dns). Only these ask public DNS whether the name exists (dns_absence).
 _NO_ANSWER = ("fetch_error", "timeout", "dns")
+_NO_ANSWER_SAYS = {"fetch_error": "the connection failed", "timeout": "it did not answer in time",
+                   "dns": "its name could not be looked up"}
 # Jina's header block names the status its headless Chrome got for the target, in a line
 # "Warning: Target URL returned error 404: Not Found". Any 4xx / 5xx there means the render IS an
 # error page (not found, refused, rate limited, server error), whatever the plain fetch saw.
@@ -123,10 +137,18 @@ _JINA_TARGET_ERROR = re.compile(r"^Warning: Target URL returned error (\d{3})", 
 
 
 def challenge_marker(title: str, content: str) -> Optional[str]:
-    """The _CHALLENGE_MARKERS entry in ``title`` or the head of ``content`` (where a wall shows it), or
-    None. The one test of "this page is a bot check": a live read and a cached read both ask it."""
+    """The _CHALLENGE_MARKERS entry in ``title`` or the head of ``content`` (where a wall shows it), or the
+    _CHALLENGE_TITLES entry the title is, or None. The one test of "this page is a bot check": a live read, a
+    cached read and a source whose page gave nothing (``page_challenge``) all ask it."""
+    if (title or "").strip() in _CHALLENGE_TITLES:
+        return (title or "").strip()
     head = f"{title or ''}\n{(content or '')[:1500]}"
     return next((m for m in _CHALLENGE_MARKERS if m in head), None)
+
+
+def page_challenge(html: str) -> Optional[str]:
+    """``challenge_marker`` of a page's HTML."""
+    return challenge_marker(*_extract_text(html))
 
 
 def _challenge_redirect(res: dict) -> Optional[str]:
@@ -137,6 +159,16 @@ def _challenge_redirect(res: dict) -> Optional[str]:
         if any(m in target for m in _CHALLENGE_MARKERS):
             return target
     return None
+
+
+# Where a site sends a visitor who is not signed in (accounts.google.com/v3/signin/..., github.com/login).
+_SIGN_IN_PATH = re.compile(r"/(?:log-?in|sign-?in|authwall)(?=[/.]|$)", re.I)
+
+
+def _sign_in_redirect(url: str, res: dict) -> bool:
+    """Whether a plain fetch ended on a sign-in page nobody asked for: the form came back, not the page."""
+    ended = urlparse(res.get("final_url") or "").path
+    return bool(_SIGN_IN_PATH.search(ended)) and not _SIGN_IN_PATH.search(urlparse(url).path)
 
 
 def _site_readers(url: str) -> list[str]:
@@ -273,8 +305,7 @@ def _extract_text(html: str) -> tuple[str, str]:
     # for real content, so the caller's _THIN_CHARS escalation gate keeps firing on SPA shells and at
     # worst pays one fail-safe Jina render. try/except falls back to plain on pathological HTML.
     try:
-        from markdownify import markdownify as _html_to_md
-        text = strip_base64_images(_html_to_md(str(main), heading_style="ATX").strip())
+        text = strip_base64_images(html_to_md(str(main)))
     except Exception:  # noqa: BLE001 — markdownify can be picky; plain text is the safe fallback
         text = plain
     return title, text
@@ -294,6 +325,47 @@ def _json_text(raw: str) -> str:
         return raw
 
 
+def _is_text_type(ctype: str) -> bool:
+    """A ``text/*`` type that is not markup: the body is meant to be shown as it is, line breaks included
+    (RFC 2046 4.1.3, text/plain). Run through the HTML extraction, a source file lost its indentation and
+    everything that looks like a tag, and got its underscores escaped: 545 of the 2,569 pages read this
+    way between 2026-11-27 and 2026-12-24 were files on GitHub's raw host."""
+    media = ctype.split(";", 1)[0].strip().lower()
+    return media.startswith("text/") and media not in ("text/html", "text/xml") and not media.endswith("+xml")
+
+
+def _text_doc(url: str, res: dict, data_url: Optional[str] = None) -> Optional[Document]:
+    """A safe_fetch answer that is plain text, as a document with the body untouched; None when it is not
+    a 2xx text answer with something in it. ``data_url``: the address it came from when not ``url``."""
+    ctype = (res["content_type"] or "").lower()
+    if not (res["ok"] and 200 <= (res["status"] or 0) < 300 and _is_text_type(ctype) and (res["text"] or "").strip()):
+        return None
+    raw = {"url": url, "rendered_via": "data" if data_url else "plain", "format": "text", "content_type": ctype,
+           "plain_chars": len(res["text"])}
+    if data_url:
+        raw["data_url"] = data_url
+    return Document(source="web", source_id=url, url=url, title=url, content=res["text"],
+                       tags=["web", "render:data" if data_url else "render:plain", "format:text"],
+                       metadata={"raw": jsonsafe(raw)})
+
+
+def _github_text_url(url: str) -> Optional[str]:
+    """The plain-text address of what a github.com page shows, or None when it has none: a ``/blob/`` page's
+    file on the raw host, a ``/commit/`` or ``/compare/`` page's message and diff as GitHub's own ``.patch``.
+    The page itself is a viewer around that text: line numbers, buttons, the code as table cells."""
+    p = urlparse(url)
+    if (p.hostname or "").lower().rstrip(".") not in ("github.com", "www.github.com"):
+        return None
+    path = (p.path or "").rstrip("/")
+    m = re.match(r"^/([^/]+/[^/]+)/blob/(.+)$", path)
+    if m:
+        return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}"
+    if re.match(r"^/[^/]+/[^/]+/(?:commit/[0-9a-fA-F]{7,40}|compare/.+\.\..+)$", path) \
+            and not path.endswith((".patch", ".diff")):
+        return f"https://github.com{path}.patch"
+    return None
+
+
 def _jina_markdown(url: str) -> Optional[str]:
     """Fetch ``url`` through r.jina.ai (real headless Chrome to markdown). None on failure.
     Keyless free tier (20 RPM); we send no Authorization header (no key is wired)."""
@@ -304,6 +376,129 @@ def _jina_markdown(url: str) -> Optional[str]:
         return None
     md = (resp.text or "").strip()
     return md or None
+
+
+# qwen.ai/blog?id=<id> (the Qwen team's blog) is a client-rendered page: its HTML holds only the title and
+# the meta description (plain read 0 characters of body), and Jina's render of it came back empty
+# (2026-12-09 14:24, "plain+jina both thin") or as another document the page links to (16:02, an
+# 8-page "AI Models Report" PDF under the right title). The page's own script (qwen-ai-fe 0.0.95,
+# js/p_blog-index.js) fills the body from one of two calls, read the same way here:
+#   1. GET /api/v2/article/?language=<zh-CN|en-US>&path=<id>&type=qwen_ai -> {success, data: {title,
+#      content: the whole post as rendered HTML}} (qwen3.5 and later posts);
+#   2. a post the article service does not hold ({"success": false, ... "Article does not exist"}) is an
+#      item of one of the page_config lists (GET /api/page_config?code=<list>), matched on its id (a
+#      slug such as qwen3-next, or a 40-hex id such as 4074cca8... that the site's list links carry),
+#      whose body is ``content`` (markdown), ``htmlLink`` (a rendered page) or ``tokenLinks`` (a JSON
+#      list of the markdown parser's tokens on docs.qwenlm.ai; each top-level token's ``raw`` is its
+#      source text, so their concatenation is the post's markdown).
+# The script tries 2 only for the slugs it keeps in a list of older posts and maps some 40-hex ids to
+# slugs from a table in its bundle; reading the lists directly needs neither (4074cca8... is the item's
+# own id in research.latest-advancements-list, qwen3-next its id in research.research-list). The links
+# an item names are followed only on the Qwen sites (``_qwen_owned``). Language: the read's requested
+# language (fetcher.read_language) when it is zh or en, else en-US; a post with no text in that
+# language is read in the other.
+_QWEN_ARTICLE_API = "https://qwen.ai/api/v2/article/"
+_QWEN_LIST_API = "https://qwen.ai/api/page_config"
+_QWEN_LISTS = ("research.latest-advancements-list", "research.research-list", "news.news-list")
+
+
+def _qwen_blog_id(url: str) -> Optional[str]:
+    """The post id of a qwen.ai/blog?id=<id> address, or None for any other address."""
+    from urllib.parse import parse_qs
+    p = urlparse(url)
+    if (p.hostname or "").lower().rstrip(".") not in ("qwen.ai", "www.qwen.ai"):
+        return None
+    if (p.path or "/").rstrip("/") != "/blog":
+        return None
+    post = (parse_qs(p.query).get("id") or [""])[0].strip()
+    return post or None
+
+
+def _data_get(url: str) -> tuple[Optional[object], str]:
+    """GET a site's data call through the shared client and parse it as JSON: ``(data, "")`` or
+    ``(None, why)`` (the failure itself is in the diag notes http records)."""
+    data = http.get_json(url)
+    return (data, "") if data is not None else (None, f"{url}: no JSON answer")
+
+
+def _qwen_owned(link: str) -> bool:
+    """A link from a qwen.ai answer is followed only on the Qwen sites (qwen.ai, qwenlm.ai)."""
+    host = (urlparse(link).hostname or "").lower().rstrip(".")
+    return urlparse(link).scheme == "https" and any(
+        host == d or host.endswith("." + d) for d in ("qwen.ai", "qwenlm.ai"))
+
+
+def _qwen_list_item(post: str) -> tuple[Optional[dict], list[str]]:
+    from urllib.parse import urlencode
+    why: list[str] = []
+    for code in _QWEN_LISTS:
+        data, err = _data_get(f"{_QWEN_LIST_API}?{urlencode({'code': code})}")
+        if err:
+            why.append(err)
+            continue
+        for item in data if isinstance(data, list) else []:
+            if isinstance(item, dict) and str(item.get("id") or "") == post:
+                return item, why
+    return None, why
+
+
+def _read_qwen_blog(url: str, post: str) -> Optional[Document]:
+    from urllib.parse import urlencode
+    from omniseek.core import fetcher  # local import: fetcher imports this module
+    asked = (fetcher.requested_language() or "").lower()
+    langs = ["zh-CN", "en-US"] if asked.startswith("zh") else ["en-US", "zh-CN"]
+    why: list[str] = []
+    title, content, data_url, lang = "", "", "", ""
+    for lang in langs:
+        data_url = f"{_QWEN_ARTICLE_API}?{urlencode({'language': lang, 'path': post, 'type': 'qwen_ai'})}"
+        data, err = _data_get(data_url)
+        art = data.get("data") if isinstance(data, dict) and data.get("success") else None
+        if isinstance(art, dict) and (art.get("content") or "").strip():
+            page_title, content = _extract_text(art["content"])
+            title = art.get("title") or page_title
+            break
+        said = data.get("data") if isinstance(data, dict) else data
+        why.append(err or f"{data_url}: {json.dumps(said, ensure_ascii=False)[:120]}")
+    else:
+        lang = ""
+        item, list_why = _qwen_list_item(post)
+        why.extend(list_why)
+        if item is not None:
+            title = item.get("title") or ""
+            if (item.get("content") or "").strip():
+                content, data_url = str(item["content"]), _QWEN_LIST_API
+            else:
+                data_url = str(item.get("htmlLink") or item.get("tokenLinks") or "")
+                if not _qwen_owned(data_url):
+                    why.append(f"list item {post!r} has no body and no link on the Qwen sites ({data_url[:120]!r})")
+                elif item.get("htmlLink"):
+                    html = http.get_text(data_url)
+                    content = _extract_text(html)[1] if html else ""
+                    if not html:
+                        why.append(f"{data_url}: no answer")
+                else:
+                    tokens, err = _data_get(data_url)
+                    if err:
+                        why.append(err)
+                    content = "".join(t.get("raw") or "" for t in tokens if isinstance(t, dict)) \
+                        if isinstance(tokens, list) else ""
+        else:
+            why.append(f"id {post!r} is in none of the lists {', '.join(_QWEN_LISTS)}")
+    content = strip_base64_images(content.strip())[:_MAX_CHARS]
+    if not content:
+        diag.note("web_fallback", url=url,
+                  body="qwen.ai blog: the page's data calls gave no body (" + "; ".join(why)[:600] + ")")
+        return None
+    return Document(
+        source="web", source_id=url, url=url, title=title or url, content=content,
+        tags=["web", "render:data"],
+        metadata={"raw": jsonsafe({"url": url, "rendered_via": "data", "data_url": data_url,
+                                   "language": lang or None})},
+    )
+
+
+# (recognizer, reader): recognizer(url) gives the page's key or None; reader(url, key) reads it.
+_SITE_DATA_READERS = ((_qwen_blog_id, _read_qwen_blog),)
 
 
 def _is_http_url(url: str) -> bool:
@@ -328,6 +523,10 @@ def read_via_fallback(url: str) -> Optional[Document]:
         return None
     if cache.cache_only():
         return None  # respect the single egress guard
+    for recognize, read in _SITE_DATA_READERS:
+        key = recognize(url)
+        if key:
+            return read(url, key)
     # No page cache of its own: its one caller (fetcher.fetch_url_with_reason) keeps successful reads in
     # the whole-URL read cache, and a second copy kept credential-bearing addresses on disk
     #.
@@ -341,6 +540,11 @@ def read_via_fallback(url: str) -> Optional[Document]:
     # max_redirects=20 preserves the OLD http.get ceiling (httpx's pooled default was 20, safe_fetch's
     # own default is 5): each of the 20 hops is still IP-pinned + revalidated, so a longer pinned chain
     # is safe and we do not silently reject a legitimate 6-to-20-hop redirect a real page reaches.
+    text_url = _github_text_url(url)
+    if text_url:
+        doc = _text_doc(url, safeurl.safe_fetch(text_url, max_bytes=http.MAX_BYTES, max_redirects=20), text_url)
+        if doc is not None:
+            return doc  # else a binary, a private repository or no such file: the page says which
     res = safeurl.safe_fetch(url, max_bytes=http.MAX_BYTES, max_redirects=20)
     if not res["ok"] and res["blocked_reason"] == "rate_gate":
         # A declared upstream's gate (upstreams.json) did not admit the read in time. Escalating to
@@ -378,11 +582,15 @@ def read_via_fallback(url: str) -> Optional[Document]:
         marker = next(m for m in _CHALLENGE_MARKERS if m in walled_at)
         diag.note("web_fallback", url=url, body=challenge_reason(url, "plain", marker))
         return None  # a challenge wall is a FAILURE, never content (and never cached)
+    if _sign_in_redirect(url, res):
+        diag.note("web_fallback", url=url,
+                  body="this page needs a login: the site answered with its sign-in page, not the content")
+        return None
     plain_title, plain_text = "", ""
-    # A non-2xx answer that IS a bot check (Cloudflare's 403 「Just a moment...」 page): Jina is still
-    # tried (its render gets through now and then), but when it brings back nothing usable this is the
-    # reason, not "both thin" (hansard.parliament.uk, whatdotheyknow.com and reformparty.uk
-    # read as "plain+jina both thin (plain=0 chars)", which hid a wall behind "the page is empty").
+    # An answer that IS a bot check (Cloudflare's 403 「Just a moment...」 page, or one served with a 2xx): Jina is
+    # still tried (its render gets through now and then), but when it brings back nothing usable this is the
+    # reason, not "no readable text" (hansard.parliament.uk, whatdotheyknow.com and reformparty.uk
+    # read as that, which hid a wall behind "the page is empty").
     plain_wall = None
     if res["ok"] and (res["status"] or 0) >= 400 and res["text"]:
         plain_wall = challenge_marker(*_extract_text(res["text"]))
@@ -405,10 +613,16 @@ def read_via_fallback(url: str) -> Optional[Document]:
                                            "content_type": ctype, "plain_chars": len(raw)})},
             )
             return doc
+        doc = _text_doc(url, res)
+        if doc is not None:
+            return doc
         # Only HTML is extraction-worthy here; a PDF/binary is some other adapter's job
         # (pdf_source already claimed *.pdf earlier in the loop), so do not mis-handle it.
         if "html" in ctype or ctype == "" or ctype.startswith("text/"):
             plain_title, plain_text = _extract_text(res["text"])
+            plain_wall = challenge_marker(plain_title, plain_text)
+            if plain_wall:   # a bot check served with a 2xx: nothing of it is the page, its title neither
+                plain_title, plain_text = "", ""
 
     via = "plain"
     title, content = plain_title, plain_text
@@ -442,9 +656,17 @@ def read_via_fallback(url: str) -> Optional[Document]:
                     title = m.group(1).strip()
 
     if not content:
-        diag.note("web_fallback", url=url,
-                  body=(challenge_reason(url, "plain", plain_wall) if plain_wall
-                        else f"plain+jina both thin (plain={len(plain_text)} chars)"))
+        if plain_wall:
+            why = challenge_reason(url, "plain", plain_wall)
+        elif res["status"] is None:
+            why = (f"{urlparse(url).hostname} could not be reached: "
+                   f"{_NO_ANSWER_SAYS.get(res['blocked_reason'], res['blocked_reason'])}; "
+                   "r.jina.ai, asked next, brought nothing back either")
+        else:
+            why = (f"no readable text (HTTP {res['status']}"
+                   + (f", {res['blocked_reason']}" if res["blocked_reason"] else "")
+                   + "): the page read directly has none, and r.jina.ai's render of it brought nothing back")
+        diag.note("web_fallback", url=url, body=why)
         return None  # genuinely nothing: keep matched=false, never a fake empty doc
 
     head = f"{title}\n{content[:1500]}"

@@ -164,9 +164,11 @@ def indexable(source: str) -> bool:
 
 def ingest_list() -> list[str]:
     """Sources Path C actively sweeps for COMPLETENESS — the full indexable set MINUS the
-    account-sensitive Path-A-only ones. (NOT prewarm.warm_list, which omits rss/hf/acl/leaderboard/
+    account-sensitive Path-A-only ones, of what this deployment may read unasked (fetcher.unasked).
+    (NOT prewarm.warm_list, which omits rss/hf/acl/leaderboard/
     scrape families — that omission was the design's verified false premise.)"""
-    return sorted(indexable_set() - _PATH_A_ONLY)
+    from omniseek.core import fetcher
+    return fetcher.unasked(sorted(indexable_set() - _PATH_A_ONLY))
 
 
 def _query_vector(query: str):
@@ -238,35 +240,56 @@ def _rrf_fuse(lex: list, vec: list, c: int = RRF_C) -> list:
     return [fused[k] for k in order]
 
 
-def hybrid(query: str, k: int = 60, sources: "frozenset[str] | None" = None) -> tuple:
+def hybrid(query: str, k: int = 60, sources: "frozenset[str] | None" = None,
+           early: "dict | None" = None) -> tuple:
     """Lexical + vector recall, RRF-fused. Returns ``(docs, info)``. When the vector arm yields
     nothing (embedder disabled / empty query), returns the PLAIN lexical recall with NO rrf stamp,
     so downstream merge_rank is byte-identical to Phase 1. ``info`` = {lexical, vector, mode}.
 
     ``sources`` (Wave 2, audit 1.1): the source scope is passed through to BOTH arms (the FTS predicate
-    and the pre-top-k vector mask). ``sources=None`` keeps today's behavior exactly for every caller."""
-    # INSTRUMENTED 2026-08-17: under concurrency this arm silently misses its join deadline and
-    # the search loses cross-lingual recall. A timeout at the caller cannot say WHERE the time went,
-    # so each phase is timed here and reported in ``info``. Measurement only: the control flow and
-    # every return value are unchanged.
+    and the pre-top-k vector mask). ``sources=None`` keeps today's behavior exactly for every caller.
+
+    ``early`` gets the lexical half as ``early["docs"]`` the moment it is there, for a caller that cannot
+    wait for the other one: loading the model takes seconds, and on a computer without a GPU so can a query."""
+    # Run the lexical FTS arm and the vector embed+ANN arm concurrently when not warming so total
+    # wall time is max(lexical, embed + ann) rather than their sum. Each arm records its own timing.
+    if warming():   # the boot warmup holds the model / matrix locks: answer now, without the vector arm
+        _t0 = time.perf_counter()
+        lex = search(query, k, sources=sources)
+        _t1 = time.perf_counter()
+        return lex, {"lexical": len(lex), "vector": 0, "mode": "lexical", "vector_skipped": "warming",
+                     "lex_ms": round((_t1 - _t0) * 1000, 1)}
+
+    vec_box: dict = {"vec": [], "embed_ms": 0.0, "ann_ms": 0.0, "emb": {}}
+
+    def _run_vec():
+        _v0 = time.perf_counter()
+        qv = _query_vector(query)
+        _v1 = time.perf_counter()
+        _emb = dict(embed.LAST_TIMING) if getattr(embed, "LAST_TIMING", None) else {}
+        vec = vector_search(qv, k, sources=sources) if qv is not None else []
+        _v2 = time.perf_counter()
+        vec_box["vec"] = vec
+        vec_box["embed_ms"] = round((_v1 - _v0) * 1000, 1)
+        vec_box["ann_ms"] = round((_v2 - _v1) * 1000, 1)
+        vec_box["emb"] = _emb
+
+    t_vec = threading.Thread(target=_run_vec, name="recall-vec", daemon=True)
+    t_vec.start()
     _t0 = time.perf_counter()
     lex = search(query, k, sources=sources)
     _t1 = time.perf_counter()
-    if warming():   # the boot warmup holds the model / matrix locks: answer now, without the vector arm
-        return lex, {"lexical": len(lex), "vector": 0, "mode": "lexical", "vector_skipped": "warming",
-                     "lex_ms": round((_t1 - _t0) * 1000, 1)}
-    qv = _query_vector(query)
-    _t2 = time.perf_counter()
-    # embed_ms below is wall time for the whole query-vector step. When it dwarfs the forward, the
-    # query was queued behind another forward (the absorb path embeds documents through the same
-    # lock), which is a scheduling fix, not a model fix. Absent when the vector came from cache.
-    _emb = dict(embed.LAST_TIMING) if getattr(embed, "LAST_TIMING", None) else {}
-    vec = vector_search(qv, k, sources=sources) if qv is not None else []
-    _t3 = time.perf_counter()
+    if early is not None:
+        early["docs"] = [d.model_copy() for d in lex]   # copies: the fusion below writes into these
+    t_vec.join()
+    _t_fuse0 = time.perf_counter()
+
+    vec = vec_box["vec"]
+    _emb = vec_box["emb"]
     _phases = {
         "lex_ms": round((_t1 - _t0) * 1000, 1),
-        "embed_ms": round((_t2 - _t1) * 1000, 1),
-        "ann_ms": round((_t3 - _t2) * 1000, 1),
+        "embed_ms": vec_box["embed_ms"],
+        "ann_ms": vec_box["ann_ms"],
     }
     if _emb:
         _phases["embed_wait_ms"] = _emb.get("wait_ms")
@@ -275,7 +298,7 @@ def hybrid(query: str, k: int = 60, sources: "frozenset[str] | None" = None) -> 
     if not vec:
         return lex, {"lexical": len(lex), "vector": 0, "mode": "lexical", **_phases}
     _fused = _rrf_fuse(lex, vec)
-    _phases["fuse_ms"] = round((time.perf_counter() - _t3) * 1000, 1)
+    _phases["fuse_ms"] = round((time.perf_counter() - _t_fuse0) * 1000, 1)
     return _fused, {"lexical": len(lex), "vector": len(vec), "mode": "hybrid", **_phases}
 
 
@@ -300,7 +323,7 @@ def _ingest_step(src: str, fresh: bool = True) -> "fetcher.AdapterOutcome":
     can raise here is an unknown-source ValueError or a mark_run fault; the loop still guards per source.
     Returns the outcome (for the loop's log line)."""
     from omniseek.core import _guard, fetcher, portal
-    with _guard.initiator("收录"):   # carried into the coroutine with the rest of this thread's context
+    with _guard.initiator("ingest"):   # carried into the coroutine with the rest of this thread's context
         oc = portal.run(fetcher.afetch_outcome, src, "", limit=200, fresh=fresh, deadline_s=180)
     # A sweep one of OmniSeek's gates (or an open host breaker) cut short is not complete, however few
     # documents it returned: advancing the watermark over it would mark the

@@ -130,12 +130,12 @@ class MyCareersFutureAdapter(SourceBase):
         if salary_str:
             parts.append(f"💰 {salary_str}")
         if levels:
-            parts.append(f"级别: {levels}")
+            parts.append(levels)
         if emp:
             parts.append(emp)
         content = "  ·  ".join(parts)
         if skills:
-            content += f"\n技能: {', '.join(skills)}"
+            content += "\n" + ", ".join(skills)   # no label: its word would match every query that has it
 
         return Document(
             source="mycareersfuture",

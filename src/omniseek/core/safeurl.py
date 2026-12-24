@@ -28,7 +28,7 @@ from urllib.parse import urljoin
 import anyio
 import httpx
 
-from omniseek.core import _netguard, backup_route, cache, http, portal, upstreams
+from omniseek.core import _netguard, backup_route, cache, egress_proxy, http, portal, upstreams
 
 # ── SSRF guard: DELEGATED to omniseek.core._netguard (ONE guard, shared with the mainline egress) ──
 # The URL-shape (scheme/userinfo/port), IP-block, and host-suffix DECISIONS all live in _netguard.
@@ -149,7 +149,7 @@ async def asafe_fetch(url: str, *, method: str = "GET", render: bool = False,
         cookies={},                       # no cookies, ever
         headers={"User-Agent": http.USER_AGENT},
         timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
-        trust_env=False,                  # no env proxies / no Authorization from netrc / etc.
+        trust_env=False,                  # no Authorization from netrc / etc. (a proxy: egress_proxy, per hop)
         max_redirects=0,
         event_hooks=http.aprogress_hooks(),  # the body's progress renews the gates' leases
     ))
@@ -169,16 +169,18 @@ async def asafe_fetch(url: str, *, method: str = "GET", render: bool = False,
             # the lookup blocks (getaddrinfo): off the loop
             safe_ip, _family, reason = await anyio.to_thread.run_sync(_resolve_safe_ip, host,
                                                                       limiter=portal.IO_LANE)
-            if reason is not None:
+            # Behind this computer's own proxy (eye.egress_proxy) the request goes by name and the proxy
+            # does the lookup, so a name this side cannot resolve still goes out; one that resolves to a
+            # private address here is refused all the same.
+            proxied = await egress_proxy.afor_url(f"{scheme}://{host}/") is not None
+            if reason is not None and not (proxied and reason == "dns"):
                 return _blocked(reason, chain=chain)
 
             # Pin the connection to the validated IP literal; carry the Host header + (for TLS)
             # the SNI hostname so the server still routes correctly. This defeats DNS-rebind:
             # the guard validated THIS ip, and THIS ip is exactly what we connect to.
-            if ":" in safe_ip:  # IPv6 literal needs brackets in a URL authority
-                authority = f"[{safe_ip}]:{port}"
-            else:
-                authority = f"{safe_ip}:{port}"
+            to = host if proxied else safe_ip
+            authority = f"[{to}]:{port}" if ":" in to else f"{to}:{port}"   # an IPv6 literal needs brackets
             pinned_url = f"{scheme}://{authority}{parts['path'] or '/'}"
             if parts["query"]:
                 pinned_url += "?" + parts["query"]
@@ -336,7 +338,10 @@ class AsyncSSRFGuardTransport(httpx.AsyncBaseTransport):
     validation on the real name; the original URL is RESTORED before returning so a relative-redirect
     Location still resolves against the real host, and each redirect hop re-pins. Every SSRF decision
     delegates to _netguard so the guard never forks; an unresolvable host is NOT pinned (dns is not a
-    security block) and passes through so the wrapped transport surfaces its own DNS error."""
+    security block) and passes through so the wrapped transport surfaces its own DNS error.
+
+    Behind this computer's own proxy (eye.egress_proxy) nothing is pinned either: the proxy makes the
+    connection and looks the name up. The check before it stays (a private address is refused)."""
 
     def __init__(self, wrapped: "httpx.AsyncBaseTransport") -> None:
         self._wrapped = wrapped
@@ -349,12 +354,13 @@ class AsyncSSRFGuardTransport(httpx.AsyncBaseTransport):
         # timeouts cover only what httpcore does, not this hop); past it the request fails as a connect
         # timeout instead of waiting for a slot of the IO lane without end, holding its gate permits.
         _cap = _connect_timeout_s(request)
+        proxied = await egress_proxy.afor_url(str(request.url)) is not None
         done, pinned = await portal.run_io(_netguard.resolve_pin, str(request.url), budget=_cap)
-        if not done:
+        if not done and not proxied:
             raise httpx.ConnectTimeout(
                 f"name lookup did not finish within the {_cap:g}s connect timeout: {str(request.url)[:120]}",
                 request=request)
-        ip, host, reason = pinned
+        ip, host, reason = pinned if done else (None, None, "dns")
         if reason is not None and reason != "dns":
             raise httpx.ConnectError(
                 f"refused SSRF-class url ({reason}): {str(request.url)[:120]}", request=request)
@@ -363,7 +369,7 @@ class AsyncSSRFGuardTransport(httpx.AsyncBaseTransport):
         # greeted with the wrong SNI and checked against the wrong certificate name (sshrc-crsh.canada.ca
         # answered 403; a certificate that names only its own host failed the handshake).
         own = {k: v for k, v in request.extensions.items() if k != "sni_hostname"}
-        if ip is None:
+        if ip is None or proxied:   # this computer's own proxy is given the name and looks it up itself
             request.extensions = own
             return await self._wrapped.handle_async_request(request)
         original_url = request.url

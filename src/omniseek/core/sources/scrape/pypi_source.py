@@ -55,7 +55,7 @@ class PyPIAdapter(RSSAdapterBase):
             if resp.status_code == 404:
                 # PyPI's JSON API has no project of this name: a settled "not there", the read ends here.
                 diag.note("pypi.fetch_url", url=url, status=404, final=True,
-                          body=f"PyPI 上没有这个包（{package_name}，JSON API 回 404）")
+                          body=f"PyPI has no package called {package_name} (its JSON API answers 404)")
                 return None
             resp.raise_for_status()
             data = resp.json()

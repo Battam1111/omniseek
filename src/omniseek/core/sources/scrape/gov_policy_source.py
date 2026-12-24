@@ -26,7 +26,7 @@ from typing import Optional
 from urllib.parse import quote, urlparse
 
 from omniseek.core import paging
-from omniseek.core.normalize import Document
+from omniseek.core.normalize import Document, html_to_md
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 logger = logging.getLogger(__name__)
@@ -73,8 +73,7 @@ def _page_body(html: str) -> str:
     for tag in box(["script", "style", "noscript", "template"]):
         tag.decompose()
     try:
-        from markdownify import markdownify
-        text = markdownify(str(box), heading_style="ATX")
+        text = html_to_md(str(box))
     except Exception:  # noqa: BLE001 — markdownify can be picky; plain text is the safe fallback
         text = box.get_text("\n", strip=True)
     text = re.sub(r"[ \t\xa0]+\n", "\n", text)

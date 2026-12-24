@@ -34,8 +34,7 @@ omniseek_transcribe), mirroring apple_podcasts' one-step-to-ASR enrichment.
 
 Credentials live in ``<credentials>/podcastindex.json`` as
 ``{"key": "...", "secret": "..."}`` (a free key registered at the signup URL).
-Its template is registered on import (auth.register_template) and listed in docs/credential-templates.md. Without a key
-the adapter returns ``[]`` (the contract) and ``health_check`` reports the gap.
+Without a key the source is not asked and the answer says what to put where (``auth.no_key``).
 
 rank stays default-False: byterm returns the index's own term-relevance order, and
 OmniSeek's ranked search re-scores across sources when it needs to.
@@ -52,7 +51,6 @@ from typing import Any, Optional
 from omniseek.core import auth, http
 from omniseek.core.normalize import Document, jsonsafe, mk_signal
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
-from omniseek import where
 
 logger = logging.getLogger(__name__)
 
@@ -66,13 +64,12 @@ _MAX = 1000
 PODCAST_PAGE = "https://podcastindex.org/podcast"  # human page: /podcast/<feedId>
 TIMEOUT = 15
 
-# Drop a credential template on first import so the user knows the file shape.
 auth.register_template(
     "podcastindex",
     {
         "key": "YOUR_PODCASTINDEX_API_KEY",
         "secret": "YOUR_PODCASTINDEX_API_SECRET",
-        "_help": "Register a free key/secret at https://api.podcastindex.org/signup",
+        "_help": "Search across podcasts. A free key and its secret: https://api.podcastindex.org/signup",
     },
 )
 
@@ -97,6 +94,7 @@ def _auth_headers(key: str, secret: str) -> dict:
 class PodcastIndexAdapter(BaseScrapeAdapter):
     name = "podcast_index"
     needs_credentials = True
+    key_file = "podcastindex"
     description = "Podcast Index: cross-network podcast catalog; flags which episodes ship a podcast:transcript (read it, skip ASR) vs which need omniseek_transcribe (free key/secret)"
     cache_ttl = 900
     kind = "lookup"
@@ -127,8 +125,7 @@ class PodcastIndexAdapter(BaseScrapeAdapter):
         now `await http.aget_json` for the byterm search GET."""
         creds = self._creds()
         if creds is None:
-            logger.info("podcast_index: credentials not configured (see "
-                        f"{where.show(where.credentials())}/podcastindex.json, {auth.template_hint('podcastindex')})")
+            logger.info("podcast_index: %s", auth.no_key("podcastindex"))
             return None  # → [] (the contract); no key means no live call
         key, secret = creds
         return await http.aget_json(
@@ -298,12 +295,8 @@ class PodcastIndexAdapter(BaseScrapeAdapter):
 
     # ── liveness ────────────────────────────────────────────────────────────
     async def ahealth_check(self) -> tuple[bool, str]:
-        if not auth.is_configured("podcastindex"):
-            return (False,
-                    "credentials not configured (register a free key at "
-                    f"https://api.podcastindex.org/signup -> {where.show(where.credentials())}/podcastindex.json)")
         if self._creds() is None:
-            return False, "podcastindex.json present but missing key/secret"
+            return False, auth.no_key("podcastindex")
         raw, _size = await self._afetch("test", 1)
         if raw is None:
             return False, "search call failed (key rejected or network)"

@@ -55,9 +55,9 @@ def _transcribe_hint() -> str:
     """The pointer to omniseek_transcribe appended to a video's description. The engine name comes from
     asr's configured model ids, never a hard-coded name (it once said Whisper after the switch)."""
     from omniseek.core import asr  # lazy: asr stays out of this module's import graph until needed
-    return (f"\n\n[视频的口语干货在音频里;B 站字幕需登录 → 用 omniseek_transcribe 取本地 "
-            f"{asr.engine_label()} 全文转写(免费,首次较慢、之后缓存;要分说话人加 diarize=True,"
-            f"走 {asr.engine_label(diarize=True)})]")
+    return (f"\n\n[What is said is in the audio, and Bilibili shows its subtitles only after a login: omniseek_transcribe "
+            f"turns it into text on this computer with {asr.engine_label()} (free; slow the first time, then kept; "
+            f"diarize=True tells the speakers apart, with {asr.engine_label(diarize=True)})]")
 
 logger = logging.getLogger(__name__)
 
@@ -195,7 +195,7 @@ def _comment_to_document(reply: dict, bvid: str, aid: int, video_url: str) -> Do
         source="bilibili",
         source_id=f"{bvid}:comment:{rpid}" if rpid else f"{bvid}:comment",
         url=video_url,  # a comment has no standalone URL; point at the video
-        title=f"评论 by {author or '匿名'} on {bvid}",
+        title=f"Comment by {author or 'an anonymous user'} on {bvid}",
         content=message or "",
         author=author,
         date=date,
@@ -352,12 +352,12 @@ class BilibiliAdapter(BaseScrapeAdapter):
                 msg = ((r.get("content") or {}).get("message") or "").strip().replace("\n", " ")
                 if not msg:
                     continue
-                uname = (r.get("member") or {}).get("uname") or "匿名"
+                uname = (r.get("member") or {}).get("uname") or "?"
                 like = r.get("like")
-                like_s = f" ({like} 赞)" if isinstance(like, (int, float)) else ""
+                like_s = f" ({like} likes)" if isinstance(like, (int, float)) else ""
                 preview_lines.append(f"- **{uname}**{like_s}: {msg}")
             if preview_lines:
-                content = content + "\n\n## 热门评论\n\n" + "\n".join(preview_lines)
+                content = content + "\n\n## Top comments\n\n" + "\n".join(preview_lines)
             metadata["comments_fetched"] = len(replies)
         else:
             metadata["comments_fetched"] = 0

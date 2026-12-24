@@ -42,6 +42,7 @@ from omniseek.core import http
 from omniseek.core.normalize import (
     Document,
     html_fragment_text,
+    html_to_md,
     jsonsafe,
     keyword_score_filter,
     mk_signal,
@@ -287,8 +288,7 @@ def _strip_html(html: str) -> str:
     if not html:
         return ""
     try:
-        from markdownify import markdownify as html_to_md
-        return html_to_md(html, heading_style="ATX").strip()
+        return html_to_md(html)
     except Exception:  # noqa: BLE001
         return html_fragment_text(html)
 

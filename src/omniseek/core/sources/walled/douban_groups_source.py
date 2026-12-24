@@ -100,7 +100,7 @@ class DoubanGroupsAdapter(SourceBase):
         except json.JSONDecodeError as exc:
             logger.warning("douban_groups: rexxar returned non-JSON: %s", str(exc)[:100])
             diag.note("douban_groups.non_json", url=_SEARCH,
-                      body="rexxar returned non-JSON (a sec.douban.com wall or an HTML page) even via CDP")
+                      body="douban answered with a page instead of data: its bot check (sec.douban.com) or an error page")
             return []
         except Exception as exc:  # noqa: BLE001
             logger.warning("douban_groups CDP search failed: %s", exc)
@@ -115,8 +115,8 @@ class DoubanGroupsAdapter(SourceBase):
             login_log.record("douban_groups", "out", by="adapter", path="rexxar_search",
                              code=data.get("code"), msg=data.get("msg"))
             diag.note("douban_groups.auth_expired", url=_SEARCH, body=(
-                "AUTH_EXPIRED: the 9222 Chrome's douban session is logged out (rexxar need_login). Needs a "
-                "VNC re-login on the host machine (the 9222 cn-forums Chrome, douban.com). NOT authoritative-empty."))
+                "logged out of douban (it answered need_login): a person has to log in to douban.com in the Chrome on port "
+                "9222 of the computer OmniSeek runs on"))
             return []
 
         docs: list[Document] = []
@@ -203,7 +203,7 @@ class DoubanGroupsAdapter(SourceBase):
             docs = self.search("上海租房", limit=3)
             if docs:
                 return True, f"OK ({len(docs)} results, rexxar via CDP)"
-            return False, "douban rexxar returned 0: session logged out? needs a VNC re-login on 9222"
+            return False, "douban rexxar returned 0: session logged out? log in to douban.com in the Chrome on port 9222"
         except Exception as exc:  # noqa: BLE001
             return False, f"{type(exc).__name__}: {str(exc)[:80]}"
 

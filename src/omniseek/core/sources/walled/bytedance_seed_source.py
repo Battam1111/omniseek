@@ -43,11 +43,9 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
 
-import httpx
-
 import anyio
 
-from omniseek.core import _probe, cache, diag, fetcher, paging
+from omniseek.core import _probe, cache, diag, fetcher, http, paging
 from omniseek.core.sources._base import SourceBase
 from omniseek.core.normalize import Document, jsonsafe
 
@@ -104,6 +102,7 @@ def _places_in(query: str, meta: dict) -> tuple[list[str], list[str], str]:
 class BytedanceSeedAdapter(SourceBase):
     name = "bytedance_seed"
     needs_credentials = False
+    stability = "scrape"   # the site's own open JSON, no login, no browser, although this file is in walled/
     description = (
         "字节跳动 Top Seed 校招 + 实习：大模型 / 前沿技术 PhD 人才招聘 "
         "(httpx 直连 jobs.bytedance.com JSON API, 无需 CDP/auth/sign)"
@@ -118,8 +117,8 @@ class BytedanceSeedAdapter(SourceBase):
             return cached
 
         try:
-            resp = httpx.get(
-                f"{API_BASE}/config/job/filters/3",
+            resp = http.direct(
+                "GET", f"{API_BASE}/config/job/filters/3",
                 headers=HEADERS,
                 timeout=TIMEOUT,
             )
@@ -188,8 +187,8 @@ class BytedanceSeedAdapter(SourceBase):
             "storefront_id_list": [],
         }
         try:
-            resp = httpx.post(
-                f"{API_BASE}/search/job/posts",
+            resp = http.direct(
+                "POST", f"{API_BASE}/search/job/posts",
                 params=common,  # API requires SAME filters in both URL params and body
                 headers=HEADERS,
                 content=json.dumps(body),
@@ -273,7 +272,7 @@ class BytedanceSeedAdapter(SourceBase):
     async def afetch_url(self, url: str) -> Optional[Document]:
         if "jobs.bytedance.com" not in (urlparse(url).hostname or "").lower():
             return None
-        # the posting API is read with the sync httpx client this source shares with its search: a worker thread
+        # the posting API is read with the sync entry this source shares with its search: a worker thread
         return await anyio.to_thread.run_sync(self._read_url, url, limiter=fetcher._LEGACY_LIMITER)
 
     def _read_url(self, url: str) -> Optional[Document]:
@@ -290,8 +289,8 @@ class BytedanceSeedAdapter(SourceBase):
         if not post_id or not post_id.isdigit():
             return None
         try:
-            resp = httpx.get(
-                f"{API_BASE}/job/posts/{post_id}",
+            resp = http.direct(
+                "GET", f"{API_BASE}/job/posts/{post_id}",
                 headers=HEADERS,
                 timeout=TIMEOUT,
             )

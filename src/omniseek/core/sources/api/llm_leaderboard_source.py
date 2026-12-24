@@ -63,7 +63,6 @@ import anyio
 
 from omniseek.core import _probe, auth, cache, diag, http, portal, upstreams
 from omniseek.core.normalize import Document, to_utc
-from omniseek import where
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -74,7 +73,7 @@ CACHE_TTL = 21600  # 6h: scores move slowly; the free tier is rate-limited
 
 auth.register_template(
     "artificial_analysis",
-    {"api_key": "aa_...", "_help": "free key from https://artificialanalysis.ai/api"},
+    {"api_key": "aa_...", "_help": "Scores and prices of AI models. Free: https://artificialanalysis.ai/data-api"},
 )
 
 # The Free shape's ``evaluations`` (FreeEvaluations in the OpenAPI spec), minus the Coding and
@@ -137,6 +136,7 @@ def _quota_back_at() -> str:
 class LLMLeaderboardAdapter(SourceBase):
     name = "llm_leaderboard"
     needs_credentials = True
+    key_file = "artificial_analysis"
     kind = "lookup"
     domains = ["eval", "models"]
     explicit_only = "Artificial Analysis API (free key, rate-limited); named lookup + watchtower"
@@ -166,12 +166,12 @@ class LLMLeaderboardAdapter(SourceBase):
             if cached is not None:
                 return cached
         if cache.cache_only():
+            cache.not_kept(API)
             return []
         creds = auth.load("artificial_analysis") or {}
         api_key = creds.get("api_key")
         if not api_key:
-            raise ModelsUnavailable(
-                f"API key not configured ({where.show(where.credentials())}/artificial_analysis.json)")
+            raise ModelsUnavailable(auth.no_key("artificial_analysis"))
         raw: list = []
         page = 1
         while True:  # the Free endpoint is paginated: walk every page the API says there is
@@ -240,7 +240,7 @@ class LLMLeaderboardAdapter(SourceBase):
 
     async def ahealth_check(self) -> tuple[Optional[bool], str]:
         if not auth.is_configured("artificial_analysis"):
-            return False, f"API key not configured ({where.show(where.credentials())}/artificial_analysis.json)"
+            return False, auth.no_key("artificial_analysis")
         # Always asks the API (fresh): a check answered from the cache verifies nothing, and the cache
         # is warm at every health round (module docstring, 2026-11-07).
         try:
@@ -261,7 +261,7 @@ class LLMLeaderboardAdapter(SourceBase):
         ii = ev.get("artificial_analysis_intelligence_index")
         bits = []
         if ii is not None:
-            bits.append(f"AA智能 {ii:.0f}" if isinstance(ii, (int, float)) else f"AA智能 {ii}")
+            bits.append(f"AA Intelligence Index {ii:.0f}" if isinstance(ii, (int, float)) else f"AA Intelligence Index {ii}")
         if m.get("price_out") is not None:
             bits.append(f"${m['price_out']}/1M out")
         if m.get("tps") is not None:

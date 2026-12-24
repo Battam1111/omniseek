@@ -76,7 +76,7 @@ import anyio
 from tenacity import AsyncRetrying, RetryCallState, retry_if_result, stop_after_attempt
 
 from omniseek.core import _probe, cache, diag, fetcher, http, portal, upstreams
-from omniseek.core._guard import GateBusy, answered, bounded_async_slot
+from omniseek.core._guard import GateBusy, answered, bounded_async_slot, in_broad_sweep
 from omniseek.core.fetcher import register_adapter
 from omniseek.core.normalize import Document, mk_signal
 from omniseek.core.sources._base import SourceBase
@@ -865,7 +865,7 @@ def _note_sitewide_arctic_failed(ids: list[str]) -> None:
                    "post URLs: " + " ".join(f"https://www.reddit.com/comments/{i}/" for i in ids))
 
 
-def _cache_only_skip(where: str) -> bool:
+def _cache_only_skip() -> bool:
     """True on a cache-only collect (omniseek_search staleness=cache_only) that missed the cache: reddit
     then has nothing to read and must do no live work. Running the whole live path on such a miss
     would make the reddit-wide branch report a misleading ``reddit.sitewide_empty`` ("found nothing")
@@ -876,8 +876,7 @@ def _cache_only_skip(where: str) -> bool:
     their cache miss; it writes nothing and records nothing."""
     if not cache.cache_only():
         return False
-    diag.note("reddit.cache_only",
-              body=f"cache-only collect: no cached reddit {where} for this query, no live request made")
+    cache.not_kept()
     return True
 
 
@@ -1216,10 +1215,13 @@ async def _aarctic_get(path: str, params: dict, *, retries: int = 1, timeout: in
     sheds load (probed 2026-07-11); on 11-18 the routed fan-out opened the breaker first and the 20 post
     ids the web search had found were never read.
     """
-    if _arctic_guard.is_open() and not through_open:
-        return None  # breaker open: skip the throttled mirror entirely (instant, silent, no retry)
     if cache.cache_only():
         return None  # no egress, so no retry sleep and nothing for the breaker (see _cache_only_skip)
+    if _arctic_guard.is_open() and not through_open:
+        # breaker open: skip the throttled mirror entirely (instant, no retry), and say that it was not asked
+        _probe.note_held(f"reddit's archive (Arctic Shift) failed several times in a row and is left alone for a "
+                         f"while; it is asked again in {_arctic_open_s():.0f} s")
+        return None
 
     async def _attempt() -> tuple:
         # Hold the global in-flight cap ONLY around the egress (not the backoff sleep between tries), so a
@@ -1359,8 +1361,8 @@ class RedditAdapter(SourceBase):
         "(r/askSingapore·singapore·singaporefi, r/HongKong, r/AskCanada·canada·PersonalFinanceCanada, "
         "r/toronto·vancouver·montreal·Edmonton·ottawa·Calgary·waterloo). 本地生活问题请在查询里带上地名 "
         "(如 'Universal Studios Singapore tickets', 'Montreal apartment rent'). "
-        "没有话题组对得上时找与查询词同名的子版 (如 'pour over coffee'→r/Coffee); 什么子版都对不上或都没取到时改搜 "
-        "reddit 全站 (共用网页搜索 site:reddit.com, 再经 Arctic 按帖子编号取正文), 结果带 'sitewide' tag + "
+        "没有话题组对得上时找与查询词同名的子版 (如 'pour over coffee'→r/Coffee); 点名搜 reddit (sources=['reddit']) 时, 什么子版都对不上或都没取到就改搜 "
+        "reddit 全站 (大搜不做这一步, 它花每月限量的网页搜索额度; 共用网页搜索 site:reddit.com, 再经 Arctic 按帖子编号取正文), 结果带 'sitewide' tag + "
         "metadata.search_scope='sitewide'; 网页搜索冷却时照实报没发出去与何时再开. "
         "Arctic 搜不动的大子版 (如 r/singapore) 记名 24 小时, 改走浏览器按子版搜索, 结果带 'cdp-fallback' tag. "
         "查询语义=标题全词 AND、无 OR (按帖子标题匹配): 1-3 个词且含一个生僻词最准 (如 'COMPASS rejected'); "
@@ -1444,7 +1446,16 @@ class RedditAdapter(SourceBase):
         cached = await anyio.to_thread.run_sync(cache.get_docs, key, limiter=portal.IO_LANE)
         if cached is not None:
             return cached
-        if _cache_only_skip("reddit-wide search"):
+        if _cache_only_skip():
+            return []
+        # Only for a caller who named reddit. The relay half refuses reddit.com, so each of these spends one
+        # of Brave's roughly 1,000 free queries a month; sent from every broad sweep that routed to no
+        # subreddit, they used up December's by the 16th (238 of the refused queries in the log were these,
+        # about 15 were all other sites together), and the venues that have no other way in went dark.
+        if in_broad_sweep():
+            diag.note("reddit.sitewide_not_named",
+                      body="a broad sweep does not search all of reddit (it spends a paid monthly quota); "
+                           "name sources=['reddit'] to have it searched")
             return []
         sent = f"site:{_SITEWIDE_SITE} {q}"
         try:
@@ -1516,7 +1527,7 @@ class RedditAdapter(SourceBase):
         topic = _topic_terms(q, subreddits)
 
         async def _aget() -> Optional[list[Document]]:
-            if _cache_only_skip("search"):
+            if _cache_only_skip():
                 return None  # a failure: not cached
 
             per_sub = min(max(limit, 1), 100)
@@ -1592,7 +1603,8 @@ class RedditAdapter(SourceBase):
             cdp_failed = False
             topup: list[dict] = []
             if not merged and q:
-                found = await anyio.to_thread.run_sync(_cdp_search, q, limit, subreddits, limiter=portal.IO_LANE)
+                with diag.second_try():
+                    found = await anyio.to_thread.run_sync(_cdp_search, q, limit, subreddits, limiter=portal.IO_LANE)
                 cdp_failed = found.failure is not None
                 cdp_items = _on_topic(found.items, topic)
                 if cdp_items:
@@ -1622,7 +1634,8 @@ class RedditAdapter(SourceBase):
         routed = ", ".join("r/" + s for s in subreddits)
         diag.note("reddit.routed_empty_sitewide",
                   body=f"the routed subreddits ({routed}) returned nothing; searched all of reddit instead")
-        docs = await self._asearch_sitewide(q, limit)
+        with diag.second_try():
+            docs = await self._asearch_sitewide(q, limit)
         for doc in docs:
             doc.metadata["sitewide_reason"] = f"routed subreddits returned nothing: {routed}"
             doc.metadata["routed_subreddits"] = list(subreddits)
@@ -1658,7 +1671,7 @@ class RedditAdapter(SourceBase):
             # comment width. No reddit-wide search here: nothing resolved means nothing returned.
             subreddits = _routed_subreddits(q)[:_COMMENT_MAX_SUBS]
             if not subreddits:
-                if _cache_only_skip("comment search"):
+                if _cache_only_skip():
                     return []
                 diag.note("reddit.discovery_empty",
                           body=("no topic group, finance signal or same-name subreddit matched this "
@@ -1672,7 +1685,7 @@ class RedditAdapter(SourceBase):
         cached = cache.get_docs(key)
         if cached is not None:
             return cached
-        if _cache_only_skip("comment search"):
+        if _cache_only_skip():
             return []
 
         seen_ids: set[str] = set()

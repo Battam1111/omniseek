@@ -76,6 +76,15 @@ _ME_JS = r"""async () => {
 }"""
 
 
+BOT_CHECK = ("zhihu refused this browser (its 安全验证 bot check): ask again in a few minutes; if it stays, a person has "
+             "to pass it on zhihu.com in the Chrome on port 9222 of the computer OmniSeek runs on")
+
+
+def bot_check(page_url: str, html: str) -> bool:
+    """zhihu's own two refusals: its slider page, or the bare JSON it answers instead of a page (code 40362)."""
+    return "/account/unhuman" in page_url or "暂时限制本次访问" in (html or "")
+
+
 def _me_answer(page) -> dict:
     try:
         return page.evaluate(_ME_JS) or {}
@@ -221,21 +230,20 @@ class ZhihuAdapter(SourceBase):
             except Exception:
                 # No result title: genuine-empty OR logged-out (the same silent-false-empty class the
                 # base sources self-heal). zhihu login is QR/SMS, so it CANNOT autofill-relogin like
-                # yipinsanfendi; the best reactive move is to FAIL LOUD (a typed diagnostic) so a []
-                # is never mis-read as 'nothing there', then propagate. Failure-path-only:
+                # yipinsanfendi; the best reactive move is to FAIL LOUD, so a [] is never mis-read as
+                # 'nothing there': cdp_call notes the error raised here with its words. Failure-path-only:
                 # the success path below is byte-identical, so this cannot break a working search.
                 pu = page.url or ""
                 wall = bool(page.query_selector(".SignFlow, .Modal .SignContainer, .signFlow"))
                 if "/signin" in pu or "/login" in pu or wall:
                     from urllib.parse import urlsplit
-                    from omniseek.core import diag, login_log
+                    from omniseek.core import login_log
                     login_log.record("zhihu", "out", by="adapter", path="search",
                                      landed_on=urlsplit(pu).path, sign_flow_on_page=wall)
-                    diag.note("zhihu.auth_expired", url=url, body=(
-                        "AUTH_EXPIRED: zhihu shared-Chrome session logged out (login wall on search). "
-                        "zhihu login is QR/SMS so it cannot autofill-relogin; needs a VNC re-login on "
-                        "the host machine (the 9222 Chrome). The session-warmer also Barks this. NOT "
-                        "authoritative-empty."))
+                    raise RuntimeError("zhihu shows its login page, not results: a person has to log in to zhihu.com (QR "
+                                       "or SMS) in the Chrome on port 9222 of the computer OmniSeek runs on") from None
+                if bot_check(pu, page.content()):
+                    raise RuntimeError(BOT_CHECK) from None
                 raise
             page.evaluate("window.scrollBy(0, 1500)")
             page.wait_for_timeout(1500)

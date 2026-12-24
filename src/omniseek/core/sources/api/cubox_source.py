@@ -75,6 +75,9 @@ _ERR_TEXT = {
 }
 _budget_lock = threading.Lock()
 
+auth.register_template(CRED_NAME, {
+    "token": "", "_help": "What you saved in Cubox. The API key of your account: https://help.cubox.pro/save/89d3"})
+
 
 def _budget_path() -> Path:
     env = os.environ.get(ENV_BUDGET, "").strip()
@@ -196,13 +199,14 @@ def _now() -> _dt.datetime:
 class CuboxAdapter(BaseAPIAdapter):
     name = "cubox"
     description = (
-        "Cubox: the owner's saved cards, list only (id, url, title, saved time, folder, tags), "
-        "newest first over the last 7 days; no article body. Personal feed for a digest shadow run."
+        "Cubox: the cards saved in your own Cubox account, list only (id, url, title, saved time, folder, "
+        "tags), newest first over the last 7 days; no article body."
     )
     needs_credentials = True
+    key_file = CRED_NAME
     explicit_only = (
-        "personal Cubox card list on a daily call quota shared with the digest puller: "
-        "named drill or its sensor only, never the broad sweep"
+        "your own Cubox cards, on the account's small daily call quota: "
+        "named or watched by its sensor only, never the broad sweep"
     )
     kind = "stream"
     domains = ["bookmarks"]
@@ -226,8 +230,7 @@ class CuboxAdapter(BaseAPIAdapter):
     def _raw_fetch(self, query: str, limit: int) -> list:
         token = _token()
         if not token:
-            _note(f"cubox: no credential; put {{\"token\": \"<API key>\"}} in {where.show(where.credentials())}/cubox.json "
-                  "(nothing was sent)")
+            _note("cubox: " + auth.no_key(CRED_NAME))
             return []
         with _budget_lock:
             budget = load_budget()
@@ -294,8 +297,8 @@ class CuboxAdapter(BaseAPIAdapter):
 
     async def ahealth_check(self) -> tuple[Optional[bool], str]:
         if not _token():
-            return False, f"no credential: {where.show(where.credentials())}/cubox.json is missing or has no token"
-        return None, "not probed: the daily call quota is shared with the digest puller"
+            return False, auth.no_key(CRED_NAME)
+        return None, "not probed: every call counts against the account's daily quota"
 
     def _to_document(self, card: dict) -> Optional[Document]:
         cid = str(card.get("id") or "")

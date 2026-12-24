@@ -48,7 +48,8 @@ _SITE_SECTIONS = frozenset({
     "collections", "posts", "settings", "login", "join", "pricing", "enterprise", "tasks", "chat", "new",
     "notifications", "search", "inference-endpoints",
 })
-_NO_PUBLIC_REPO = "HF 上没有这个公开仓库（私有、已删或不存在；HF 对没登录的请求一律回 401）"
+_NO_PUBLIC_REPO = ("Hugging Face has no such public repository: private, deleted or never there (it answers 401 for all "
+                   "three when nobody is logged in)")
 
 
 class HuggingFaceHubAdapter(BaseAPIAdapter):
@@ -155,7 +156,8 @@ class HuggingFaceHubAdapter(BaseAPIAdapter):
                 # this URL, so a generic read that then gets the page carries owner_adapter_missed.
                 recs = [r for r in seen if isinstance(r, dict)]
                 diag.note("huggingface_hub.fetch_url", url=url, body=(
-                    f"HF API 没读到 {kind}/{slug} 的元数据（{diag.failure_reason(recs, fallback='没有记下原因')}）"))
+                    f"Hugging Face's API did not give {kind}/{slug}: "
+                    f"{diag.failure_reason(recs, fallback='no reason recorded')}"))
             return None
         doc = self._item_to_document(item, kind)
         prefix = "" if kind == "models" else f"{kind}/"
@@ -163,7 +165,8 @@ class HuggingFaceHubAdapter(BaseAPIAdapter):
         if card and card.strip():
             doc.content = card
         else:
-            doc.content = "没有模型卡（README.md 取不到），下面只有元数据。" + (f"\n{doc.content}" if doc.content else "")
+            doc.content = ("No model card (README.md could not be read); only the metadata follows."
+                           + (f"\n{doc.content}" if doc.content else ""))
         return doc
 
     # ------------------------------------------------------------- health_check

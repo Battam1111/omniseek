@@ -228,6 +228,7 @@ class TerminalBenchAdapter(SourceBase):
             if cached is not None:
                 return cached
         if cache.cache_only():
+            cache.not_kept(API)
             return {"leaderboard": {}, "rows": []}
         rows: list = []
         meta: dict = {}

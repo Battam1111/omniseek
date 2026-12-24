@@ -164,6 +164,15 @@ def _read_relay_base() -> Optional[str]:
         return None
     for row in rows:
         if row.get(st.NAME) == _RELAY_ROW:
+            # Held on purpose (有意停用): the relay is stopped, so the relay half is off. From 2026-12-15
+            # 11:53 (relay paused) every try waited about 30 s at relay's door for a 502 before the
+            # breaker cooled it, and tried again after each cooldown.
+            try:
+                if st.held(row):
+                    return None
+            except ValueError as exc:  # TableError: a malformed cell, read as held rather than guessed
+                logger.warning("relay web search: %s; relay half off", exc)
+                return None
             m = _RELAY_HEALTHZ_RE.search(row.get(st.ALIVE) or "")
             return m.group(0)[:-len("/healthz")] if m else None
     return None
@@ -355,8 +364,8 @@ def _relay_part(keyed: bool, relay_error: Optional[str]) -> str:
 
 
 class _BraveUnavailable(Exception):
-    """Brave key broken (401/403) or rate-limited (429): back off (then the fallback, if its
-    declaration allows one)."""
+    """Brave key broken (401/403), its monthly credit used up (402) or rate-limited (429): back off (then
+    the fallback, if its declaration allows one)."""
 
     def __init__(self, msg: str, cooldown: float) -> None:
         super().__init__(msg)
@@ -390,7 +399,7 @@ def _ddg_refused(off: str) -> "WebSearchUnavailable":
 
 def _brave_key():
     try:
-        return (json.loads(_BRAVE_CRED.read_text(encoding="utf-8")) or {}).get("api_key") or None
+        return (json.loads(_BRAVE_CRED.read_bytes()) or {}).get("api_key") or None
     except Exception:  # noqa: BLE001
         return None
 
@@ -557,6 +566,8 @@ async def _abrave(query: str, n: int, key: str) -> list[dict]:
     upstreams.observe_response("brave_search", r, defer_on_429=False)  # upstreams.SELF_BACKOFF
     if r.status_code in (401, 403):
         raise _BraveUnavailable(f"brave key rejected ({r.status_code})", 3600)
+    if r.status_code == 402:  # opens again with the next billing month; asking sooner only gets another 402
+        raise _BraveUnavailable("brave's monthly credit is used up (402)", 3600)
     if r.status_code == 429:
         ra = upstreams.parse_retry_after(r.headers)
         raise _BraveUnavailable("brave rate-limited (429)", 60 if ra is None else ra)
@@ -698,6 +709,7 @@ async def asearch_web(query: str, n: int = 8) -> list[dict]:
     → returns general web junk; Baidu blocks the bot; Sogou's xhs index is sparse. Brave
     honors ``site:``; the relay's search takes the site as an allowed domain.)"""
     global _brave_cooldown_until, _last_served
+    _guard.refuse_cache_only()   # before the ledger: a refusal further in would read as a backend's failure
     relay = _relay_creds()
     relay_error = None
     refused = any(d.split("/")[0].lower().removeprefix("www.") in _RELAY_REFUSED_SITES

@@ -93,8 +93,8 @@ class BaseCDPAdapter(SourceBase):
         explicit_only            — default a CDP reason string; override to taste. CDP is
                                    ALWAYS explicit-only (precious shared session); leaving
                                    this falsy would wrongly enter it into the broad fan-out.
-        cdp_url: str             — which Chrome (default 9222 shared 大号; "http://127.0.0.1:9223"
-                                   for an isolated 小号). Passed to cdp_call + cdp_health.
+        cdp_url: str             — which Chrome (default 9222, shared; "http://127.0.0.1:9223"
+                                   for a site that has its own). Passed to cdp_call + cdp_health.
         human_fast: bool         — wrap ``_flow`` in ``_human.fast`` (shrunk, ban-cleared
                                    delays) when True. Default False = the 'safe' profile,
                                    byte-identical to every current CDP source.
@@ -239,6 +239,10 @@ class BaseCDPAdapter(SourceBase):
         except Exception:  # noqa: BLE001 — any relogin failure routes to fail-loud
             return False
 
+    def _port(self) -> int:
+        from urllib.parse import urlsplit
+        return urlsplit(self.cdp_url).port or 9222
+
     def _auth_heal(self, search_url: str) -> Any:
         """A logged-out search was detected. Try ONE autofill relogin (cooldown-guarded, serialized
         by the per-Chrome gate), then re-run the flow. Returns the FRESH raw on success, or None on
@@ -249,8 +253,8 @@ class BaseCDPAdapter(SourceBase):
         now = _t.time()
         if now - _AUTH_RELOGIN_LAST.get(self.name, 0.0) < _AUTH_RELOGIN_COOLDOWN_S:
             diag.note(f"{self.name}.auth_expired", url=search_url, body=(
-                "AUTH_EXPIRED: shared-Chrome session logged out; a relogin was attempted recently "
-                "(cooldown active). NOT authoritative-empty. Retry shortly, or VNC re-login if it persists."))
+                f"logged out of this site; logging in again by itself was tried a moment ago. Ask again in ten minutes; "
+                f"if it stays, a person has to log in in the Chrome on port {self._port()} of the computer OmniSeek runs on"))
             return None
         _AUTH_RELOGIN_LAST[self.name] = now
 
@@ -267,8 +271,8 @@ class BaseCDPAdapter(SourceBase):
             fresh = None
         if fresh is None:
             diag.note(f"{self.name}.auth_expired", url=search_url, body=(
-                "AUTH_EXPIRED: shared-Chrome session logged out and autofill-relogin FAILED. Needs a "
-                "VNC re-login on the host machine (the 9222 Chrome). NOT authoritative-empty."))
+                f"logged out of this site, and logging in again by itself did not work: a person has to log in in the "
+                f"Chrome on port {self._port()} of the computer OmniSeek runs on"))
             self._alert_auth_fail()
             return None
         logger.info("%s: auth self-healed via autofill relogin", self.name)
@@ -293,15 +297,15 @@ class BaseCDPAdapter(SourceBase):
             if now - _AUTH_BARK_LAST.get(self.name, 0.0) < _AUTH_ALERT_COOLDOWN_S:
                 return
             _AUTH_BARK_LAST[self.name] = now
-        name = self.name
+        name, site = self.name, login_log.label_of(self.name)
 
         def _send() -> None:
             try:
                 from omniseek.core.infra_jobs import _alert
-                _alert(f"{name} 登录态失效",
-                      f"{name} 的共享 Chrome (9222) 会话登出，且 autofill 自动重登失败，需 VNC 进主机"
-                      f"手动登录该站点。", group="OmniSeek-Health",
-                      questions=[f"请 VNC 进主机，在共享 Chrome (9222) 里手动登录 {name}"])
+                _alert(f"{site}要重新登录",
+                      f"{site}的登录过期了，浏览器自己重登也没成。登回来之前搜不到它的内容，这次过期只提醒这一遍。",
+                      group="OmniSeek-Health",
+                      questions=[f"请用远程桌面（VNC）连上跑眼的那台电脑，在那边的浏览器里登录一次{site}"])
             except Exception:  # noqa: BLE001 — the alert is best-effort; the typed diagnostic already fails loud
                 pass
 
@@ -353,8 +357,8 @@ class BaseCDPAdapter(SourceBase):
             blocked, why = is_blocked(html if isinstance(html, str) else "")
             if blocked:
                 diag.note(f"{self.name}.blocked", url=url, body=(
-                    f"[] is a BLOCK, not 'no results': anti-bot / flood-control detected ({why}). "
-                    f"NOT authoritative-empty — the paced/serialized retry self-heals; never read [] as 'nothing there'."))
+                    f"the site showed a bot check or a request limit ({why}), not results. Ask again in a minute; if it "
+                    f"stays, a person has to pass it in the Chrome on port {self._port()} of the computer OmniSeek runs on"))
 
         # Empty → short cooldown, not the full TTL (see EMPTY_TTL): a transient walled miss/block
         # must not blind this query for cache_ttl (and EMPTY_TTL spares the session a retry-storm).
@@ -429,7 +433,8 @@ class BaseCDPAdapter(SourceBase):
             login_log.record(self.name, "out" if out else "in", by="watchdog", path="health_check",
                              landed_on=urlsplit(page_url).path)
         if out:
-            return False, f"CDP Chrome not logged into {self.name}: the operator needs to VNC + log in"
+            return False, (f"nobody is logged in to {self.name} in the browser at {self.cdp_url}: "
+                           "a person has to log in there")
         return True, f"OK (CDP + {self.name} session)"
 
     def _health_url(self) -> str:
