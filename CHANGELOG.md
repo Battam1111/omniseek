@@ -35,6 +35,12 @@ Windows, macOS and Linux, and what went wrong there is what changed here.
 - **An empty answer means that the sources looked and found nothing.** A missing key, a refused key, a
   page that asks for a login, a robot check, a used-up free budget (and when it comes back) and a site
   that is down are told apart, and each source that could not answer is named with its reason.
+- **The first ten results are more often about what you asked.** How new and how popular a page is now
+  raises its relevance, where it used to be added to it: a fresh post about something else no longer stands
+  above an older one that answers. A question in Chinese is matched as a whole, so a page needs its parts
+  close together. Finding by meaning brings only what is clearly alike. On 60 recorded questions, every
+  result graded, 79% of the first ten were on the topic, up from 68%; for questions in Chinese, 76%, up
+  from 60%.
 - **Collecting an answer sends nothing.** You can ask with a short wait and ask again a little later for
   the rest (`staleness="cache_only"`). For some sources the second call used to send requests of its
   own. Now it only reads what the first one brought in, and `_meta.not_kept` names the sources that have

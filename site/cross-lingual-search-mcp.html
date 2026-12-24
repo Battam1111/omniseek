@@ -29,19 +29,21 @@
   <h2>Try it</h2>
   <div class="box">
     <div class="lbl">ASK YOUR AGENT</div>
-    <div class="ask">What do developers in Chinese communities say about using Rust for backend services? Cite the threads.</div>
+    <div class="ask">How far does a Tesla Model Y really go in winter, according to its owners in China? Cite the videos and threads.</div>
   </div>
   <div class="box behind">
     <div class="lbl">Behind the scenes</div>
-    <pre><code>omniseek_search(query=&quot;Rust 后端 实际体验&quot;,
-               sources=[&quot;bilibili&quot;, &quot;zhihu_search&quot;])</code></pre>
+    <pre><code>omniseek_search(query=&quot;特斯拉 Model Y 冬季 续航 真实&quot;)</code></pre>
   </div>
   <div class="box">
     <div class="lbl">WHAT CAME BACK</div>
     <ul class="out">
-      <li><span class="src">zhihu_search</span><a href="https://zhuanlan.zhihu.com/p/2051568704522019162">用 Rust 写 Web 后端：仅是为了快？</a></li><li><span class="src">zhihu_search</span><a href="https://www.zhihu.com/question/391787920">Rust开发Web后端效率如何？</a></li><li><span class="src">zhihu_search</span><a href="https://www.zhihu.com/question/638114508">RUST的WEB开发真的能用于生产吗？</a></li>
+      <li><span class="src">bilibili</span><a href="https://www.bilibili.com/video/BV1wvUHzzEyo">特斯拉ModelYL冬季续航真实感受！沈阳-长春300km零下10度续航表现！</a> (300 km from Shenyang to Changchun at minus 10 °C)</li>
+      <li><span class="src">bilibili</span><a href="https://www.bilibili.com/video/BV17hFkzAEZR">东北开电车是坑？特斯拉Model Y冬季续航仅200km，车主说大实话！</a> (an owner in the northeast: only 200 km in winter)</li>
+      <li><span class="src">youtube</span><a href="https://www.youtube.com/watch?v=xzThSdxe02Y">真实回答你特斯拉modely冬天到底能跑多少？</a> (how far a Model Y really goes in winter)</li>
+      <li><span class="src">tieba</span><a href="https://tieba.baidu.com/p/9780511384">都说特斯拉三电好 续航真实 然而事实上</a> (they say Tesla's range is honest; in fact ...)</li>
     </ul>
-    <p class="small">Three of the six results from a real run on 2026-10-10. Your agent reads the posts it picks and answers in English, with these links.</p>
+    <p class="small">Four of the eight results from a real run on 2026-12-25, on a computer with no account and no key. Your agent opens the ones it picks and answers in English, with these links.</p>
   </div>
   <p class="small">All of these are searched by default, with no account and no API key. Add a Brave Search key (<code>omniseek key brave</code>) and your agent can search Zhihu too, when it asks for it by name (<code>zhihu_search</code>).</p>
   <h2>Install</h2>
