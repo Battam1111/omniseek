@@ -24,10 +24,9 @@ from urllib.parse import urlparse
 
 import anyio
 import feedparser
-from markdownify import markdownify as html_to_md
 
 from omniseek.core import cache, diag, http, portal, relevance, upstreams
-from omniseek.core.normalize import Document, html_fragment_text, jsonsafe, strip_base64_images
+from omniseek.core.normalize import Document, html_fragment_text, html_to_md, jsonsafe, strip_base64_images
 from omniseek.core.sources._base import SourceBase, aparse
 
 logger = logging.getLogger(__name__)
@@ -244,7 +243,7 @@ def entry_to_document(entry, source_name: str, feed_url: str,
         body_html = entry.get("summary") or entry.get("description") or ""
 
     try:
-        body_md = strip_base64_images(html_to_md(body_html, heading_style="ATX").strip()) if body_html else ""
+        body_md = strip_base64_images(html_to_md(body_html)) if body_html else ""
     except Exception:  # noqa: BLE001 — markdownify can be picky on weird HTML
         body_md = html_fragment_text(body_html)
 

@@ -130,7 +130,7 @@ class AJOAdapter(SourceBase):
             url=p["url"],
             title=title,
             content=(f"Institution: {p['institution'] or '?'}\n{p['extra']}\n"
-                     "(列表项; 打开 URL 看完整职位描述与截止日期)"),
+                     "(from the listing; the URL has the full description and the deadline)"),
             author=p["institution"] or None,
             tags=["ajo", "academic-job"],
             metadata={"institution": p["institution"], "ajo_id": p["id"]},

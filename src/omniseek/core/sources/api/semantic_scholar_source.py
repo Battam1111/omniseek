@@ -57,11 +57,9 @@ def _parse_s2_qualifiers(query: str) -> tuple[str, dict]:
 
     return q.strip(), kwargs
 
-# Drop a template for the optional API key
-auth.register_template(
-    "semantic_scholar",
-    {"_comment": "API key is OPTIONAL. Without it the shared rate limit is used.", "api_key": ""},
-)
+auth.register_template("semantic_scholar", {
+    "api_key": "", "_help": "No more refusals at busy hours. Free, after a form: "
+                            "https://www.semanticscholar.org/product/api#api-key-form"})
 
 
 class SemanticScholarAdapter(SourceBase):

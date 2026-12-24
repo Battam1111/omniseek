@@ -254,8 +254,8 @@ def _ytdlp_video_file(url: str, tmp: str, cut_at: float):
     """Metadata probe + video-only download (<=480p) for any yt-dlp host, cut at monotonic ``cut_at``.
     Returns (path, total_seconds, title, cut) or None; cut is None for a whole download, else
     {"bytes", "total_bytes"} and path is the part that arrived."""
-    import yt_dlp
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as y:
+    from omniseek.core import ytdlp  # OmniSeek's yt-dlp entry: its SlidesLive extractor reads the moved player token
+    with ytdlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as y:
         meta = y.extract_info(url, download=False) or {}
     state = {"bytes": 0, "total_bytes": None, "cut": False}
 
@@ -269,7 +269,7 @@ def _ytdlp_video_file(url: str, tmp: str, cut_at: float):
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "noprogress": True, "progress_hooks": [hook],
             "format": "bv*[height<=480]/b[height<=480]/b", "outtmpl": os.path.join(tmp, "v.%(ext)s")}
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with ytdlp.YoutubeDL(opts) as ydl:
             ydl.extract_info(url, download=True)
     except Exception:  # noqa: BLE001  the cut surfaces as yt-dlp's own error type
         if not state["cut"]:

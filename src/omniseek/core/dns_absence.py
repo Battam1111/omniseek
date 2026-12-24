@@ -9,13 +9,13 @@ finding-eye-definitive-absence-vs-unhealthy-upstream-2026-11-07: "definitely not
 "the upstream is broken".
 
 So a read that failed at the connection or TLS step asks one public DoH resolver about the name, through
-OmniSeek's own second exit egress2 (its mixed port, read from its state file; the main proxy's fake-ip
-answer is exactly what cannot be trusted here). NXDOMAIN is a definite answer: the caller reports it and
-treats the read as settled (not a source fault, not counted toward a breaker). Any other outcome (the
-name exists, the lookup failed, no egress2) returns None and the caller reports its original error.
-A successful read never comes here. A lookup that could not be made (no egress2 state, the DoH request
-failed) leaves a WARNING line and, once per process, one eye alert, so the check does not go quiet
-unseen.
+the deployment's second exit own_egress (its mixed port, read from its state file; the main proxy's fake-ip
+answer is exactly what cannot be trusted there). A computer that has no such exit asks the way its other
+requests go. NXDOMAIN is a definite answer: the caller reports it and treats the read as settled (not a
+source fault, not counted toward a breaker). Any other outcome (the name exists, the lookup failed)
+returns None and the caller reports its original error. A successful read never comes here. A lookup that
+could not be made leaves a WARNING line and, where there is an own_egress, once per process one alert, so
+the check does not go quiet unseen.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from typing import Optional
 import httpx
 
 from omniseek import where
+from omniseek.core import egress_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +38,8 @@ _alerted = threading.Event()   # one alert per process for a lookup that could n
 _TIMEOUT_S = 10.0   # the read timeout of safeurl.safe_fetch, the generic read this follows
 
 
-def _egress2_proxy() -> Optional[str]:
-    path = where.egress2_state()
+def _own_egress_proxy() -> Optional[str]:
+    path = where.own_egress_state()
     try:
         port = json.loads(path.read_text(encoding="utf-8")).get("mixed") if path else None
     except (OSError, ValueError):
@@ -48,7 +49,7 @@ def _egress2_proxy() -> Optional[str]:
 
 def _trouble(host: str, why: str) -> None:
     logger.warning("dns_absence: cannot ask public DNS about %s: %s", host, why)
-    if _alerted.is_set():
+    if _alerted.is_set() or where.own_egress_state() is None:
         return
     _alerted.set()
     try:
@@ -63,12 +64,15 @@ def absent(host: str) -> Optional[str]:
     """The sentence to report when public DNS says ``host`` does not exist (NXDOMAIN); else None (it
     exists, or the lookup itself failed: then nothing is known and the original error stands)."""
     host = (host or "").strip().rstrip(".").lower()
-    proxy = _egress2_proxy()
     if not host:
         return None
-    if proxy is None:
-        _trouble(host, f"no egress2 mixed port in {where.egress2_state()}")
-        return None
+    if where.own_egress_state() is None:
+        proxy = egress_proxy.for_url(DOH_URL)
+    else:
+        proxy = _own_egress_proxy()
+        if proxy is None:
+            _trouble(host, f"no own_egress mixed port in {where.own_egress_state()}")
+            return None
     try:
         with httpx.Client(proxy=proxy, trust_env=False, timeout=_TIMEOUT_S) as client:
             resp = client.get(DOH_URL, params={"name": host, "type": "A"},
@@ -80,5 +84,5 @@ def absent(host: str) -> Optional[str]:
         return None
     if status != _NXDOMAIN:
         return None
-    return (f"这个域名在公网 DNS 上查不到：{host}（公网 DoH 回 NXDOMAIN）。网址里的站点已不存在或拼错了，"
-            f"不是网络故障；换成它现在的地址再读")
+    return (f"{host} does not exist in public DNS (NXDOMAIN): the site is gone or the address is misspelled. "
+            f"It is not a network fault; read the page at its present address")

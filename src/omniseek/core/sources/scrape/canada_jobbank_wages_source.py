@@ -153,19 +153,19 @@ def build_document(payload: dict) -> Optional[Document]:
     provinces = [r for r in rows if r["level"] == "province"]
     regions = [r for r in rows if r["level"] == "region"]
 
-    lines = [f"{occ_title}: 加拿大现行时薪 (Job Bank / EI 就业保险工资调查)"]
-    lines.append(f"全国 (Canada): 低 {_fmt(national['low'])} · 中位 {_fmt(national['median'])} "
-                 f"· 高 {_fmt(national['high'])} (每小时)")
+    lines = [f"{occ_title}: hourly wages in Canada (Job Bank, from the EI wage survey)"]
+    lines.append(f"Canada: low {_fmt(national['low'])} · median {_fmt(national['median'])} "
+                 f"· high {_fmt(national['high'])} (an hour)")
     if ref:
-        lines.append(f"参考期: {ref}")
+        lines.append(f"Reference period: {ref}")
     if noc21:
         lines.append(f"NOC 2021: {noc21}" + (f" (NOC 2011: {noc11})" if noc11 else ""))
     prov_named = [r for r in provinces if r.get("median") is not None]
     if prov_named:
-        lines.append("\n各省/地区中位时薪:")
+        lines.append("\nBy province and territory:")
         for r in prov_named:
-            lines.append(f"  - {r['area']}: 低 {_fmt(r['low'])} / 中 {_fmt(r['median'])} "
-                         f"/ 高 {_fmt(r['high'])}")
+            lines.append(f"  - {r['area']}: low {_fmt(r['low'])} / median {_fmt(r['median'])} "
+                         f"/ high {_fmt(r['high'])}")
     content = "\n".join(lines).strip()
 
     med = national["median"]
@@ -176,7 +176,7 @@ def build_document(payload: dict) -> Optional[Document]:
         source="canada_jobbank_wages",
         source_id=str(cid),
         url=url,
-        title=f"Job Bank 加拿大时薪: {occ_title}" + (f"（NOC {noc21}）" if noc21 else ""),
+        title=f"Job Bank wages in Canada: {occ_title}" + (f" (NOC {noc21})" if noc21 else ""),
         content=content,
         author="Government of Canada (Job Bank)",
         signals=sig,

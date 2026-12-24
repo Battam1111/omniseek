@@ -21,6 +21,7 @@ import logging
 import os
 import pkgutil
 import sys
+import threading
 from typing import Optional, Union
 
 import anyio
@@ -30,7 +31,7 @@ from mcp.types import ToolAnnotations
 from omniseek.core import _optdep
 from omniseek.core import sources as _sources_pkg
 from omniseek.core.normalize import LenientBool, LenientInt
-from omniseek import where
+from omniseek import toolset, where
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +63,11 @@ _apply_log_level_env()
 # __NEXT_DATA__ instead of the dead /salaries.md endpoint — see levels_fyi_source.py.)
 _SKIP_SOURCES: set[str] = {"twitter_x_source"}
 
+# The source modules that failed to import in this process: {leaf name: why}. omniseek_sources names them on its
+# orient call (and ``doctor`` reads them there): a source that is simply missing from the catalogue looks
+# like a topic nobody covers.
+_FAILED_SOURCES: dict[str, str] = {}
+
 
 def _safe_import_sources() -> list[str]:
     """Auto-discover + import every ``*_source.py`` adapter under
@@ -84,7 +90,9 @@ def _safe_import_sources() -> list[str]:
         try:
             importlib.import_module(modname)
             loaded.append(leaf)
+            _FAILED_SOURCES.pop(leaf, None)
         except Exception as exc:  # noqa: BLE001
+            _FAILED_SOURCES[leaf] = f"{type(exc).__name__}: {exc}"[:200]
             log.warning("Failed to load %s: %s", modname, exc)
     return sorted(loaded)
 
@@ -102,7 +110,7 @@ _upstreams.declarations()
 
 loaded_modules = _safe_import_sources()
 
-from omniseek.core import body_cap, fetcher, portal  # noqa: E402 (must follow the side-effect imports above)
+from omniseek.core import body_cap, fetcher, http, portal  # noqa: E402 (must follow the side-effect imports above)
 
 # -----------------------------------------------------------------------------
 # MCP server
@@ -352,6 +360,10 @@ def _eye_sources_view(domain: str, query: str, verbose: bool, region: str, field
         result["available_domains"] = vocab["domains"]
         result["available_regions"] = vocab["regions"]
         result["capabilities"] = _OMNISEEK_VERBS
+        if _TOOLSET_NOTE:
+            result["toolset_note"] = _TOOLSET_NOTE
+        if _FAILED_SOURCES:
+            result["failed_to_load"] = dict(_FAILED_SOURCES)
     # A domain=/region= NEAR-MISS (a non-empty token matching nothing — e.g. 'careers' for the facet
     # 'career') was a silent dead end reading as 'OmniSeek has nothing here'. Return the vocabulary +
     # the closest tokens so the agent self-corrects in one round-trip instead of falling back to web.
@@ -446,11 +458,9 @@ async def _eye_search_drill(source, query, limit, full, debug, fresh, cache_only
     asearch on the loop, a legacy search on a worker thread under the legacy limiter); a set wait_s
     bounds it (past it: [] + a timed-out diagnostic, the fetch finishes detached), wait_s=None keeps the
     90 s single-source backstop. The CancelledError re-raise stays."""
-    if not fetcher.is_enabled_by_profile(source):
-        out = {"source": source, "query": query, "count": 0, "documents": [],
-               "_meta": {"disabled": (
-                   "this source is turned OFF by the deployment profile (sources.disable / a group "
-                   f"rule / walled not enabled). Enable it in {where.show(where.root())}/profile.json to use it.")}}
+    off = fetcher.switched_off(source)
+    if off:
+        out = {"source": source, "query": query, "count": 0, "documents": [], "_meta": {"disabled": off}}
         if note:
             out["note"] = note
         return out
@@ -621,8 +631,9 @@ async def omniseek_search(query: str, sources: Optional[list[str]] = None, limit
     Returns {query, count, documents, _meta, routing_hint?} (ranked); {source, query, count,
     documents, _meta?} (one-source drill: _meta.diagnostic when empty or errored, _meta.held when the
     eye's own gate sent nothing); {query, results: {source: [...]}, total_count, _meta} (buckets).
-    _meta names timed_out / empty / errored / held sources (held = not tried, says nothing about the
-    topic) and excluded_relevant walled sources worth naming. A bad filter returns error,
+    _meta names timed_out / empty / errored / failed / held sources (held = not tried, says nothing about
+    the topic), with cache_only not_kept ones (nothing kept yet: collect again), and excluded_relevant
+    walled sources worth naming. A bad filter returns error,
     filter_problems and available_filters and sends nothing; a bad as_of returns error. When
     _meta.web_search_backend shows cooling, wait cooling_s before retrying. When _meta.omniseek_busy is
     present ({retry_after_s, in_flight, limit, waited_s}), OmniSeek was running its most broad searches
@@ -633,6 +644,7 @@ async def omniseek_search(query: str, sources: Optional[list[str]] = None, limit
     # (omniseek_gather's omniseek_search calls come through here too).
     from omniseek import redact as _redact
     query = _redact.outward(query, "omniseek_search")
+    sources = fetcher.resolve_source_names(sources)  # s2 -> semantic_scholar, x -> x_search; the answer names the real one
     # Boundary translation (MCP surface -> engine): staleness enum -> fresh / cache_only booleans.
     _stale = (staleness or "cached_ok").strip().lower()
     fresh = _stale == "fresh"
@@ -814,7 +826,7 @@ async def omniseek_paper_recommend(ids: list[str], limit: LenientInt =20) -> dic
       limit: how many papers.
 
     Returns {seeds, n, papers: [{id, title, year, date, cited_by, first_author, doi, url}]} in S2
-    relevance order. More: omniseek docs/TOOLS.md, omniseek_paper_recommend.
+    relevance order; note says why a list is empty. More: omniseek docs/TOOLS.md, omniseek_paper_recommend.
     """
     from omniseek.core import cartographer
     return await cartographer.arecommend(ids, limit=limit)
@@ -964,7 +976,7 @@ async def omniseek_read(target: str, start_char: LenientInt = 0, max_chars: Leni
         re-call with start_char = next_start_char (= start_char + returned_chars).
       level: "full" (default) | "brief" (title, author, abstract, size) | "head" (section list with char ranges) | "section".
       section: a section title (case-insensitive prefix) or index from level="head"; implies level="section".
-      grep: a term, comma-separated terms or a list: return only the sentences that contain one, with one sentence of context.
+      grep: a term, comma-separated terms (16,384 is one) or a list: return only the sentences that contain one, with one sentence of context.
       grep_word: grep matches whole words only.
       grep_case: grep matches case.
       export_media: (documents) export the embedded images.
@@ -1091,7 +1103,7 @@ def omniseek_transcribe(url: str, language: str = "", start: str = "", duration:
     the shownotes and transcribe only that slice.
 
     Args:
-      url: the video, podcast or audio URL.
+      url: the video, podcast or audio URL, or the path of an audio or video file on OmniSeek's machine.
       language: "" auto-detects; "zh" / "en" skip detection.
       start: slice start, seconds or MM:SS / HH:MM:SS.
       duration: slice length, same forms.
@@ -1225,18 +1237,21 @@ def _fit_note(kept: list, scale: float, left: list, labels: list) -> str:
 async def omniseek_view(target: str, kind: str = "auto", sections: str = "", names: str = "",
              start: str = "", duration: str = "", n: LenientInt = 12,
              max_images: LenientInt = 8, contact_sheet: LenientBool = False,
-             render_pages: str = ""):
+             render_pages: str = "", crop: str = ""):
     """SEE with your own vision, IN-BAND: document figures, loose image URLs, or video frames.
 
-    kind="auto" sends a document path or extension to document figures, a video URL (youtube,
-    bilibili, douyin, .mp4/.webm/.mov) to frames, anything else to image URLs.
+    kind="auto" sends a document path or extension, and any call with sections, names or
+    render_pages, to document figures, a video URL (youtube, bilibili, douyin, .mp4/.webm/.mov) to
+    frames, anything else to image URLs (a lone URL that turns out to be a PDF is read as a document).
 
     Args:
       target: document path or URL, video URL, or image URLs separated by commas, spaces or newlines.
       kind: "auto" | "document" | "images" | "video".
-      sections: (document) slide or page numbers, comma-separated; "" = all.
+      sections: (document) slide or page numbers, comma-separated or a range ("3-6"); "" = all.
       names: (document) exact image names from omniseek_read's outline media[].name.
       render_pages: (PDF) whole pages to render, for vector figures and tables with no embedded image.
+      crop: (with render_pages) only this part of the page, enlarged to full size, to read small print
+        such as the numbers on a chart: "left,top,right,bottom" as fractions of the page, e.g. "0.5,0,1,0.4".
       max_images: full-resolution cap; a wider selection comes back as a contact sheet. (video) the most
         images in the reply: frames are tiled into grids of at most 9; with max_images 4 or less and n
         no more than it, one image per frame.
@@ -1260,7 +1275,9 @@ async def omniseek_view(target: str, kind: str = "auto", sections: str = "", nam
     # assembly of the reply stays here.
     k = (kind or "auto").strip().lower()
     if k == "auto":
-        if _is_document_target(target):
+        # sections, names, render_pages and crop belong to documents only, so a call that gives one names a
+        # document whatever its address looks like (arxiv.org/pdf/<id> has no extension).
+        if _is_document_target(target) or sections or names or render_pages or crop:
             k = "document"
         elif _is_video_target(target):
             k = "video"
@@ -1270,12 +1287,10 @@ async def omniseek_view(target: str, kind: str = "auto", sections: str = "", nam
     if k == "document":
         from omniseek.core import docreader
 
-        _rp = ([int(x) for x in render_pages.replace(" ", "").split(",")
-                if x.strip().isdigit()] or None) if render_pages else None
         r = await anyio.to_thread.run_sync(functools.partial(
             docreader.view_images, target, sections=sections or None, names=names or None,
-            max_images=max_images, contact_sheet=bool(contact_sheet), render_pages=_rp),
-            limiter=portal.IO_LANE)
+            max_images=max_images, contact_sheet=bool(contact_sheet), render_pages=render_pages or None,
+            crop=crop), limiter=portal.IO_LANE)
         if r.get("error") or not (r.get("images") or r.get("sheet")):
             return r  # error dict, or the honest "no images" note — nothing to show
 
@@ -1347,6 +1362,9 @@ async def omniseek_view(target: str, kind: str = "auto", sections: str = "", nam
         docreader.view_image_urls, target, max_images=max_images), limiter=portal.IO_LANE)
     if not r.get("images"):
         return r
+    if len(r["images"]) == 1 and r["images"][0].get("is_pdf"):
+        return await omniseek_view(r["images"][0]["url"], kind="document", max_images=max_images,
+                              contact_sheet=contact_sheet)
     manifest = [f"{r.get('count', 0)} of {len(r['images'])} image(s) delivered in-band (≤1456px):"]
     for i, o in enumerate(r["images"], 1):
         manifest.append(f"  [{i}] {o['url'][:72]}" + ("" if o.get("data") else f"  ⚠ {o.get('error')}"))
@@ -2208,11 +2226,11 @@ async def omniseek_sensor(action: str, query: str = "", sources: Optional[list[s
                notify_source: Optional[str] = None) -> dict:
     """Use WHEN you want to MONITOR a query over time and be told only what's NEW: standing queries with novelty detection. ONE verb; ``action`` picks what to do.
 
-      create (query; optional sources, schedule hourly | daily | weekly, notify, notify_if, notify_if_match "any" | "all", detect_absence, notify_source): register a sensor; returns it with its id (and schedule_note when the deployment needs a SERVICES.tsv row to run it).
+      create (query; optional sources, schedule hourly | daily | weekly, notify, notify_if, notify_if_match "any" | "all", detect_absence, notify_source): register a sensor; returns it with its id (and schedule_note when nothing here runs it on its schedule yet).
       update (sensor_id, notify_source): change its push source ("" = default); returns {updated, sensor}.
       list: all sensors with last-run stats.
       delete (sensor_id): returns {deleted}.
-      run (sensor_id): run it now; returns new_count and new_titles.
+      run (sensor_id): run it now; returns new: [{title, url, source}], what came since the last run.
     notify=True pushes new results of scheduled runs (notify_if narrows that to keyword matches);
     detect_absence also alerts when a tracked stable-source item disappears. An unknown action or a
     missing required argument returns {error}. More: omniseek docs/TOOLS.md, omniseek_sensor.
@@ -2238,12 +2256,16 @@ def _eye_sensor_store(a: str, action: str, query: str, sources: Optional[list[st
                       detect_absence, notify_source: Optional[str]) -> dict:
     """omniseek_sensor's store actions (create / update / list / delete): file reads and writes of the
     sensor store, run on a worker thread of the IO lane."""
-    from omniseek.core.sensor import DEFAULT_NOTIFY_SOURCE, SensorStore, table_row_hint
+    from omniseek.core.sensor import DEFAULT_NOTIFY_SOURCE, SensorStore, schedule_note
     store = SensorStore()
 
     if a == "create":
         if not query:
             return {"error": "action=create requires query"}
+        sources = fetcher.resolve_source_names(sources)
+        for name in sources or []:   # a standing query on a name nobody has would run for ever and find nothing
+            if fetcher.get_adapter(name) is None:
+                return {"error": fetcher.unknown_source_text(name)}
         try:
             from omniseek import redact as _redact
             query = _redact.outward(query, "omniseek_sensor")   # stored masked, so every run sends it masked
@@ -2257,7 +2279,7 @@ def _eye_sensor_store(a: str, action: str, query: str, sources: Optional[list[st
                 "notify_if": s.notify_if, "detect_absence": s.detect_absence,
                 "notify_source": store.notify_sources().get(s.id) or DEFAULT_NOTIFY_SOURCE,
                 "created_at": s.created_at}}
-        note = table_row_hint(s)
+        note = schedule_note(s)
         if note is not None:
             made["schedule_note"] = note
         return made
@@ -2430,6 +2452,20 @@ for _registered in mcp._tool_manager.list_tools():
     _registered.annotations = ToolAnnotations(readOnlyHint=_registered.name in _READ_ONLY_TOOLS)
 
 
+# The tools this process lists (omniseek.toolset: core | research | full, full when unset). Everything is
+# registered first and the rest taken off the list, so omniseek_gather and _OMNISEEK_VERBS keep knowing all of
+# them; the instructions and omniseek_sources' orient say how to reach the ones left out.
+_TOOLSET, _complaint = toolset.chosen()
+if _complaint:
+    log.warning("%s", _complaint)
+_HIDDEN_TOOLS = toolset.left_out(_TOOLSET, [t.name for t in mcp._tool_manager.list_tools()])
+for _name in _HIDDEN_TOOLS:
+    mcp.remove_tool(_name)
+_TOOLSET_NOTE = toolset.note(_TOOLSET, _HIDDEN_TOOLS, _GATHER_TOOLS)
+if _TOOLSET_NOTE:
+    mcp._mcp_server.instructions = f"{_OMNISEEK_INSTRUCTIONS}\n\n{_TOOLSET_NOTE}"
+
+
 # ---------------------------------------------------------------------------
 # MCP Prompts: parameterized investigation recipes (OmniSeek knows the patterns,
 # the agent decides whether/how to follow them)
@@ -2534,21 +2570,37 @@ def _warm_heavy_imports() -> None:
     (reproduced twice on a clean venv; the faulthandler stack pinned the loop thread at
     recall/embed's ``import numpy`` under ``create_module``, and this warm-up turned the
     same probe from an endless hang into a 9.5s budgeted return). Standalone the chain
-    imports in ~2s, so boot pays a moment and no call path ever races a first import."""
+    imports in ~2s, so boot pays a moment and no call path ever races a first import.
+
+    The CA bundle is read on a thread beside it (http.shared_ssl): it can take a second, and the first
+    request would otherwise read it on the event loop."""
+    threading.Thread(target=http.shared_ssl, name="eye-certificates", daemon=True).start()
     from omniseek.core import rank  # noqa: F401
+
+
+def _do_without_a_service() -> None:
+    """What the HTTP service does for its data and a server that an app starts over stdio has to do itself: let
+    this process write what it finds into the index on this computer (``eye.recall``), so that later searches
+    start from it, and clear away the cached answers whose time is up. Where a service runs (a deployment with
+    a parts table, a rehearsal of it) both stay with the service."""
+    if where.has_table() or where.not_live_reason():
+        return
+    try:
+        from omniseek.core import cache, recall
+        from omniseek.core.recall import writer
+        if recall.init():
+            writer.WRITES_ENABLED = True
+            recall.start_writer()
+        log.debug("cache: %d files whose time was up are gone", cache.clear_expired())
+    except Exception as exc:  # noqa: BLE001: a search works without either
+        log.warning("the local index or the cache was not set up for this start: %s", exc)
 
 
 _SENSE_PROBES = tuple((sense, _optdep.EXTRA_MODULES[extra], extra) for sense, extra in (
     ("pdf", "pdf"), ("hearing", "asr"), ("vector recall", "recall"), ("ocr", "ocr"), ("walled", "walled")))
 
 
-_SENSE_LABELS = {
-    "pdf": "PDF reading",
-    "hearing": "audio transcription",
-    "vector recall": "semantic recall",
-    "ocr": "OCR",
-    "walled": "logged-in browser sources",
-}
+_SENSE_LABELS = {sense: _optdep.EXTRA_GIVES[extra] for sense, _module, extra in _SENSE_PROBES}
 
 
 def _sense_status(probe=importlib.util.find_spec) -> "tuple[list[str], list[tuple[str, str]]]":
@@ -2605,8 +2657,8 @@ def _boot_summary(where: str = "", probe=importlib.util.find_spec) -> str:
         line += " Optional capabilities installed: " + ", ".join(
             _SENSE_LABELS.get(s, s) for s in online) + "."
     if missing:
-        line += " Not installed (optional): " + ", ".join(
-            f"{_SENSE_LABELS.get(s, s)} ({_optdep.install_hint(extra)})" for s, extra in missing) + "."
+        line += (" Not installed (optional): " + ", ".join(_SENSE_LABELS.get(s, s) for s, _extra in missing)
+                 + "; `omniseek doctor` prints the command for each.")
     line += " Per-module details: set OMNISEEK_LOG_LEVEL=DEBUG."
     return line
 
@@ -2626,6 +2678,8 @@ def main() -> None:
     _warm_heavy_imports()
     log.debug(_senses_report())
     log.debug("rank/recall import chain warmed")
+    # on a thread: making the database takes a moment on a computer's first start
+    threading.Thread(target=_do_without_a_service, name="stdio-housekeeping", daemon=True).start()
     log.info(_boot_summary(" (stdio)"))
 
     async def _stdio() -> None:

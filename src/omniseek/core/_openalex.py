@@ -34,7 +34,8 @@ from tenacity import (AsyncRetrying, RetryCallState, retry_if_exception, retry_i
                       stop_after_attempt)
 
 from omniseek.core import _probe, auth, backup_route, diag, http, upstreams
-from omniseek.core._guard import counts_against_upstream, current_deadline, deadline_refusal
+from omniseek.core._guard import (counts_against_upstream, current_deadline, deadline_refusal, failure_status,
+                                refuse_cache_only)
 from omniseek.core.normalize import to_utc
 
 logger = logging.getLogger(__name__)
@@ -55,8 +56,8 @@ _BREAK_FOR_S = 120.0  # seconds the circuit stays open
 # OpenAlex's usage model, CURRENT terms (read 2026-09-28; the declaration "openalex" in upstreams.json
 # carries the sources): help.openalex.org/api-reference/authentication (updated 2026-08-19) and
 # /access/example-costs/ say a free api_key gets $1.00 of usage per day and a caller WITHOUT
-# a key gets $0.10 per day ("a free key raises your daily budget 10x"), both resetting at midnight UTC,
-# counted separately. Cost per call: get-by-id free, list+filter $0.0001, search $0.001, content $0.01.
+# a key gets $0.10 per day ("a free key raises your daily budget 10x"), counted separately, both resetting at
+# midnight UTC by the documentation (the keyless one resets elsewhere, see back_at). Cost per call: get-by-id free, list+filter $0.0001, search $0.001, content $0.01.
 # A keyless call on 2026-09-28 answered x-ratelimit-limit 1000 / x-ratelimit-limit-usd 0.1, i.e. the
 # keyless bucket is ONE TENTH of the keyed one.
 #
@@ -88,7 +89,8 @@ _BREAK_FOR_S = 120.0  # seconds the circuit stays open
 # name below so every threshold, sleep, log message and error path is unchanged. extra_state carries the
 # per-lane budget-exhaustion reset (monotonic deadline): the keyed and keyless budgets are SEPARATE
 # ($1.00 and $0.10 a day); when one 429s "insufficient budget" it is marked dry until its reported reset.
-_guard = upstreams.guard("openalex", extra_state={"dry_until": {"keyed": 0.0, "anon": 0.0}}, log=logger)
+_guard = upstreams.guard("openalex", extra_state={"dry_until": {"keyed": 0.0, "anon": 0.0}, "key_refused": False},
+                         log=logger)
 _MAX_CONCURRENCY = _guard.max_inflight
 _MIN_INTERVAL_S = _guard.min_interval_s
 _state = _guard.state   # health probes + lane selection read fails / open_until / last_429 / dry_until
@@ -103,6 +105,9 @@ def _load_api_key() -> Optional[str]:
     from omniseek.core import auth  # local import: keep module import cheap + acyclic
     import os
 
+    auth.register_template("openalex", {
+        "api_key": "", "_help": "Ten times as many paper searches and citation maps a day, and the AI labs' papers in "
+                                "every broad search. Free: https://openalex.org/settings/api-key"})
     if where.not_live_reason():  # a rehearsal spends the keyless lane, never the shared key's daily budget:
         return None              # a night of empty-cache sweeps emptied it for every window (2026-12-02 03:25)
     creds = auth.load("openalex") or {}
@@ -113,6 +118,12 @@ def _load_api_key() -> Optional[str]:
 # aget_json's injection is a no-op and behavior is unchanged until <credentials>/openalex.json
 # is dropped on the host. Committing the code before the key exists is therefore safe.
 _api_key = _load_api_key()
+
+
+def keyed() -> bool:
+    """Whether this process has a key, and with it ten times the daily budget."""
+    return bool(_api_key)
+
 
 def _http2_ok() -> bool:
     try:
@@ -165,7 +176,32 @@ def _pace_backlog_s() -> float:
 
 
 class _LaneDry(RuntimeError):
-    """A budget-429: this lane's daily budget is spent. Not retried; aget_json spills to the next lane."""
+    """This lane has nothing to give for now: its daily budget is spent (a budget-429), or OpenAlex does not know
+    the key (401). Not retried; aget_json goes on to the next lane."""
+
+
+# What every reader of the health check is told while the keyless lane answers in the place of a refused key.
+KEY_REFUSED = "OpenAlex refuses the key it was given (HTTP 401)"
+
+
+def back_at() -> str:
+    """When the first used-up budget comes back, by the reset OpenAlex reported with it ("at 20:36 UTC").
+    Not midnight UTC, as its documentation has it: a keyless budget belongs to the network address and has a
+    moment of its own (two addresses on 2026-12-24: 20:36 and 09:09)."""
+    with _usage_lock:
+        told = [r.get("resets_at") for r in (_usage.get("lanes") or {}).values() if not r.get("remaining")]
+    ahead = [t for t in told if t and t > time.time()]
+    return f"at {datetime.fromtimestamp(min(ahead), timezone.utc):%H:%M} UTC" if ahead else "within a day"
+
+
+def _dry_says() -> str:
+    """What a caller is told when no lane has any of the day's budget left."""
+    if _state["key_refused"]:
+        return f"{KEY_REFUSED}, and the free daily budget without one is used up; that comes back {back_at()}"
+    if _api_key:
+        return f"OpenAlex's daily budget is used up, with the key and without it; it comes back {back_at()}"
+    return (f"OpenAlex's free daily budget for this network address is used up; it comes back {back_at()}. "
+            "A free key has ten times as much: `omniseek key openalex` says where to get one and saves it")
 
 
 _RETRY_STATUS = (429, 500, 502, 503)
@@ -261,7 +297,7 @@ def _hdr_num(resp, name: str) -> Optional[float]:
 
 def _note_remaining(bucket: str, resp) -> None:
     """Record this lane's budget as OpenAlex reports it on any response (200 or 429): the
-    x-ratelimit-* headers (credits and USD, limit and remaining, seconds to the midnight-UTC reset,
+    x-ratelimit-* headers (credits and USD, limit and remaining, seconds to the reset,
     this call's cost). The readings drive the lane choice (_lane_known_dry), usage_stats() and the
     upstream health block (upstreams.observe), so capacity is what OpenAlex says, not an assumption."""
     if resp is None:
@@ -320,8 +356,8 @@ def _open_lanes(base: dict, billable: bool = True) -> list:
 
 
 def _seconds_to_reset(resp) -> float:
-    """How long a budget-exhausted lane stays dry: the x-ratelimit-reset OpenAlex reports (seconds
-    to midnight UTC), else Retry-After, else the actual seconds to the next midnight UTC. Capped a day."""
+    """How long a budget-exhausted lane stays dry: the x-ratelimit-reset OpenAlex reports (seconds),
+    else Retry-After, else the actual seconds to the next midnight UTC. Capped a day."""
     for secs in (_hdr_num(resp, "x-ratelimit-reset"), upstreams.parse_retry_after(resp.headers.get("retry-after"))):
         if secs and secs > 0:
             return min(secs, 86400.0)
@@ -406,6 +442,7 @@ async def aget_json(path: str, params: Optional[dict] = None, timeout: float = T
     _note_remaining, _record_ok, diag labels) is brief-lock / pure CPU. The ``aslot`` takes and returns the permit inside this coroutine, so no cancellation can leak it."""
     if (urlsplit(f"{BASE}{path}").hostname or "").lower() != _BASE_HOST:
         raise ValueError(f"openalex aget_json refused: path {path!r} resolves off {_BASE_HOST}")
+    refuse_cache_only(f"{BASE}{path}")   # a collect spends none of the day's budget
 
     with _lock:
         if time.time() < _state["open_until"]:
@@ -423,9 +460,7 @@ async def aget_json(path: str, params: Optional[dict] = None, timeout: float = T
     base = dict(params or {})
     lanes = _open_lanes(base, _billable(path, base))  # same reading-based lane choice as get_json
     if not lanes:
-        _dry = OpenAlexDown(
-            "OpenAlex daily budgets exhausted on every lane (keyed + keyless), per their last "
-            "reported x-ratelimit readings; reset midnight UTC")
+        _dry = OpenAlexDown(_dry_says())
         diag.note("openalex.get_json", url=f"{BASE}{path}", exc=_dry)
         raise _dry
 
@@ -460,9 +495,15 @@ async def aget_json(path: str, params: Optional[dict] = None, timeout: float = T
                 with _lock:
                     _state["dry_until"][lane_name] = time.monotonic() + reset
                 raise _LaneDry(f"OpenAlex {lane_name} daily budget exhausted (429); resets in ~{int(reset)}s")
+        if resp.status_code == 401 and lane_name == "keyed":
+            with _lock:   # a good key once refused by mistake gets another turn in an hour
+                _state["dry_until"][lane_name], _state["key_refused"] = time.monotonic() + 3600, True
+            raise _LaneDry(KEY_REFUSED)
         if resp.status_code in _RETRY_STATUS:
             return resp, _AGAIN
         resp.raise_for_status()
+        if lane_name == "keyed":
+            _state["key_refused"] = False
         _guard.record_ok()
         _record_ok(caller, lane_name)
         return resp, resp.json()
@@ -474,14 +515,15 @@ async def aget_json(path: str, params: Optional[dict] = None, timeout: float = T
         except OpenAlexDown:  # the gate turned it away (we did not ask): no retry, no breaker
             raise
         except _LaneDry as exc:  # spill to the next lane (no sleep: this one won't recover for hours)
-            last_exc = RuntimeError(str(exc))
+            logger.warning("%s", exc)
+            last_exc = RuntimeError(_dry_says())
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             if not counts_against_upstream(exc):
                 break  # an answer (404 / 410 / 400 / 422): the next lane would get the same one
         # this bucket failed (budget-429 spill, or two transient failures) → try the next bucket
     _guard.record_fail(last_exc)  # a 404 / 410 / 400 / 422 is OpenAlex answering, not counted (_guard)
-    diag.note("openalex.get_json", url=f"{BASE}{path}", exc=last_exc)
+    diag.note("openalex.get_json", url=f"{BASE}{path}", status=failure_status(last_exc), exc=last_exc)
     raise last_exc  # type: ignore[misc]
 
 
@@ -530,13 +572,15 @@ async def _aprobe(timeout: float) -> tuple[Optional[bool], str]:
     # (both lanes rate-limited) is "not verified" for all of them, not "down".
     ok, msg = _probe.reread(ok, msg, led)
     with _lock:
-        last = _state.get("last_429", 0.0)
-    if ok and last and (time.time() - last) < 1800:
+        last, refused = _state.get("last_429", 0.0), _state["key_refused"]
+    if refused:
+        msg = f"degraded: {KEY_REFUSED}; without one it gives a tenth" if ok else msg
+    elif ok and last and (time.time() - last) < 1800:
         with _usage_lock:
             rep = {k: (v or {}).get("remaining-usd") for k, v in (_usage.get("lanes") or {}).items()}
         msg = (f"OK (OpenAlex reachable), but a 429 hit {int(time.time() - last)}s ago: a daily "
                f"budget lane (keyed $1.00 / keyless $0.10) ran out; last reported remaining USD "
-               f"{rep or 'unknown'}; resets at midnight UTC")
+               f"{rep or 'unknown'}; it comes back {back_at()}")
     return ok, msg
 
 

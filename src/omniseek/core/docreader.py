@@ -54,8 +54,9 @@ logger = logging.getLogger(__name__)
 
 
 def _fitz():
-    """PyMuPDF (fitz) is the optional [pdf] extra (AGPL); fail-open with an install hint."""
-    return _optdep.require("fitz", "pdf")
+    """PyMuPDF is the optional [pdf] extra (AGPL); fail-open with an install hint. It was ``import fitz`` for
+    years; its releases of 2026 warn that this name goes away."""
+    return _optdep.require("pymupdf", "pdf")
 
 # Code + config source files are just plain text, routed to the txt reader (no parser): a
 # read returns the file's text + the honest "no extractable images" note. Lets omniseek_read_document /
@@ -150,9 +151,10 @@ def _fmt_from_response(content_type: Optional[str], cd_filename: Optional[str]) 
 
 def _allowed_doc_roots() -> list[Path]:
     """Directories omniseek_read_document / view_images may read from. Default: the inbox only.
-    A deployer adds roots via OMNISEEK_DOC_ROOTS (',' or ':' separated absolute paths)."""
+    A deployer adds roots via OMNISEEK_DOC_ROOTS: absolute paths separated by ',' or by the system's own path
+    separator (':', on Windows ';' because 'C:\\papers' holds a colon)."""
     roots = [(where.doc_inbox()).resolve()]
-    for r in re.split(r"[:,]", os.environ.get("OMNISEEK_DOC_ROOTS", "")):
+    for r in re.split(f"[{os.pathsep},]", os.environ.get("OMNISEEK_DOC_ROOTS", "")):
         r = r.strip()
         if r:
             try:
@@ -215,11 +217,12 @@ def _flag(v) -> bool:
 
 def grep_terms(grep, grep_case=False) -> list[str]:
     """``grep`` argument -> clean term list. A list/tuple is taken item by item; a string is split
-    on commas (ASCII or full-width) so a term may itself contain spaces. Empty -> []. Duplicates are
+    on commas (ASCII or full-width) so a term may itself contain spaces, except the comma of a number
+    written in thousands (16,384 is one term, not 16 and 384). Empty -> []. Duplicates are
     dropped ignoring case, or exactly when ``grep_case`` (then iO and IO are two terms)."""
     if grep is None:
         return []
-    items = grep if isinstance(grep, (list, tuple)) else re.split(r"[,，]", str(grep))
+    items = grep if isinstance(grep, (list, tuple)) else re.split(r"，|(?<!\d),|,(?!\d{3}(?!\d))", str(grep))
     case = _flag(grep_case)
     out: list[str] = []
     for it in items:
@@ -446,15 +449,16 @@ def _read_xlsx(path: Path, export_dir: Optional[Path]) -> tuple[str, list[dict],
 
 def _read_pdf(path: Path, export_dir: Optional[Path]) -> tuple[str, list[dict], list[dict]]:
     fitz = _fitz()  # PyMuPDF — same engine as pdf_source (proven on real papers); optional [pdf] extra
+    from omniseek.core.sources.scrape.pdf_source import page_text
 
     doc = fitz.open(str(path))
     title = (doc.metadata or {}).get("title") or path.name
     sections = []
     for i, page in enumerate(doc, 1):
         n_imgs = len(page.get_images(full=True))
-        page_text = page.get_text("text").strip()
-        sec = _sec(f"Page {i}", [page_text, f"[{n_imgs} image(s) on this page]" if n_imgs else None], n_imgs)
-        sec["text"] = page_text   # the page's own text, without the image note, for text_quality
+        own = page_text(page).strip()
+        sec = _sec(f"Page {i}", [own, f"[{n_imgs} image(s) on this page]" if n_imgs else None], n_imgs)
+        sec["text"] = own   # the page's own text, without the image note, for text_quality
         sections.append(sec)
     doc.close()
     return title, sections, []
@@ -566,7 +570,7 @@ def _new_temp(fmt: str) -> str:
     return tmp
 
 
-_OCR_LABEL = "图中文字 (OCR · 机器识别,可能有误)"
+_OCR_LABEL = "Text in the images (OCR: read by a machine, may contain errors)"
 _MARKDOWN_FORMATS = ("docx", "md", "markdown", "html", "htm")
 
 
@@ -614,7 +618,7 @@ def read_document(src: str, start_char: int = 0, max_chars: int = 24000,
     """Parse `src` (local path or URL) → structured readable text. See omniseek_read_document.
 
     ocr=True additionally runs OCR over every embedded image (pptx/pdf/docx) and folds the
-    recognized text-in-pixels into the body under a '图中文字 (OCR)' section — turns a scanned
+    recognized text-in-pixels into the body under a 'Text in the images (OCR)' section — turns a scanned
     doc / figure deck's baked-in text into searchable text. Slower (per-image); cached.
 
     grep (one term, a comma-separated string, or a list) returns, instead of ``text``, only the
@@ -697,7 +701,7 @@ def read_document(src: str, start_char: int = 0, max_chars: int = 24000,
                 blocks, n = [], 0
                 for im in _iter_images(path, fmt, None, None):
                     if n >= _OCR_MAX_IMAGES:
-                        blocks.append(f"[OCR 截断于 {_OCR_MAX_IMAGES} 张图]")
+                        blocks.append(f"[OCR stopped after {_OCR_MAX_IMAGES} images]")
                         break
                     txt = ocr_image(im["data"])
                     if txt:
@@ -754,7 +758,7 @@ def read_document(src: str, start_char: int = 0, max_chars: int = 24000,
 def _parse_sel(v, *, as_int: bool):
     """Comma/space-separated selection string (or list) → set, or None when empty.
 
-    Robust across MCP clients: accepts "8,15, 25" / "8 15 25" / [8,15] for sections,
+    Robust across MCP clients: accepts "8,15, 25" / "8 15 25" / "8-12" / [8,15] for sections,
     or a list of image names. None/"" → None (meaning "no filter")."""
     if v is None:
         return None
@@ -765,6 +769,11 @@ def _parse_sel(v, *, as_int: bool):
         if not s:
             continue
         if as_int:
+            span = re.fullmatch(r"(\d+)\s*[-–~]\s*(\d+)", s)
+            if span:
+                lo, hi = int(span[1]), int(span[2])
+                out.update(range(lo, min(hi, lo + 999) + 1))
+                continue
             try:
                 out.add(int(s))
             except ValueError:
@@ -772,6 +781,22 @@ def _parse_sel(v, *, as_int: bool):
         else:
             out.add(s)
     return out or None
+
+
+def _parse_crop(v) -> Optional[tuple]:
+    """"left,top,right,bottom" as fractions of the page (0 to 1, from the top left corner) → a tuple, or None when empty.
+    Anything else raises ValueError with the form asked for: a crop taken as "no crop" would hand back
+    the whole page at the size that could not be read."""
+    if v is None or not str(v).strip():
+        return None
+    form = 'crop is "left,top,right,bottom" as fractions of the page, e.g. "0.5,0,1,0.4" for the upper right'
+    try:
+        box = tuple(float(x) for x in re.split(r"[,\s]+", str(v).strip()))
+    except ValueError:
+        raise ValueError(form) from None
+    if len(box) != 4 or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
+        raise ValueError(form)
+    return box
 
 
 def _iter_pptx_images(path: Path, sel_sections, sel_names):
@@ -821,11 +846,15 @@ def _iter_pdf_images(path: Path, sel_sections, sel_names):
         doc.close()
 
 
-def _iter_pdf_page_renders(path: Path, sel_pages, dpi: int = 150):
+def _iter_pdf_page_renders(path: Path, sel_pages, dpi: int = 150, crop: Optional[tuple] = None):
     """Render selected PDF PAGES to PNG (fitz get_pixmap) — the figure channel for VECTOR figures
     (TikZ/pgfplots architecture diagrams + training curves) that embed NO raster, so _iter_pdf_images
     reports media=0 and the figure is invisible. Same yield shape as the image iterators → flows
-    through the same downscale + in-band delivery. Reuses the proven fitz engine; no new dependency."""
+    through the same downscale + in-band delivery. Reuses the proven fitz engine; no new dependency.
+
+    ``crop`` (``_parse_crop``): only that part of each page, rendered so its long edge fills the reply's
+    image size (_VIEW_MAX_DIM). A whole page comes back at about 130 dpi, where the numbers printed on
+    a vector chart cannot be read; a quarter of the page in each direction is then four times as large."""
     fitz = _fitz()
     doc = fitz.open(str(path))
     try:
@@ -833,7 +862,14 @@ def _iter_pdf_page_renders(path: Path, sel_pages, dpi: int = 150):
             if sel_pages and i not in sel_pages:
                 continue
             try:
-                pix = page.get_pixmap(dpi=dpi)
+                if crop:
+                    r = page.rect
+                    clip = fitz.Rect(r.x0 + crop[0] * r.width, r.y0 + crop[1] * r.height,
+                                     r.x0 + crop[2] * r.width, r.y0 + crop[3] * r.height)
+                    zoom = _VIEW_MAX_DIM / max(clip.width, clip.height)
+                    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip)
+                else:
+                    pix = page.get_pixmap(dpi=dpi)
                 yield {"section": i, "section_label": f"Page {i}", "name": f"page{i:02d}.png",
                        "data": pix.tobytes("png"), "px": f"{pix.width}x{pix.height}"}
             except Exception as exc:  # noqa: BLE001
@@ -1000,7 +1036,11 @@ def view_image_urls(urls, max_images: int = 8, max_dim: int = _VIEW_MAX_DIM) -> 
                 referer = _retry_referer(u, referer)
                 status, content = portal.call(_afetch_image, u, _image_headers(referer))
                 tried.append(referer)
-            if status == 200 and len(content) > 500:
+            if status == 200 and content[:5] == b"%PDF-":
+                # A PDF whose address does not end in .pdf (arxiv.org/pdf/<id>): the caller sends it to view_images.
+                out.append({"url": u, "error": 'this is a PDF, not an image: ask for it alone, with kind="document"',
+                            "is_pdf": True})
+            elif status == 200 and len(content) > 500:
                 out.append({"url": u, "data": _downscale_png(content, max_dim), "format": "png"})
             else:
                 sent = " / ".join(f"Referer {r}" if r else "no Referer" for r in tried)
@@ -1177,11 +1217,13 @@ def _contact_sheet(cells: list[dict]) -> bytes:
 
 
 def view_images(src: str, sections=None, names=None, max_images: int = _VIEW_FULL_CAP,
-                contact_sheet: bool = False, max_dim: int = _VIEW_MAX_DIM, render_pages=None) -> dict:
+                contact_sheet: bool = False, max_dim: int = _VIEW_MAX_DIM, render_pages=None,
+                crop: str = "") -> dict:
     """Extract embedded images from `src` for in-band delivery. See omniseek_view_doc_images.
 
     ``render_pages`` (PDF only): instead of extracting embedded rasters, RENDER those page numbers to
     PNG — the way to SEE vector/TikZ figures + architecture diagrams that carry no embedded image.
+    ``crop`` (with render_pages): only that part of those pages, enlarged (``_parse_crop``).
 
     Returns raw PNG bytes (server wraps as MCP Image):
       contact-sheet mode → {mode:"contact_sheet", sheet:<png>, manifest:[...], ...}
@@ -1191,6 +1233,12 @@ def view_images(src: str, sections=None, names=None, max_images: int = _VIEW_FUL
     src = (src or "").strip()
     if not src:
         return {"source": src, "error": "empty path/url"}
+    try:
+        crop_box = _parse_crop(crop)
+    except ValueError as exc:
+        return {"source": src, "error": str(exc)}
+    if crop_box and not _parse_sel(render_pages, as_int=True):
+        return {"source": src, "error": 'crop goes with render_pages (the PDF pages to cut it from), e.g. render_pages="6"'}
     fmt = _fmt_of(src)
     is_url = "://" in src
     # A local path with no usable extension is typed by its name only → reject before IO. A URL
@@ -1236,7 +1284,7 @@ def view_images(src: str, sections=None, names=None, max_images: int = _VIEW_FUL
         # Materialize with a hard cap so a pathological doc (hundreds of images) can
         # never load unbounded bytes into memory; a real selection skips early anyway.
         items, capped = [], False
-        src_iter = (_iter_pdf_page_renders(path, render_sel) if (render_sel and fmt == "pdf")
+        src_iter = (_iter_pdf_page_renders(path, render_sel, crop=crop_box) if (render_sel and fmt == "pdf")
                     else _iter_images(path, fmt, sel_sections, sel_names))
         for it in src_iter:
             items.append(it)
@@ -1248,7 +1296,8 @@ def view_images(src: str, sections=None, names=None, max_images: int = _VIEW_FUL
             picked = bool(sel_sections or sel_names or render_sel)
             return {"source": src, "format": fmt, "total_images": 0, "images": [], "sheet": None,
                     "note": "no images matched that section/name selection" if picked
-                            else "this document has no embedded images"}
+                            else "this document has no embedded images"
+                                 + ('; render_pages="1,2,..." shows whole pages' if fmt == "pdf" else "")}
         cap_note = (f" (capped at {_VIEW_HARD_CAP}; narrow with sections= to reach the rest)"
                     if capped else "")
 

@@ -284,7 +284,13 @@ def filter_rank(docs, query: str):
     (stable order on ties)."""
     if not query_terms(query or ""):
         return docs
-    scores = doc_scores(docs, query)
-    scored = [(s, i, d) for i, (s, d) in enumerate(zip(scores, docs)) if s > 0.0]
+    return [docs[i] for i in filter_order([(d.title, d.content) for d in docs], query)]
+
+
+def filter_order(pairs: list[tuple], query: str) -> list[int]:
+    """filter_rank over (title, content) pairs, as the indices of the kept items, best first: what a
+    worker of the process lane is sent (normalize.akeyword_score_filter), plain data both ways."""
+    scores = field_scores([[(t or "", 3.0), (c or "", 1.0)] for t, c in pairs], query)
+    scored = [(s, i) for i, s in enumerate(scores) if s > 0.0]
     scored.sort(key=lambda x: (-x[0], x[1]))
-    return [d for _, _, d in scored]
+    return [i for _, i in scored]

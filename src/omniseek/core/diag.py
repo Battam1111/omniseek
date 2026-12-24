@@ -44,7 +44,10 @@ _trace_var: contextvars.ContextVar = contextvars.ContextVar("omniseek_eye_diag",
 # its own page reads (llm_leaderboard, github, arxiv...) must not hide them from the health probe's tap,
 # or the exit-node sweep sees "no address" for that source (llm_leaderboard, 11-10).
 _tap_var: contextvars.ContextVar = contextvars.ContextVar("omniseek_eye_diag_tap", default=None)
+# True inside ``second_try``: the source's own way in has failed, and another one is being tried.
+_second_try_var: contextvars.ContextVar = contextvars.ContextVar("omniseek_eye_diag_second_try", default=False)
 
+_PACKAGE = __name__.split(".", 1)[0]
 _MAX_BODY = 500       # a body snippet beyond this is truncated (a marker is appended)
 _MAX_CAPTURES = 50    # an upper bound on captures per run, so a retry storm cannot grow unbounded
 
@@ -165,12 +168,16 @@ def note(helper: str, *, url: Optional[str] = None, status: Optional[int] = None
                 rec["body"] = text[:_MAX_BODY] + ("…(truncated)" if len(text) > _MAX_BODY else "")
         if exc is not None:
             rec["exc"] = (_redact_text(f"{type(exc).__name__}: {exc}") or "")[:_MAX_BODY]
+            if type(exc).__module__.split(".", 1)[0] == _PACKAGE:
+                rec["ours"] = True   # an exception of OmniSeek's own: its words are for the reader, not its class
         if method and str(method).upper() != "GET":
             rec["method"] = str(method).upper()
         if retry_after:
             rec["retry_after"] = str(retry_after)[:100]
         if final:
             rec["final"] = True
+        if _second_try_var.get():
+            rec["second_try"] = True
         if headers:
             kept = {str(k): str(v) for k, v in headers.items()
                     if str(k).lower() not in _SECRET_KEYS and str(k).lower() not in _SECRET_HEADERS}
@@ -197,6 +204,18 @@ def tap() -> Iterator[list]:
         yield seen
     finally:
         _tap_var.reset(token)
+
+
+@contextmanager
+def second_try() -> Iterator[None]:
+    """Around another way to the same posts, taken because the source's own brought nothing: what fails in
+    here is noted as such, and does not become the reason the source gives. Reddit's archive was down, and
+    the answer named the used-up quota of the web search that was tried after it."""
+    token = _second_try_var.set(True)
+    try:
+        yield
+    finally:
+        _second_try_var.reset(token)
 
 
 def relay(records: Optional[list]) -> None:
@@ -227,6 +246,26 @@ def drain() -> list:
         return []
 
 
+def so_far() -> list:
+    """What the running source has noted up to now (a copy, capture left on); ``[]`` when capture is off."""
+    try:
+        return [dict(rec) for rec in _trace_var.get() or ()]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def again(records: Optional[list]) -> None:
+    """Put records ``so_far`` returned, kept beside an empty answer (``cache.set``), into the trace of the
+    source that was just handed that answer: it is told why it is empty, as the first asker was."""
+    try:
+        trace = _trace_var.get()
+        if trace is not None:
+            trace.extend(dict(rec) for rec in (records or ())[:max(0, _MAX_CAPTURES - len(trace))]
+                         if isinstance(rec, dict))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def retry_after_of(headers: object) -> Optional[str]:
     """The Retry-After header of a response, verbatim (seconds or an HTTP date), or None. Never raises."""
     try:
@@ -251,14 +290,14 @@ _UPSTREAM_HEAD = 200   # characters of the error text kept as the upstream's hea
 def upstream_failure(records: Optional[list]) -> Optional[dict]:
     """The last failed request of one run as the egress layer recorded it: an answer of 400 or more,
     or an exception with no answer (a connection that could not be made, a timeout). ``records`` are
-    what ``note`` made (a ``tap`` of the run). A gate that sent nothing, an SSRF refusal and a 2xx whose
-    body would not parse are not upstream failures. Returns ``{helper, status?, method?, url, retry_after?,
-    head?, record}`` (``url`` without its query string, ``head`` the first characters of the error body,
-    else of the exception; ``record`` the note itself), or None. Never raises."""
+    what ``note`` made (a ``tap`` of the run); one made in a ``second_try`` counts only when the source's own
+    way has none. A gate that sent nothing, an SSRF refusal and a 2xx whose body would not parse are not
+    upstream failures. Returns ``{helper, status?, method?, url, retry_after?, head?, second_try?, record}``
+    (``url`` without its query string, ``head`` the first characters of the error body, else of the
+    exception; ``record`` the note itself), or None. Never raises."""
     try:
-        for rec in reversed(records or []):
-            if not isinstance(rec, dict):
-                continue
+        latest_first = [rec for rec in reversed(records or []) if isinstance(rec, dict)]
+        for rec in sorted(latest_first, key=lambda rec: bool(rec.get("second_try"))):
             helper = str(rec.get("helper") or "")
             if not helper.startswith(_UPSTREAM_LAYERS) or helper in _NOT_UPSTREAM:
                 continue
@@ -280,6 +319,8 @@ def upstream_failure(records: Optional[list]) -> Optional[dict]:
             head = str(rec.get("body") or rec.get("exc") or "").strip()
             if head:
                 out["head"] = head[:_UPSTREAM_HEAD] + ("…" if len(head) > _UPSTREAM_HEAD else "")
+            if rec.get("second_try"):
+                out["second_try"] = True
             out["record"] = rec
             return out
         return None

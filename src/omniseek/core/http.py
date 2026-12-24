@@ -44,6 +44,7 @@ from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait
 
 from omniseek.core import _guard, _netguard, _probe, cache, diag, portal, upstreams
 from omniseek.core import backup_route as _backup_route
+from omniseek.core import egress_proxy as _egress_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -496,22 +497,47 @@ def ahop_hooks(original_ua: Optional[str] = None, *, defer_on_429: bool = True) 
 
 _UNSET: Any = object()
 
-# One TLS context for the one-shot clients of direct / adirect. httpx builds a
-# fresh context (loading the CA bundle) for every client it constructs: 6.36 ms per client on the host machine against
-# 0.05 ms with a shared one (measured 11-03 with OmniSeek's httpx 0.28.1), and a broad search builds about 20 of
-# them on the event loop through adirect. A context keeps no per-connection state; each client is still
-# one-shot, so no cookie or connection crosses calls.
+# One TLS context for every httpx client of this process. httpx makes a fresh one, reading the CA bundle
+# again, for each client and each transport: 6.36 ms per client on the host machine against 0.05 ms with a shared one
+# (measured 11-03 with httpx 0.28.1), and 1.2 s on a Windows laptop (2026-12-24: python.org's Python 3.12
+# carries OpenSSL 3.0, whose reading is the slow one, python/cpython issue 95031), on the event loop every
+# time: the shared pool built four before its first request, every page read one more, and the
+# semanticscholar library one for each request it sends, 2.9 s in one piece out of a first search of 14 s.
+# httpx's own advice is to build one and pass it as ``verify=``; a client that a library builds for itself
+# cannot be passed one, so it is handed out where httpx asks for it (_share_ssl), and nobody has to
+# remember it. A context keeps no per-connection state: httpcore sets the protocols it offers and opens the
+# session in one step, without yielding to the loop, so an HTTP/2 pool and an HTTP/1.1 one can share it.
 _SSL_CTX: Any = None
 _SSL_LOCK = threading.Lock()
+_new_ssl = httpx.create_ssl_context
 
 
-def _shared_ssl() -> Any:
+def shared_ssl() -> Any:
     global _SSL_CTX
     if _SSL_CTX is None:
         with _SSL_LOCK:
             if _SSL_CTX is None:
-                _SSL_CTX = httpx.create_ssl_context()
+                _SSL_CTX = _new_ssl()
     return _SSL_CTX
+
+
+def _share_ssl() -> None:
+    """Hand ``shared_ssl()`` to every httpx transport built with the default checking (``verify`` true, no
+    client certificate). An httpx that keeps the function elsewhere is left as it is: slower, not wrong."""
+    try:
+        from httpx._transports import default
+    except ImportError:
+        return
+
+    def create_ssl_context(verify: Any = True, cert: Any = None, trust_env: bool = True) -> Any:
+        if verify is True and cert is None:
+            return shared_ssl()
+        return _new_ssl(verify=verify, cert=cert, trust_env=trust_env)
+    if hasattr(default, "create_ssl_context"):
+        default.create_ssl_context = create_ssl_context
+
+
+_share_ssl()
 
 
 def direct(method: str, url: str, **kwargs: Any) -> httpx.Response:
@@ -557,12 +583,14 @@ async def adirect(method: str, url: str, *, client: Optional[httpx.AsyncClient] 
     headers recorded (a Retry-After defers the upstream). Returns the read response; raises what httpx
     raises, and ``upstreams.UpstreamBusy`` (nothing sent) when a gate cannot admit a hop in time.
     ``client``: the module's own client, built with ``event_hooks=ahop_hooks(...)``; else a one-shot
-    client."""
+    client. In cache-only mode it raises ``cache.CacheOnlyMiss`` and sends nothing, as an ``AsyncHopClient``
+    does."""
+    _guard.refuse_cache_only(url)
     headers = kwargs.get("headers") or {}
     ua = next((v for k, v in headers.items() if str(k).lower() == "user-agent"), None)
     own = client is None
     if own:
-        c = _backup_route.install(httpx.AsyncClient(event_hooks=ahop_hooks(ua), verify=_shared_ssl(),
+        c = _backup_route.install(httpx.AsyncClient(event_hooks=ahop_hooks(ua),
                                                    timeout=DEFAULT_TIMEOUT if timeout is _UNSET else timeout))
     else:
         c = client
@@ -651,6 +679,7 @@ class AsyncHopClient(httpx.AsyncClient):
         return resp
 
     async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        _guard.refuse_cache_only(str(request.url))
         # inside adirect, whose AsyncHopGates carries the gates; any other value is not this
         # request's, and would take no gate. adirect notes that request's failure itself.
         if isinstance(_hops_var.get(), upstreams.AsyncHopGates):
@@ -741,7 +770,10 @@ async def _acurl_hops(creq, method: str, url: str, gates: "upstreams.AsyncHopGat
         _guard.renew_handles(holds)   # this hop goes out (libcurl reports no "request written" moment)
         send = functools.partial(creq.request, method, url, impersonate="chrome", headers=hop_headers,
                                  allow_redirects=False, **kw)
-        if backup:
+        own = await _egress_proxy.afor_url(url)
+        if own:   # this computer's own proxy is the one route out, for a stream too
+            send = functools.partial(send, proxy=_egress_proxy.for_curl(own))
+        elif backup:
             send = functools.partial(_backup_route.curl_send, url,
                                      lambda proxy, send=send: send(proxy=proxy) if proxy else send())
         r = await anyio.to_thread.run_sync(send, limiter=portal.IO_LANE)
@@ -809,13 +841,12 @@ async def adownload_to_file(url: str, dest: str, *, max_bytes: int,
     the error body ride on it); ``dest`` is then removed, so a failed download never leaves a partial
     file. ``info`` (a dict the caller passes) is filled with the final answer's ``status``,
     ``content_type``, ``content_disposition`` and ``final_url`` once the answer arrives."""
-    if cache.cache_only():
-        raise RuntimeError("cache-only mode: no live download")
+    _guard.refuse_cache_only(url)
     _blk = await anyio.to_thread.run_sync(_netguard.security_block_reason, url, limiter=portal.IO_LANE)
     if _blk is not None:
         raise RuntimeError(f"blocked SSRF-class target: {_blk}")
     try:
-        from curl_cffi import requests as _creq  # lazy: keep curl_cffi off the hot import path
+        from omniseek.core.curl import _real as _creq  # lazy: keep curl_cffi off the hot import path
     except Exception as exc:  # noqa: BLE001 — missing/broken dep surfaces as a clear raise
         raise RuntimeError(f"curl_cffi unavailable: {exc}") from exc
     # Declared gates of every hop (UpstreamBusy is a RuntimeError, raised before that hop is sent),
@@ -905,13 +936,14 @@ async def _aimpersonated_request(method: str, url: str, *, timeout: int = DEFAUL
     ``browser_headers=False`` keeps the Chrome handshake but sends only ``headers`` (curl_cffi's
     ``default_headers=False``): the transport fallback's retry of an httpx request (_acurl_tier_retry)."""
     try:
-        from curl_cffi import requests as _creq  # lazy: keep curl_cffi off the hot import path
+        from omniseek.core.curl import _real as _creq  # lazy: keep curl_cffi off the hot import path
     except Exception as exc:  # noqa: BLE001 — missing/broken dep -> degrade, never crash
         logger.warning("http impersonated tier unavailable (curl_cffi import failed): %s", exc)
         return None
     # Mirror the _arequest_capped discipline at the curl_cffi tier: the single egress guard, the
     # SSRF pre-flight, and a MAX_BYTES cap. All three were absent here (an unbounded ``return r.content``).
     if cache.cache_only():
+        cache.not_kept(url)
         return None  # cache-only mode (cache_only=True): do NO live HTTP, the single egress guard
     # SSRF pre-flight on the INITIAL url (same predicate as _arequest_capped). Per-hop redirect
     # revalidation stays DEFERRED to a curl_cffi-exercisable cohort: get_impersonated is
@@ -1016,18 +1048,13 @@ def _aget_client() -> httpx.AsyncClient:
                                         max_connections=128,
                                         keepalive_expiry=30.0),
                 )
-                # PARITY NOTE: passing an explicit transport= makes httpx skip env/system-proxy
-                # auto-detection (allow_env_proxies = trust_env AND transport is None). This is HARMLESS
-                # for the current deployment, which egresses via transparent fake-IP TUN (verified 2026-07:
-                # no *_proxy env on OmniSeek-http process, empty scutil --proxies, utun interfaces present),
-                # so httpx never used a proxy anyway. The one proxied route it has is the airport-down
-                # backup route below, built that way (eye.backup_route). If this eye is ever moved to a PROXY-based egress
-                # (HTTP_PROXY / system proxy), restore proxy support by passing proxy= to the wrapped
-                # AsyncHTTPTransport (or mounts= of AsyncSSRFGuardTransport-wrapped proxied transports) so
-                # the SSRF guard still wraps the proxied connection.
+                # An explicit transport= makes httpx skip the proxy variables and the system's proxy
+                # setting (allow_env_proxies = trust_env AND transport is None), so the layer below
+                # reads them itself (eye.egress_proxy): on a computer that sets a proxy every request
+                # leaves through it, still behind the SSRF guard.
                 # THE BACKUP ROUTE (eye.backup_route) sits between the SSRF guard and the real
                 # transport: while the airport is down, a request that could not connect is sent once
-                # more through egress2's mixed port, proxied on a transport of its own, so the guard
+                # more through own_egress's mixed port, proxied on a transport of its own, so the guard
                 # checks that attempt like the first.
                 _aclient = httpx.AsyncClient(
                     transport=safeurl.AsyncSSRFGuardTransport(_backup_route.wrap(_awrapped)),
@@ -1056,6 +1083,7 @@ async def _arequest_capped(method: str, url: str, *, timeout: int, headers: dict
     failed before it went out (``_openssl_failed_unsent``) is tried once more on the libcurl tier;
     served there, it counts as reaching the host (see ``_curl_tier_may_serve``)."""
     if cache.cache_only():
+        cache.not_kept(url)
         return None  # cache-only mode (cache_only=True): do NO live HTTP, the single egress guard
     # SSRF pre-flight (belt-and-suspenders): refuse a URL whose host resolves to a private/loopback/
     # link-local/reserved IP. Redundant with the per-hop AsyncSSRFGuardTransport on the pooled client,

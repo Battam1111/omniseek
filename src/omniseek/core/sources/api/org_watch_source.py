@@ -7,8 +7,9 @@ OpenAlex *institution* entity, and a free-text name search across arxiv/s2 is
 swamped by off-target hits, so per-lab affiliation isolation is the only precise,
 monitorable way to track "what is lab X publishing now". (Their papers ALSO reach
 broad search via arxiv/s2; the unique value here is the isolated, named, watchable
-per-lab stream. Each row also joins the broad sweep: the fetch is the org's latest works,
-cached 6 h, and the query only filters them locally, so a broad sweep costs a cache read.)
+per-lab stream. With an OpenAlex key each row also joins the broad sweep: the fetch is the
+org's latest works, cached 6 h, and the query only filters them locally, so a broad sweep
+costs a cache read.)
 
 Mechanism (verified 2026-06-09 on Sea AI Lab): for each affiliation string,
 works?filter=raw_affiliation_strings.search:"<S>" (phrase search), then keep only
@@ -95,6 +96,15 @@ class _OrgWatchAdapter(SourceBase):
         self.description = description
         self.regions = regions or []
 
+    @property
+    def explicit_only(self) -> str:
+        """In the broad sweep only where there is a key. Refreshing every row costs 62 searches, and without
+        a key OpenAlex gives 100 a day (measured 2026-12-24: one broad search on a new install spent 640 of
+        its 1000 daily credits, 620 of them here), so the first question of the day left nothing for the
+        paper search and the citation maps."""
+        return "" if oa.keyed() else ("reading every lab takes most of OpenAlex's daily budget without a key; "
+                                      "with a free key (openalex.json) it joins the broad sweep")
+
     def _matches(self, work: dict) -> bool:
         """The raw_affiliation_strings.search filter is fuzzy; keep only works an
         author of which actually wrote one of our affiliation strings."""
@@ -177,8 +187,8 @@ class _OrgWatchAdapter(SourceBase):
         docs = keyword_score_filter(docs, (query or "").strip())[:limit]
         if stale:  # mark the served snapshot so the agent knows it is not real-time
             for d in docs:
-                d.metadata["stale"] = ("OpenAlex 日预算耗尽 (午夜 UTC 重置); 本结果来自上次成功抓取的"
-                                       "缓存快照 (最多约 1 天旧), 非实时")
+                d.metadata["stale"] = ("not live: OpenAlex does not answer now (its daily budget is used up, or it is "
+                                       "down), so this is the copy of the last good fetch")
         return docs
 
     async def afetch_url(self, url: str) -> Optional[Document]:

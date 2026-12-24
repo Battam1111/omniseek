@@ -28,6 +28,7 @@ never called keyword_score_filter).
 
 from __future__ import annotations
 
+import base64
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -93,21 +94,36 @@ class GitHubTrendingAdapter(BaseAPIAdapter):
         if host != "github.com":
             # Don't claim raw.githubusercontent.com URLs (handled by github_awesome_phd)
             return None
-        path = urlparse(url).path.strip("/")
-        parts = path.split("/")
-        if len(parts) < 2:
+        # The repository's front page only. A page below it (/releases, /commit/<sha>, /tree/<ref>) is another
+        # page: answered with the repository's card it came back as a successful read of the wrong thing.
+        parts = urlparse(url).path.strip("/").split("/")
+        if len(parts) != 2 or not all(parts):
             return None
-        # Skip nested paths like /owner/repo/pulls/123
-        if len(parts) > 2 and parts[2] in ("pulls", "issues", "actions", "wiki", "blob", "tree"):
-            return None
-        owner, repo_name = parts[0], parts[1]
+        owner, repo_name = parts[0], parts[1].removesuffix(".git")
         repo = await _github.aget_json(
             f"/repos/{owner}/{repo_name}",
             timeout=TIMEOUT,
         )
         if repo is None:
             return None
-        return self._to_document(repo)
+        doc = self._to_document(repo)
+        # What the page shows is the README; the one-line description alone left the reader with nothing.
+        readme = await self._areadme(owner, repo_name)
+        if doc is not None and readme:
+            doc.content = f"{doc.content}\n\n{readme}".strip()
+        return doc
+
+    @staticmethod
+    async def _areadme(owner: str, repo_name: str) -> str:
+        """The repository's README as written, "" when it has none or it did not come. The contents API
+        carries a file of up to 1 MB inline as base64 (docs.github.com, "Get a repository README")."""
+        got = await _github.aget_json(f"/repos/{owner}/{repo_name}/readme", timeout=TIMEOUT)
+        if not isinstance(got, dict) or got.get("encoding") != "base64":
+            return ""
+        try:
+            return base64.b64decode(got.get("content") or "").decode("utf-8", "replace").strip()
+        except ValueError:
+            return ""
 
     async def ahealth_check(self) -> tuple[Optional[bool], str]:
         # Delegate to the shared single-flight /rate_limit probe (one upstream call for all three

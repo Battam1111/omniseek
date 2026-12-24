@@ -115,20 +115,10 @@ class OecdAiPolicyAdapter(BulkFundingBase):
 
         # content = the clean description + a structured facet line (never the mojibake-prone overview).
         parts = [(row.get("description") or "").strip()]
-        facet = [f"法域: {jurisdiction}."]
-        if itype:
-            facet.append(f"工具类型: {itype}.")
-        if category:
-            facet.append(f"类别: {category}.")
-        if status:
-            facet.append(f"状态: {status}.")
-        if binding:
-            facet.append(f"约束力: {binding}.")
-        if start_year:
-            facet.append(f"起始年份: {start_year}" + (f", 结束: {end_year}." if end_year else "."))
-        parts.append(" ".join(facet))
-        if website:
-            parts.append(f"原始政策文件: {website}")
+        # A line without labels: a label's words ("status", "category") would match every query that has them.
+        parts.append(" · ".join(str(x) for x in (
+            jurisdiction, itype, category, status, binding,
+            f"{start_year} to {end_year}" if start_year and end_year else start_year, website) if x))
 
         return Document(
             source=self.name,

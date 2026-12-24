@@ -75,11 +75,12 @@ def _job_doc(j: dict, *, full: bool = False) -> Optional[Document]:
     company = j.get("company") or ""
     locs = [str(x) for x in (j.get("locations") or []) if x]
     base, tc = _pay(j.get("baseSalaryRange")), _pay(j.get("totalCompensationRange"))
-    head = [f"地点: {'; '.join(locs)}" if locs else "",
-            f"base（岗位标明，年）: {base}" if base else "",
-            f"总包（岗位标明，年）: {tc}" if tc else "",
-            f"工作方式: {j.get('workArrangement')}" if j.get("workArrangement") else "",
-            f"投递: {j.get('applyUrl')}" if j.get("applyUrl") else ""]
+    # No labels but on the two amounts: a label's words would match every query that has them.
+    head = ["; ".join(locs),
+            f"base {base} a year, says the posting" if base else "",
+            f"total compensation {tc} a year, says the posting" if tc else "",
+            str(j.get("workArrangement") or ""),
+            str(j.get("applyUrl") or "")]
     content = "\n".join(x for x in head if x)
     if full and j.get("description"):
         content = f"{content}\n\n{j['description']}".strip()

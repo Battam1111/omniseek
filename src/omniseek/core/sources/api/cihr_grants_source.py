@@ -29,7 +29,7 @@ from typing import Optional
 
 import httpx
 
-from omniseek.core import diag, http
+from omniseek.core import diag, http, portal
 from omniseek.core.normalize import Document
 from omniseek.core.sources.api._bulk_funding import UA, BulkFundingBase, is_ai_relevant, year_of
 
@@ -95,10 +95,8 @@ class CIHRGrantsAdapter(BulkFundingBase):
         return inv[0]["url"] if inv else None
 
     async def _abuild_subset_docs(self) -> list[Document]:
-        """Async ``_build_subset_docs`` ONLY the two egresses change: the package_show resolve
-        rides http.aget_json, and the binary XLSX fetch rides the module-level uncapped AsyncClient
-        (same UA + timeout + follow_redirects as the sync raw httpx.get). The openpyxl parse + row map
-        + relevance filter is pure CPU, kept ON the loop byte-identical to the sync path."""
+        """The package_show resolve rides http.aget_json, the binary XLSX fetch the module-level uncapped
+        AsyncClient; the parse, row map and relevance filter run in a worker process (portal.run_bulk)."""
         url = await self._aresolve_xlsx_url()
         if not url:
             logger.warning("cihr_grants: could not resolve XLSX url via package_show")
@@ -115,28 +113,10 @@ class CIHRGrantsAdapter(BulkFundingBase):
             diag.note("cihr_grants.xlsx", url=url, status=st, exc=exc)
             return []
         try:
-            import openpyxl
-            wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+            docs = await portal.run_bulk(_subset_of, content)
         except Exception as exc:  # noqa: BLE001
             logger.warning("cihr_grants: XLSX parse failed: %s", exc)
             return []
-        sheet = next((s for s in wb.sheetnames if "G&A" in s or "S&B" in s),
-                     wb.sheetnames[0] if wb.sheetnames else None)
-        if not sheet:
-            return []
-        it = wb[sheet].iter_rows(values_only=True)
-        try:
-            header = [str(h or "") for h in next(it)]
-        except StopIteration:
-            return []
-        docs: list[Document] = []
-        for row in it:
-            rowd = {header[i]: _clean(row[i] if i < len(row) else None) for i in range(len(header))}
-            if not self._is_relevant(rowd):
-                continue
-            d = self._row_to_doc(rowd)
-            if d is not None:
-                docs.append(d)
         logger.info("cihr_grants: built %d health-AI/NLP docs from FY2025-26", len(docs))
         return docs
 
@@ -172,13 +152,10 @@ class CIHRGrantsAdapter(BulkFundingBase):
         cats = p(rowd, "AllResearchCategoriesEN")
         keywords = p(rowd, "ApplicationKeywords")
         abstract = p(rowd, "ApplicationAbstract")
-        parts = [f"CIHR 健康研究经费. 获奖人: {name} ({inst}{', ' + dept if dept else ''}). Program: {program}."]
-        if theme or cats:
-            parts.append(f"主题: {theme}. 研究类别: {cats}.")
-        if amount:
-            parts.append(f"金额: CAD {amount}.")
-        if keywords:
-            parts.append(f"关键词: {keywords}.")
+        # A line without labels: a label's words ("project", "status") would match every query that has them.
+        parts = [" · ".join(x for x in (
+            "CIHR", f"{name} ({inst}{', ' + dept if dept else ''})", program, theme, cats,
+            f"CAD {amount}" if amount else "", keywords) if x) + "."]
         if abstract:
             parts.append(abstract)
         return Document(
@@ -200,6 +177,31 @@ class CIHRGrantsAdapter(BulkFundingBase):
         if url and url.startswith("http"):
             return True, "OK (latest CIHR Investments XLSX resolved via package_show)"
         return False, "could not resolve the latest XLSX via package_show"
+
+
+def _subset_of(content: bytes) -> list[Document]:
+    """Runs IN a worker process: the AI/NLP rows of the annual XLSX. Raises what openpyxl raises."""
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    sheet = next((s for s in wb.sheetnames if "G&A" in s or "S&B" in s),
+                 wb.sheetnames[0] if wb.sheetnames else None)
+    if not sheet:
+        return []
+    it = wb[sheet].iter_rows(values_only=True)
+    try:
+        header = [str(h or "") for h in next(it)]
+    except StopIteration:
+        return []
+    source = CIHRGrantsAdapter()
+    docs: list[Document] = []
+    for row in it:
+        rowd = {header[i]: _clean(row[i] if i < len(row) else None) for i in range(len(header))}
+        if not source._is_relevant(rowd):
+            continue
+        d = source._row_to_doc(rowd)
+        if d is not None:
+            docs.append(d)
+    return docs
 
 
 from omniseek.core.fetcher import register_adapter  # noqa: E402

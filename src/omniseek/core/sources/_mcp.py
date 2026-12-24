@@ -133,7 +133,7 @@ class MCPClient:
         ``MCPTransportError`` on any other transport/HTTP failure. Both application/json and
         text/event-stream bodies are handled."""
         if cache.cache_only():
-            raise MCPTransportError("cache-only mode: no live MCP call")
+            raise MCPTransportError(str(cache.not_kept(self.endpoint)))
         # SSRF pre-flight (the load-bearing guard, identical to http._arequest_capped): refuse a
         # host that resolves to a private/loopback/link-local/reserved IP before connecting (the DNS
         # lookup blocks: off the loop).

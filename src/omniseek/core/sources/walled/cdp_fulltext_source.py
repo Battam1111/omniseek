@@ -33,13 +33,12 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
-from markdownify import markdownify as html_to_md
 
 import anyio
 
 from omniseek.core import portal
 from omniseek.core.sources._base import SourceBase
-from omniseek.core.normalize import Document, strip_base64_images
+from omniseek.core.normalize import Document, html_to_md, strip_base64_images
 from omniseek.core.sources.walled._cdp import cdp_call, cdp_health, content_with_media, images_from_page
 
 logger = logging.getLogger(__name__)
@@ -85,9 +84,15 @@ class CdpFulltextAdapter(SourceBase):
     def search(self, query: str, limit: int = 10) -> list[Document]:
         return []  # discovery is the search-index sources' job; this adapter is URL-only
 
+    def reads_url(self, url: str) -> bool:
+        parts = urlparse(url)
+        host = (parts.hostname or "").rstrip(".")
+        if host.endswith("linkedin.com") and "/posts/" not in (parts.path or ""):
+            return False   # public posts only, see _read_url
+        return any(host == d or host.endswith("." + d) for d in _HOSTS)
+
     async def afetch_url(self, url: str) -> Optional[Document]:
-        host = (urlparse(url).hostname or "").rstrip(".")
-        if not any(host == d or host.endswith("." + d) for d in _HOSTS):
+        if not self.reads_url(url):
             return None
         # the CDP page drive blocks (cdp_call): a worker thread
         return await anyio.to_thread.run_sync(self._read_url, url, limiter=portal.IO_LANE)
@@ -139,7 +144,7 @@ class CdpFulltextAdapter(SourceBase):
         # pathological HTML, and strip_base64_images defuses inline data-URI blobs.
         if main:
             try:
-                body = html_to_md(str(main), heading_style="ATX").strip()
+                body = html_to_md(str(main))
             except Exception:  # noqa: BLE001 — markdownify can be picky on weird HTML
                 body = main.get_text("\n", strip=True)
             body = strip_base64_images(body)

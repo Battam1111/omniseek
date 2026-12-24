@@ -31,10 +31,8 @@ import logging
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
-from markdownify import markdownify as html_to_md
-
 from omniseek.core import cache, http, upstreams
-from omniseek.core.normalize import Document, html_fragment_text, jsonsafe, mk_signal, to_utc
+from omniseek.core.normalize import Document, html_fragment_text, html_to_md, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -205,7 +203,7 @@ class HackerNewsAdapter(SourceBase):
 
         body_html = hit.get("comment_text") or ""
         try:
-            body = html_to_md(body_html, heading_style="ATX").strip() if body_html else ""
+            body = html_to_md(body_html) if body_html else ""
         except Exception:  # noqa: BLE001
             body = html_fragment_text(body_html)
 

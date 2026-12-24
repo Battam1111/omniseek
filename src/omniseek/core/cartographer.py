@@ -28,7 +28,7 @@ from typing import Optional
 
 from omniseek.core import _openalex as oa
 from omniseek.core import _s2
-from omniseek.core import _guard, cache, paging, portal
+from omniseek.core import _guard, cache, diag, paging, portal
 
 logger = logging.getLogger(__name__)
 
@@ -560,6 +560,18 @@ def _graph_tap(source: str, works: dict) -> None:
         logger.debug("cartographer graph tap swallowed: %s", exc)
 
 
+def _unanswered(seen: list, source: str) -> str:
+    """Why part of a run was not answered: the last failure noted in ``seen`` (a ``diag.tap``) that was the
+    backend's or a gate's. "" when every request got its answer; a 404 is one."""
+    for rec in reversed(seen):
+        if _guard.counts_against_upstream(status=rec.get("status"), settled=bool(rec.get("final"))):
+            return (rec.get("body") or str(rec.get("exc") or "").partition(": ")[2]
+                    or f"HTTP {rec.get('status')}")
+    if (_s2 if source == "s2" else oa).breaker_open():
+        return "the backend failed several times in a row and is being left alone for a while"
+    return ""
+
+
 async def afield_skeleton(query: Optional[str] = None, seeds: Optional[list[str]] = None,
                           n_seeds: int = 4, citers_per_seed: int = 30, source: str = "openalex",
                           max_nodes: int = 250, fresh: bool = False,
@@ -592,7 +604,7 @@ async def afield_skeleton(query: Optional[str] = None, seeds: Optional[list[str]
     seed_report: dict = {}
     # The overall budget is also the caller's deadline at the S2 / OpenAlex gates: a call waits in
     # their line until it, never past it.
-    with _guard.deadline_until(deadline_at):
+    with _guard.deadline_until(deadline_at), diag.tap() as seen:
         if source == "s2":
             seed_ids, works, deadline_hit = await _as2_assemble(query, seeds, n_seeds, citers_per_seed,
                                                                 deadline_at, report=seed_report)
@@ -604,20 +616,21 @@ async def afield_skeleton(query: Optional[str] = None, seeds: Optional[list[str]
     # is still reported under seeds_unresolved.
     n_resolved = len([s for s in seed_ids if s in works]) - len([u for u in unresolved if u["kept_as_seed"]])
     seeds_requested = len(seeds) if seeds else n_seeds
-    degraded = (_s2.breaker_open() if source == "s2" else oa.breaker_open())
-    if not seed_ids:
-        # Tell a THROTTLE-induced empty (S2 429'ing) apart from a genuine no-match, so the note is
-        # actionable and _meta.degraded is honest even before the 5-consecutive breaker has opened.
-        throttled = source == "s2" and _s2.recently_throttled()
+    # What went unanswered (a rate limit, a daily budget used up, an open breaker): the calls above degrade
+    # to None / [] then, and an empty or thin map must not read as an empty or thin field.
+    why = _unanswered(seen, source)
+    degraded = bool(why)
+    other = "openalex" if source == "s2" else "s2"
+    if not works:
         note = f"no seeds resolved (source={source})"
-        if throttled:
-            note = ("no seeds resolved: Semantic Scholar is rate-limiting (HTTP 429). Retry shortly, "
-                    "or pass source=openalex for the same citation structure.")
+        if why:
+            note = (f"nothing could be fetched, which says nothing about the field: {why}. "
+                    f"Try source={other!r} for the same citation structure, or again later.")
         return {"seeds": [], "n_nodes": 0, "n_edges": 0, "edges": [], "nodes": [], "source": source,
                 "note": note,
                 "_meta": {"backend": source, "elapsed_s": round(time.monotonic() - t0, 1),
                           "seeds_requested": seeds_requested, "seeds_resolved": 0,
-                          "nodes_capped": False, "degraded": bool(degraded or throttled),
+                          "nodes_capped": False, "degraded": degraded,
                           "partial": True,
                           **({"seeds_unresolved": unresolved} if unresolved else {})}}
     result = await portal.run_cpu(_build, seed_ids, works, max_nodes, query)
@@ -647,8 +660,8 @@ async def afield_skeleton(query: Optional[str] = None, seeds: Optional[list[str]
         # deadline_hit: the overall wall-clock budget blew before every seed's edges were fetched, so
         # the map is time-truncated (a slow/throttling upstream). A transient FACT, not a quality call.
         "deadline_hit": deadline_hit,
-        # partial iff the graph is provably incomplete: backend circuit was open this run (some
-        # assemble calls silently degraded to None/[]), OR the node corpus was truncated to
+        # partial iff the graph is provably incomplete: the backend did not answer some of this run's
+        # calls (they degrade to None/[]; the note says why), OR the node corpus was truncated to
         # max_nodes, OR fewer seeds resolved than requested, OR the deadline bailed it early.
         "partial": bool(degraded or nodes_capped or deadline_hit or unresolved
                         or max(n_resolved, 0) < seeds_requested),
@@ -667,13 +680,17 @@ async def afield_skeleton(query: Optional[str] = None, seeds: Optional[list[str]
                + ". rate_limited / circuit_open are transient: retry shortly (this map is not "
                  "cached); not_found means S2 has no paper under that id.")
         result["note"] = (result["note"] + " " + msg) if result.get("note") else msg
+    short = ""
     if deadline_hit:
-        dl = (f"partial map: the {round(deadline_at - t0)}s budget blew before all seeds' "
-              "edges were fetched (slow/throttling upstream). Retry shortly, raise "
-              "deadline_s, or pass source=openalex.")
-        result["note"] = (dl + " " + result["note"]) if result.get("note") else dl
-    # Do NOT cache a TRANSIENT-partial map: time-truncated (deadline_hit) OR breaker-degraded (degraded:
-    # some assemble calls silently fell to []/None while S2's circuit was open). Both are incomplete
+        short = (f"partial map: the {round(deadline_at - t0)}s budget ended before all seeds' "
+                 "edges were fetched (slow/throttling upstream). Retry shortly, raise "
+                 f"deadline_s, or pass source={other!r}.")
+    elif degraded and not unresolved:
+        short = f"partial map: some requests were not answered ({why}). Try source={other!r}, or again later."
+    if short:
+        result["note"] = (short + " " + result["note"]) if result.get("note") else short
+    # Do NOT cache a TRANSIENT-partial map: time-truncated (deadline_hit) OR degraded (some assemble
+    # calls fell to []/None: a rate limit, an open circuit, a budget used up). Both are incomplete
     # because the UPSTREAM was unhealthy, not because the field is small, so a retry when it recovers
     # should build the FULL neighborhood, not get served this partial for 6h. The result is a truthy
     # dict, so the cache.set empty-FLOOR cannot catch it — this is the local guard for that truthy-
@@ -706,10 +723,17 @@ async def arecommend(seeds: Optional[list[str]] = None, limit: int = 20, fresh: 
             return cached
     F = ["paperId", "title", "year", "publicationDate", "citationCount", "authors", "externalIds"]
     # _s2 wrappers normalize seeds + carry the breaker/semaphore + degrade to [] on failure.
-    if len(seeds) == 1:
-        raw = await _s2.aget_recommended_papers(seeds[0], fields=F, limit=limit)
-    else:
-        raw = await _s2.aget_recommended_papers_from_lists(positive_paper_ids=seeds, fields=F)
+    any_year = False
+    with diag.tap() as seen:
+        if len(seeds) == 1:
+            raw = await _s2.aget_recommended_papers(seeds[0], fields=F, limit=limit)
+            if not raw and not seen:
+                # S2 recommends from its recent papers unless told otherwise, and for an old, widely cited
+                # seed that pool can be empty (arXiv 1706.03762 was, 2026-12-24): ask the other one
+                any_year = True
+                raw = await _s2.aget_recommended_papers(seeds[0], fields=F, limit=limit, pool="all-cs")
+        else:
+            raw = await _s2.aget_recommended_papers_from_lists(positive_paper_ids=seeds, fields=F)
 
     papers = []
     for i, p in enumerate(raw or []):
@@ -737,18 +761,29 @@ async def arecommend(seeds: Optional[list[str]] = None, limit: int = 20, fresh: 
                     else (("https://doi.org/" + doi) if doi else f"https://www.semanticscholar.org/paper/{pid}")),
         })
     result = {"seeds": seeds, "n": len(papers), "papers": papers}
-    # A silent n:0 is indistinguishable from 'genuinely no recs'. The common cause is the wrong
-    # handle: an OpenAlex W-id (a paper's source_id from an openalex omniseek_search result) is NOT a
-    # DOI/arXiv/S2 id, so S2's recommender returns empty. Name that, instead of a silent dead-end.
+    # A silent n:0 is indistinguishable from 'genuinely no recs'. The common causes: Semantic Scholar did not
+    # answer, or the wrong handle: an OpenAlex W-id (a paper's source_id from an openalex omniseek_search
+    # result) is NOT a DOI/arXiv/S2 id, so S2's recommender returns empty. Name them, instead of a silent
+    # dead-end.
     _bad = [s for s in seeds if s.startswith("W") and s[1:].isdigit()]
+    why = "" if papers else _unanswered(seen, "s2")
     if _bad and not papers:
         result["_meta"] = {"diagnostic": (
             f"{_bad} look like OpenAlex work-ids — the paper tools do NOT accept them. For an "
             "openalex omniseek_search result pass metadata.paper_id (or metadata.doi), not source_id.")}
-    # Truthy-partial guard (the empty-FLOOR can't see an empty list INSIDE a truthy dict): when there
-    # are NO recs AND S2 was unreachable (breaker-open / throttled), the empty is a FAILURE artifact,
-    # not a genuine 'no recs' — cache it briefly so it self-heals instead of pinning 6h. A non-empty
-    # result, or a genuine empty from a HEALTHY S2, keeps the 6h TTL.
-    ttl = 6 * 3600 if papers or not (_s2.breaker_open() or _s2.recently_throttled()) else cache.EMPTY_TTL_CAP
-    await portal.run_io(functools.partial(cache.set, key, result, ttl=ttl))
+    elif why:
+        result["degraded"] = {"s2": why}
+        result["note"] = "not answered, which says nothing about similar papers: ask again later"
+    elif papers and any_year:
+        result["note"] = ("Semantic Scholar has nothing recent close to this paper; these come from all its "
+                          "computer-science papers, of any year")
+    elif not papers and any(rec.get("status") == 404 for rec in seen):
+        result["note"] = "Semantic Scholar has no paper with this id: pass an arXiv id, a DOI or a Semantic Scholar id"
+    elif not papers:
+        result["note"] = "Semantic Scholar answered with an empty list" + (
+            "" if len(seeds) == 1 else "; one id at a time also searches papers of any year")
+    # Truthy-partial guard (the empty-FLOOR can't see an empty list INSIDE a truthy dict): when S2 did not
+    # answer, the empty is a FAILURE artifact, not a genuine 'no recs': cache it briefly so it self-heals
+    # instead of pinning 6h. A non-empty result, or a genuine empty, keeps the 6h TTL.
+    await portal.run_io(functools.partial(cache.set, key, result, ttl=cache.EMPTY_TTL_CAP if why else 6 * 3600))
     return result

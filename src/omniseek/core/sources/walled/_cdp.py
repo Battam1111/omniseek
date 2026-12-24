@@ -1,15 +1,9 @@
 """Shared CDP (Chrome DevTools Protocol) helper for walled-garden adapters.
 
-Connects to the persistent Chrome instance launched by
-`scripts/launch_cdp_cn_forums.sh` (registered as a launchd service on the
-host machine). All adapters that need authenticated browser sessions
-(zhihu, yipinsanfendi, xiaohongshu) reuse this connection helper so
-they share one browser, one set of logged-in cookies.
-
-The persistent browser advantage:
-- Cookies/localStorage persist across reboots
-- No login automation needed (the operator logs in once via VNC)
-- Same browser handles all platforms — clean architecture
+Connects to a Chrome that is already running with a debugging port and that a person logged in to
+(how: where.LOGIN_GUIDE). zhihu, yipinsanfendi, douban_groups and xianyu share the one on port 9222;
+xiaohongshu has its own on 9223. The logins live in that Chrome's own profile folder, so they survive a
+restart, and a person logs in once.
 
 ## ⚠️ CDP-in-async fix (2026-05-28 phase 7)
 
@@ -77,7 +71,7 @@ from urllib.parse import urlsplit
 
 import anyio
 
-from omniseek.core import _probe, backup_route, cache, diag, portal, upstreams
+from omniseek.core import _optdep, _probe, backup_route, cache, diag, portal, profile, upstreams
 from omniseek import where
 
 logger = logging.getLogger(__name__)
@@ -90,13 +84,23 @@ logger = logging.getLogger(__name__)
 # loses patchright's defense-in-depth, not correctness). A silent fallback would
 # strip the whole walled cluster's stealth base with no signal, so warn loudly on
 # import AND surface the active engine in cdp_health (see below).
+# With neither installed (an install without the [walled] extra) the sources that import this module still
+# register, so the catalogue keeps their names and the reason they are off; the first call that needs the
+# browser raises with the command that adds the extra.
 try:
     from patchright.sync_api import Browser, BrowserContext, Page, sync_playwright
     _CDP_ENGINE = "patchright"
 except ImportError:  # pragma: no cover
-    from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
-    _CDP_ENGINE = "playwright"
-    logger.debug("patchright unavailable; CDP stealth degraded to vanilla playwright")
+    try:
+        from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
+        _CDP_ENGINE = "playwright"
+        logger.debug("patchright unavailable; CDP stealth degraded to vanilla playwright")
+    except ImportError:
+        Browser = BrowserContext = Page = Any
+        _CDP_ENGINE = ""
+
+        def sync_playwright():
+            return _optdep.require("patchright.sync_api", "walled").sync_playwright()
 
 DEFAULT_CDP_URL = "http://127.0.0.1:9222"
 DEFAULT_THREAD_TIMEOUT = 90  # seconds
@@ -111,6 +115,9 @@ def _listeners_in_registering_context() -> None:
     """Make ``on`` / ``once`` listeners of the library's sync objects run in the context they were
     registered in, and keep ``remove_listener`` working (module docstring). Installed once."""
     global _LISTENER_CONTEXT_MISSING
+    if not _CDP_ENGINE:
+        _LISTENER_CONTEXT_MISSING = None  # no browser library, so no page can register a listener
+        return
     try:
         if _CDP_ENGINE == "patchright":
             from patchright._impl._sync_base import SyncBase
@@ -197,10 +204,10 @@ _CDP_SERVICES = {
 
 # port → how many connections OmniSeek may hold to that Chrome at once. The ONE place this is decided,
 # read by both ways in (the persistent pool, _pool_for, and the per-call path's gate, _gate_for):
-#   * 9222, the shared browser (大号 logins: zhihu, 一亩三分地, ...): 3, a few reused connections so
+#   * 9222, the shared browser (logins: zhihu, 一亩三分地, ...): 3, a few reused connections so
 #     concurrent named walled fetches do not queue behind each other (the Chrome's CDP pump
 #     serializes commands anyway; page loads and renders still overlap);
-#   * 9223, the xiaohongshu 小号: 1, strictly one flow at a time (anti-ban: an account that must not
+#   * 9223, xiaohongshu: 1, strictly one flow at a time (anti-ban: an account that must not
 #     look automated).
 # A port that is not here (the jailed 9444 render Chromium, a new browser nobody listed) gets 1: one
 # at a time is the safe side to be wrong on. tests/test_cdp_ondemand.py fails when a port in
@@ -232,12 +239,18 @@ def live_port_refusal(cdp_url: str) -> str:
     The launchd browsers (_CDP_SERVICES) belong to the live eye. A process that is not the live eye
     (where.not_live_reason: another HOME, or the rehearsal switch) gets a reason here and is refused
     before any launchctl call or connection; a port that is no launchd service (the jailed 9444 render
-    Chromium) is never refused here."""
+    Chromium) is never refused here. Nor is a browser with a person's logins in it touched before the profile
+    allows it (profile.browser_allowed)."""
     label = cdp_service_for(cdp_url)
     if label is None:
         return ""
     why = where.not_live_reason()
-    return f"CDP browser {label} belongs to the live eye and this process is not the live eye ({why})" if why else ""
+    if why:
+        return f"CDP browser {label} belongs to the live eye and this process is not the live eye ({why})"
+    if not profile.browser_allowed():
+        return (f"no browser is used until the user allows it (walled.enabled in {where.show(where.root())}/"
+                f"profile.json). How: {where.LOGIN_GUIDE}")
+    return ""
 
 
 def max_connections(cdp_url: str) -> int:
@@ -374,12 +387,6 @@ def close_browser(cdp_url: str, timeout: float = 5.0) -> bool:
         return False
 
 
-class CacheOnlyMiss(Exception):
-    """Raised by cdp_call when cache-only mode (cache_only=True) is active: a cache miss must NOT
-    drive the browser. Every cdp_call caller already degrades an exception to [] (the adapter
-    contract), so this short-circuits all CDP sources at the single egress with zero per-source
-    edits and zero account traffic from a poll."""
-
 # Live cdp_call count. Each worker holds exactly one tab, and active tabs are always the
 # most-recently-opened, so the tab-sweep keeps the newest ``in-flight + margin`` tabs — that
 # way it can NEVER reap a tab an in-flight call is using, even under dozens of concurrent
@@ -426,7 +433,12 @@ def _sweep_excess_tabs(ctx, keep_recent: int = 6) -> None:
     and still reaps clear leaks. (The old fixed keep_recent=6 closed the oldest-beyond-6 by
     creation order even when >6 calls ran at once → it could close an in-flight tab →
     TargetClosedError → 3 consecutive CDP errors → a FALSE 6h backoff on a servable source;
-    'dozens of parallel walled' would have made that the norm.)"""
+    'dozens of parallel walled' would have made that the norm.)
+
+    Only where the browser is the deployment's own (a parts table). On an ordinary install it is the user's,
+    and the old tabs in it are theirs: every call closes its own, and nothing else is closed there."""
+    if not where.has_table():
+        return
     try:
         pages = ctx.pages
     except Exception:  # noqa: BLE001
@@ -450,7 +462,7 @@ def _sweep_excess_tabs(ctx, keep_recent: int = 6) -> None:
 # Chrome, each holding ONE long-lived sync_playwright + connection for the process lifetime, and
 # runs each callback on a fresh page inside its owning worker thread — which satisfies Playwright
 # sync's thread-affinity (a connection is only ever touched by the one thread that created it).
-# Its size per Chrome is the port's row of _CDP_MAX_CONNECTIONS (9222 shared 大号: 3; the 小号 on
+# Its size per Chrome is the port's row of _CDP_MAX_CONNECTIONS (9222, shared: 3;
 # 9223: 1, strictly serial, the pool never widens them; any other port: 1).
 # Self-heals after a Chrome restart (the reaper stopped it and ensure_browser started a new one, or
 # launchd restarted it): before reusing its connection a worker checks that the
@@ -501,11 +513,48 @@ def _browser_instance(cdp_url: str) -> Optional[str]:
     return None
 
 
+def _no_browser(cdp_url: str) -> str:
+    return f"no browser listens on {urlsplit(cdp_url).netloc}; how to start one and log in there: {where.LOGIN_GUIDE}"
+
+
+def _connect_browser(pw, cdp_url: str) -> Browser:
+    """The running Chrome at ``cdp_url``. The library's own error for a port where nothing listens is of a class
+    named just ``Error``, and that word was all a caller got to read."""
+    try:
+        return pw.chromium.connect_over_cdp(cdp_url, timeout=10000)
+    except Exception as exc:
+        if "ECONNREFUSED" in str(exc):
+            raise RuntimeError(_no_browser(cdp_url)) from exc
+        raise
+
+
+def _drive(caller_ctx: contextvars.Context, callback: Callable[[Page], Any], page: Page) -> Any:
+    """The callback's answer. A failure takes along which page it was looking at (``_note_failure`` says it):
+    from a timeout alone, a login page and a bot check look the same as a slow site."""
+    try:
+        return caller_ctx.run(callback, page)
+    except Exception as exc:
+        said = ""
+        for read in (page.locator("title").first.text_content, page.locator("body").inner_text):
+            try:   # a site that refuses may answer with bare JSON, which has no title
+                said = said or " ".join((read(timeout=1500) or "").split())[:80]
+            except Exception:  # noqa: BLE001 (no such element, or a closed or frozen tab)
+                pass
+        at = urlsplit(page.url)
+        exc.page_shown = f"{said!r} at {at.netloc}{at.path}"
+        raise
+
+
 def _note_failure(url: Optional[str], exc: BaseException) -> None:
     """The diagnostic of a failed call. A host gate that did not admit the render when its turn came
-    (``on_turn`` raised; the turn was given up at once) reads as what it is."""
+    (``on_turn`` raised; the turn was given up at once) reads as what it is, and an error of the
+    browser library's own says which page it met (a flow's own RuntimeError already has its words)."""
+    shown = getattr(exc, "page_shown", "")
     if isinstance(exc, upstreams.UpstreamBusy):
         diag.note("cdp_call", url=url, body=f"declared upstream gate, request not sent: {exc}")
+    elif shown and not isinstance(exc, RuntimeError):
+        said = (str(exc).splitlines() or [type(exc).__name__])[0].rstrip(".")
+        diag.note("cdp_call", url=url, exc=RuntimeError(f"{said}; the page shown was {shown}"))
     else:
         diag.note("cdp_call", url=url, exc=exc)
 
@@ -618,6 +667,38 @@ class _Turn:
             self._answer.put(refusal)
 
 
+_CDP_WORKER_STOP = object()
+# Idle lifetime (seconds) for a CDP pool worker's patchright driver subprocess:
+# if a worker sits idle longer than this (or is retired via _recover), stop its
+# patchright driver so node run-driver subprocesses never leak across recoveries
+# or idle periods; the next call starts a fresh driver lazily.
+_CDP_WORKER_IDLE_S = 600.0
+
+
+def _stop_playwright(pw: Any) -> None:
+    """Stop a sync_playwright instance and terminate its node driver subprocess if
+    ``pw.stop()`` fails or hangs on a wedged CDP socket."""
+    if pw is None:
+        return
+    proc = None
+    try:
+        proc = getattr(getattr(getattr(pw, "_impl_obj", None), "_connection", None), "_transport", None)
+        proc = getattr(proc, "_proc", None)
+    except Exception:  # noqa: BLE001
+        proc = None
+    try:
+        pw.stop()
+    except Exception:  # noqa: BLE001
+        pass
+    if proc is not None:
+        try:
+            pid = getattr(proc, "pid", None)
+            if pid and getattr(proc, "returncode", None) is None:
+                os.kill(pid, 15)
+        except OSError:
+            pass
+
+
 class _CdpPool:
     """A pool of persistent worker threads for ONE Chrome (see block comment)."""
 
@@ -663,15 +744,17 @@ class _CdpPool:
         return payload
 
     def _recover(self, stale_q: "queue.Queue") -> None:
-        """A submit timed out: swap in a FRESH queue + fresh workers, once per wedge. The retired
-        daemon stays parked on `stale_q` (nothing feeds it now, so it is harmless); it never touches
-        the browser again unless it unwedges and finishes its abandoned op, whose leaked tab
-        _sweep_excess_tabs reaps. Size is unchanged, so the serial anti-ban invariant holds."""
+        """A submit timed out: swap in a FRESH queue + fresh workers, once per wedge, and send
+        a stop sentinel to every retired worker on ``stale_q`` so once it unwedges (or if it was
+        idle) it stops its patchright driver subprocess and exits instead of leaking node drivers
+        forever. Size is unchanged, so the serial anti-ban invariant holds."""
         with self._lock:
             if self._q is not stale_q:
                 return  # another timeout already recovered this pool
             self._q = queue.Queue()
             self._start_workers()
+        for _ in range(self.size):
+            stale_q.put(_CDP_WORKER_STOP)
 
     def _worker(self, q: "queue.Queue") -> None:
         global _inflight_cdp
@@ -689,65 +772,79 @@ class _CdpPool:
             # other order could pair a connection to the dead browser with the new id.
             instance = _browser_instance(self.cdp_url)
             pw = sync_playwright().start()
-            browser = pw.chromium.connect_over_cdp(self.cdp_url, timeout=10000)
+            browser = _connect_browser(pw, self.cdp_url)
 
-        while True:
-            callback, caller_ctx, initial_url, reply, queue_until, turn, timeout, seen = q.get()
-            if queue_until is not None and time.monotonic() > queue_until:
-                # Its turn came after the caller's budget ran out: do not load the page at all.
-                reply.put(("err", TimeoutError("CDP queue: the caller's time ran out before its turn; "
-                                               "not rendered")))
-                continue
-            try:
-                # (Re)connect if this is the first task, the connection is known dead, or the Chrome
-                # on the port is no longer the one we connected to (restarted since the last task).
-                # The last test is the one a restart needs: is_connected() still reads True here.
-                if (browser is None or not browser.is_connected()
-                        or _browser_instance(self.cdp_url) != instance):
-                    try:
-                        if pw is not None:
-                            pw.stop()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    _connect()
-                contexts = browser.contexts
-                if not contexts:
-                    raise RuntimeError("No browser context in CDP Chrome — freshly launched + empty?")
-                ctx = contexts[0]
-                with _inflight_lock:
-                    _inflight_cdp += 1
+        try:
+            while True:
                 try:
-                    _sweep_excess_tabs(ctx)
-                    page = ctx.new_page()
-                    _watch(page, seen)   # a health check's ledger only (see _watch)
-                    try:
-                        # the host's gates only now, for the page load itself, tried
-                        # once: refused, this worker drops the task and takes the next;
-                        # leased, so a load stuck here gives the host back in time. Taken
-                        # by the caller on the loop (_Turn), never on this Playwright thread.
-                        refused = turn.ask(timeout) if turn is not None else None
-                        if refused is not None:
-                            reply.put(("err", refused))
-                        else:
-                            if initial_url:
-                                _goto_initial(page, initial_url)
-                            reply.put(("ok", caller_ctx.run(callback, page)))
-                    finally:
-                        _unwatch(page)
-                        try:
-                            page.close()
-                        except Exception:  # noqa: BLE001
-                            pass
-                finally:
-                    with _inflight_lock:
-                        _inflight_cdp -= 1
-            except Exception as exc:  # noqa: BLE001 — report to the caller, keep the worker alive
-                reply.put(("err", exc))
-                try:  # if the connection died, drop it so the NEXT task reconnects
-                    if browser is None or not browser.is_connected():
-                        browser = None
-                except Exception:  # noqa: BLE001
+                    item = q.get(timeout=_CDP_WORKER_IDLE_S if pw is not None else None)
+                except queue.Empty:
+                    # Release idle patchright driver subprocess; reconnect lazily on the next task.
+                    _stop_playwright(pw)
+                    pw = None
                     browser = None
+                    instance = None
+                    continue
+                if item is _CDP_WORKER_STOP:
+                    return
+                callback, caller_ctx, initial_url, reply, queue_until, turn, timeout, seen = item
+                if queue_until is not None and time.monotonic() > queue_until:
+                    # Its turn came after the caller's budget ran out: do not load the page at all.
+                    reply.put(("err", TimeoutError("CDP queue: the caller's time ran out before its turn; "
+                                                   "not rendered")))
+                    continue
+                try:
+                    # (Re)connect if this is the first task, the connection is known dead, or the Chrome
+                    # on the port is no longer the one we connected to (restarted since the last task).
+                    # The last test is the one a restart needs: is_connected() still reads True here.
+                    if (browser is None or not browser.is_connected()
+                            or _browser_instance(self.cdp_url) != instance):
+                        _stop_playwright(pw)
+                        pw = None
+                        _connect()
+                    contexts = browser.contexts
+                    if not contexts:
+                        raise RuntimeError("No browser context in CDP Chrome — freshly launched + empty?")
+                    ctx = contexts[0]
+                    with _inflight_lock:
+                        _inflight_cdp += 1
+                    try:
+                        _sweep_excess_tabs(ctx)
+                        page = ctx.new_page()
+                        _watch(page, seen)   # a health check's ledger only (see _watch)
+                        try:
+                            # the host's gates only now, for the page load itself, tried
+                            # once: refused, this worker drops the task and takes the next;
+                            # leased, so a load stuck here gives the host back in time. Taken
+                            # by the caller on the loop (_Turn), never on this Playwright thread.
+                            refused = turn.ask(timeout) if turn is not None else None
+                            if refused is not None:
+                                reply.put(("err", refused))
+                            else:
+                                if initial_url:
+                                    _goto_initial(page, initial_url)
+                                reply.put(("ok", _drive(caller_ctx, callback, page)))
+                        finally:
+                            _unwatch(page)
+                            try:
+                                page.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                    finally:
+                        with _inflight_lock:
+                            _inflight_cdp -= 1
+                except Exception as exc:  # noqa: BLE001 — report to the caller, keep the worker alive
+                    reply.put(("err", exc))
+                    try:  # if the connection died, drop it so the NEXT task reconnects
+                        if browser is None or not browser.is_connected():
+                            browser = None
+                    except Exception:  # noqa: BLE001
+                        browser = None
+        finally:
+            _stop_playwright(pw)
+            pw = None
+            browser = None
+            instance = None
 
 
 def cdp_call(callback: Callable[[Page], Any], *,
@@ -854,10 +951,9 @@ def _cdp_call(callback: Callable[[Page], Any], initial_url: Optional[str], timeo
     """``cdp_call`` itself; ``turn`` (``acdp_call``'s) is asked for once the call has its Chrome turn."""
     if cache.cache_only():
         # cache-only mode (cache_only=True): never drive the browser on a miss. Checked in the
-        # CALLING thread (where fetcher set the flag), before the pool/worker thread is touched.
-        miss = CacheOnlyMiss("cache-only mode: live CDP suppressed")
-        diag.note("cdp_call", url=initial_url, exc=miss)
-        raise miss
+        # CALLING thread (where fetcher set the flag), before the pool/worker thread is touched. Every
+        # caller already degrades an exception to [], so a poll costs the accounts nothing.
+        raise cache.not_kept(initial_url)
     # On-demand lifecycle: bring the browser up if the idle reaper stopped it (1s cold start,
     # measured). Deliberately AFTER the cache-only gate — a cache-only poll must not start a
     # browser — and BEFORE the pool branch, so both the pooled and per-call paths are covered.
@@ -881,7 +977,7 @@ def _cdp_call(callback: Callable[[Page], Any], initial_url: Optional[str], timeo
             _inflight_cdp += 1  # counted BEFORE the tab exists, so a concurrent sweep keeps room for it
         try:
             with sync_playwright() as pw:
-                browser: Browser = pw.chromium.connect_over_cdp(cdp_url, timeout=10000)
+                browser = _connect_browser(pw, cdp_url)
                 contexts = browser.contexts
                 if not contexts:
                     raise RuntimeError("No browser context in CDP Chrome — is it freshly launched and empty?")
@@ -892,8 +988,7 @@ def _cdp_call(callback: Callable[[Page], Any], initial_url: Optional[str], timeo
                 try:
                     if initial_url:
                         _goto_initial(page, initial_url)
-                    value = caller_ctx.run(callback, page)
-                    result_queue.put(("ok", value))
+                    result_queue.put(("ok", _drive(caller_ctx, callback, page)))
                 finally:
                     _unwatch(page)
                     try:
@@ -965,9 +1060,7 @@ def cdp_render(callback: Callable[[Page], Any], *,
     result; raises TimeoutError / the CDP exception on failure (the caller degrades to a blocked
     fetch)."""
     if cache.cache_only():
-        miss = CacheOnlyMiss("cache-only mode: live CDP render suppressed")
-        diag.note("cdp_render", url=initial_url, exc=miss)
-        raise miss
+        raise cache.not_kept(initial_url)
     refusal = live_port_refusal(cdp_url)
     if refusal:
         exc = RuntimeError(refusal)
@@ -983,7 +1076,7 @@ def cdp_render(callback: Callable[[Page], Any], *,
             _inflight_cdp += 1
         try:
             with sync_playwright() as pw:
-                browser: Browser = pw.chromium.connect_over_cdp(cdp_url, timeout=10000)
+                browser = _connect_browser(pw, cdp_url)
                 ctx: BrowserContext = browser.new_context()  # FRESH incognito; torn down below
                 try:
                     page = ctx.new_page()
@@ -1034,7 +1127,7 @@ def cdp_page(initial_url: Optional[str] = None) -> Iterator[Page]:
         raise RuntimeError(refusal)
     with sync_playwright() as pw:
         try:
-            browser: Browser = pw.chromium.connect_over_cdp(DEFAULT_CDP_URL, timeout=10000)
+            browser = _connect_browser(pw, DEFAULT_CDP_URL)
         except Exception as exc:  # noqa: BLE001
             logger.error("Failed to connect to CDP at %s: %s", DEFAULT_CDP_URL, exc)
             raise
@@ -1108,6 +1201,8 @@ def cdp_health(cdp_url: str = DEFAULT_CDP_URL, *, ensure: bool = False) -> tuple
     refusal = live_port_refusal(cdp_url)
     if refusal:
         return False, refusal
+    if not _CDP_ENGINE:
+        return False, f"needs the optional 'walled' dependencies: {_optdep.install_hint('walled')}"
     if ensure:
         try:
             ensure_browser(cdp_url)
@@ -1121,6 +1216,8 @@ def cdp_health(cdp_url: str = DEFAULT_CDP_URL, *, ensure: bool = False) -> tuple
                        if _LISTENER_CONTEXT_MISSING else "")
             return True, f"OK ({data.get('Browser', 'Chrome')} via {_CDP_ENGINE}{missing})"
         return False, f"HTTP {resp.status_code}"
+    except httpx.ConnectError:
+        return False, _no_browser(cdp_url)
     except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
 
@@ -1236,8 +1333,8 @@ def content_with_media(text: str, images: list) -> str:
     the media field (image URLs) so it views them. Returns the (possibly-augmented) text."""
     text = (text or "").strip()
     if images and len(text) < 200:
-        hint = (f"[正文/干货可能在 {len(images)} 张图里:图片 URL 见 media 字段,"
-                f"下载后用视觉读图(eye 不做 OCR)]")
+        hint = (f"[The substance may be in the {len(images)} images: their URLs are in the media field, "
+                f"look at them with omniseek_view]")
         return (text + "\n\n" + hint) if text else hint
     return text
 

@@ -93,8 +93,8 @@ def _load_token() -> Optional[str]:
     is the prior anonymous behavior (committing this before the key exists is safe). This
     is the ONE place the loader lives."""
     try:
-        return json.loads(CRED.read_text(encoding="utf-8")).get("token") or None
-    except (OSError, json.JSONDecodeError):
+        return json.loads(CRED.read_bytes()).get("token") or None
+    except (OSError, ValueError):
         return None
 
 
@@ -248,6 +248,7 @@ async def aget_json(path: str, params: Optional[dict] = None, headers: Optional[
     Retry-After / X-RateLimit-Reset, capped 5s). While the breaker is open this returns None at once.
     Returning None on failure (not raising) keeps each adapter's "failure -> empty result" contract."""
     if cache.cache_only():
+        cache.not_kept(f"{BASE}{path}")
         return None
 
     if (urlsplit(f"{BASE}{path}").hostname or "").lower() != _BASE_HOST:

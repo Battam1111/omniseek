@@ -277,7 +277,7 @@ class YipinsanfendiAdapter(BaseCDPAdapter):
             if "一亩三分地" in title or "1point3acres" in title.lower() or "请稍候" in title:
                 return True, "OK (CDP + 1point3acres reachable)"
             if "Just a moment" in title:
-                return False, "Cloudflare interactive captcha did not auto-clear (needs VNC)"
+                return False, "Cloudflare's captcha did not clear by itself: a person has to pass it in the Chrome on port 9222"
             return False, f"unexpected page title: {title[:60]}"
         except Exception as exc:  # noqa: BLE001
             return False, f"{type(exc).__name__}: {str(exc)[:80]}"

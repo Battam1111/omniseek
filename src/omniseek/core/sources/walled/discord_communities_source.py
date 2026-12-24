@@ -64,6 +64,7 @@ auth.register_template(
         "channels": [
             {"server": "MyLab", "guild_id": "GUILD_ID", "channel_id": "CHANNEL_ID", "label": "research"}
         ],
+        "_help": "A bot of your own, with Message Content Intent on: https://discord.com/developers/applications",
     },
 )
 
@@ -71,6 +72,8 @@ auth.register_template(
 class DiscordCommunitiesAdapter(SourceBase):
     name = "discord_communities"
     needs_credentials = True
+    stability = "keyed"    # a bot token and a documented API, no browser, although this file is in walled/
+    key_file = "discord"
     description = (
         "Discord 研究/peer/求职 频道 (REST bot)：仅能读 部署者有管理员权限、"
         "已邀请 bot 的 server (大社区加不进 bot, 走其他源). 配 "
@@ -229,7 +232,7 @@ class DiscordCommunitiesAdapter(SourceBase):
     def health_check(self) -> tuple[bool, str]:
         token, channels = self._config()
         if not token:
-            return False, f"no bot_token in {where.show(where.credentials())}/discord.json ({auth.template_hint('discord')})"
+            return False, auth.no_key("discord")
         try:
             r = http.direct("GET", f"{API}/users/@me", headers={"Authorization": f"Bot {token}"},
                             timeout=15)

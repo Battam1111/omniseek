@@ -31,7 +31,7 @@ API = "https://gw-c.nowcoder.com/api/sparta/job-experience/experience/job/list"
 DEFAULT_JOB_IDS = [645]  # 算法工程师 (AI/ML)
 CACHE_TTL = 3600
 
-auth.register_template("nowcoder", {"_comment": "牛客面经跟踪. job_ids: 职位 tag (645=算法工程师).", "job_ids": [645]})
+auth.register_template("nowcoder", {"_comment": "Interview posts on nowcoder. job_ids: its job tags (645 = 算法工程师, algorithm engineer).", "job_ids": [645]})
 
 
 class NowcoderAdapter:

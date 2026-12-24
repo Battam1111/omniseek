@@ -47,7 +47,7 @@ DEFAULT_PODCASTS = [
 ]
 
 auth.register_template("xiaoyuzhou", {
-    "_comment": "小宇宙播客跟踪. id = xiaoyuzhoufm.com/podcast/<id> 的 24-hex id.",
+    "_comment": "Podcasts to follow on Xiaoyuzhou. id = the 24 hex digits of xiaoyuzhoufm.com/podcast/<id>.",
     "podcasts": DEFAULT_PODCASTS,
 })
 
@@ -129,8 +129,8 @@ class XiaoyuzhouAdapter(SourceBase):
         body = e.get("shownotes") or e.get("description") or ""
         content = html_fragment_text(body)
         from omniseek.core import asr  # lazy: the engine name comes from asr's configured model id
-        content += (f"\n\n[完整口语内容在音频里(shownotes 仅摘要)→ omniseek_transcribe 取本地 "
-                    f"{asr.engine_label()} 全文转写]")
+        content += (f"\n\n[These are the show notes. What is said is in the audio: omniseek_transcribe turns it into text on "
+                    f"this computer with {asr.engine_label()}]")
         img = _img(e.get("image"))
         enc = e.get("enclosure")
         return Document(

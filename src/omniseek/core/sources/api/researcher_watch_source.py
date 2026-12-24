@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 WORKS_PER_PI = 5          # most-recent N papers per researcher
 CACHE_TTL = 21600         # 6h: new papers land slowly
 _LASTGOOD_TTL = 7 * 86400  # 7d last-good snapshot: serve it when OpenAlex is DOWN (budget/circuit) so a
-                           # watched PI's stream survives a budget outage (<~1d, resets midnight UTC)
+                           # watched PI's stream survives a budget outage (at most a day)
 
 # (name, institution, openalex_id) — all IDs manually verified 2026-05-28
 DEFAULT_SEED: list[tuple[str, str, str]] = [
@@ -84,7 +84,7 @@ def _load_watch_list() -> list[tuple[str, str, str]]:
     path = where.credentials() / "researcher_watch.json"
     if path.exists():
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_bytes())   # written by hand: see auth.load
             out = []
             for e in raw:
                 oaid = (e.get("openalex_id") or "").strip()
@@ -139,10 +139,19 @@ class ResearcherWatchAdapter(SourceBase):
     backend = "openalex"  # same OpenAlex corpus + API budget + breaker as openalex / org_watch
     needs_credentials = False
     description = (
-        "Researcher watch: newest papers from tracked PIs via OpenAlex "
-        "(default: 10 SG/Canada/HK ML faculty; customize via "
-        f"{where.show(where.credentials())}/researcher_watch.json). Postdoc/collab upstream signal."
+        "Newest papers of the researchers you follow, via OpenAlex: list them in "
+        f"{where.show(where.credentials())}/researcher_watch.json (without a list: ten example ML researchers "
+        "in Singapore, Canada and Hong Kong), or name an OpenAlex author ID in the query."
     )
+
+    @property
+    def explicit_only(self) -> str:
+        """In the broad sweep where there is a key or a list of one's own. A refresh of the ten examples costs
+        a tenth of what OpenAlex gives a day without a key (as with the lab feeds, org_watch_source.py)."""
+        if oa.keyed() or (where.credentials() / "researcher_watch.json").exists():
+            return ""
+        return ("it follows ten example researchers until you list your own, and without a key that takes a "
+                "tenth of OpenAlex's daily budget; with a list or a free key (openalex.json) it joins the broad sweep")
 
     async def _afetch_pi_works(self, oaid: str) -> "tuple[list[dict], bool]":
         """Native-async ``_fetch_pi_works`` (byte-faithful): SAME cache keys + last-good
@@ -221,8 +230,9 @@ class ResearcherWatchAdapter(SourceBase):
                     doc = self._work_to_document(work, name, institution, oaid)
                     if doc:
                         if stale:  # served from last-good while OpenAlex budget is exhausted
-                            doc.metadata["stale"] = ("OpenAlex 日预算耗尽 (午夜 UTC 重置); 本条来自上次"
-                                                     "成功抓取的缓存快照 (最多约 1 天旧), 非实时")
+                            doc.metadata["stale"] = (
+                                "not live: OpenAlex does not answer now (its daily budget is used up, or it is "
+                                "down), so this is the copy of the last good fetch")
                         all_docs.append(doc)
 
         # Default order: newest first across all PIs

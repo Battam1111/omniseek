@@ -19,20 +19,21 @@ shares interesting article URLs). Layer B adds proactive monitoring.
 from __future__ import annotations
 
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from html import unescape
 from typing import Optional
 from urllib.parse import urlparse, parse_qs
 
 import httpx
 from bs4 import BeautifulSoup
-from markdownify import markdownify as html_to_md
 
 import anyio
 
 from omniseek.core import auth, cache, diag, fetcher, http, relevance
 from omniseek.core.sources._base import SourceBase
-from omniseek.core.normalize import Document, jsonsafe, to_utc
+from omniseek.core.normalize import Document, html_to_md, jsonsafe, to_utc
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,23 @@ _REASON_CAPTCHA = ("interactive captcha (WeChat demands human verification from 
                    "seen on share links without chksm)")
 
 
+# The fields a picture post keeps in its page script (see _parse_picture_post).
+_PICTURE_CAPTION = re.compile(r"content_noencode: '((?:[^'\\]|\\.)*)'", re.S)
+_PICTURE_URL = re.compile(r"cdn_url: '([^']+)',\s*width:")
+_PICTURE_ACCOUNT = re.compile(r"nick_name: '((?:[^'\\]|\\.)*)'")
+_PICTURE_POSTED = re.compile(r"ori_create_time: '(\d{9,})'")
+
+
+def _js_text(literal: str) -> str:
+    """The text of a JavaScript string literal's inside: \\xHH, \\uHHHH, \\n, \\t, \\r and \\<char> undone."""
+    def undo(m: re.Match) -> str:
+        esc = m.group(1)
+        if len(esc) > 1:
+            return chr(int(esc[1:], 16))
+        return {"n": "\n", "t": "\t", "r": "\r"}.get(esc, esc)
+    return re.sub(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)", undo, literal, flags=re.S)
+
+
 def _status_page_reason(html: str) -> str:
     """Name WeChat's own answer for a page that carries no article body.
 
@@ -131,7 +149,9 @@ def _status_page_reason(html: str) -> str:
 class WechatAdapter(SourceBase):
     name = "wechat"
     needs_credentials = False  # Layer A needs no creds; Layer B is optional
-    explicit_only = "walled(微信公众号);命名钻取 (omniseek_search 单源 raw) 才调,不进广搜"
+    stability = "scrape"   # public article pages, no login, no browser, although this file is in walled/
+    explicit_only = ("reads one WeChat article by its address; its search covers only the accounts an RSS bridge "
+                     "follows, so it is asked by name")
     # This adapter OWNS mp.weixin.qq.com (the zhihu / xiaomuchong / youtube pattern). Without the
     # declaration a declined article fell through to the generic web renderer (plain fetch, then
     # Jina), whose "anti-bot challenge (via=jina)" verdict replaced this adapter's real reason: on
@@ -262,7 +282,9 @@ class WechatAdapter(SourceBase):
             # #publish_time are absent too. Returning None here made omniseek_read fall
             # through to the generic web fetcher, which yields only page furniture
             # ("知道了 / 微信扫一扫 / 分享 / 收藏") and no post text.
-            return WechatAdapter._parse_short_post(url, soup)
+            # A picture post (图片消息: a few pictures plus a caption) has no container either; its
+            # og:title is a real, often short, headline, so it is tried first.
+            return WechatAdapter._parse_picture_post(url, html, soup) or WechatAdapter._parse_short_post(url, soup)
 
         # Clean up: remove script/style/img placeholders
         for unwanted in body_el.select("script, style, .qr_code_pc_outer, .reward_area"):
@@ -275,7 +297,7 @@ class WechatAdapter(SourceBase):
                 img["src"] = real_src
 
         try:
-            body_md = html_to_md(str(body_el), heading_style="ATX").strip()
+            body_md = html_to_md(str(body_el))
         except Exception:  # noqa: BLE001
             body_md = body_el.get_text("\n", strip=True)
 
@@ -296,6 +318,51 @@ class WechatAdapter(SourceBase):
                 "account_name": account,
                 "author_name": author_name,
                 "raw": jsonsafe(str(body_el)),
+            },
+        )
+
+    @staticmethod
+    def _parse_picture_post(url: str, html: str, soup: BeautifulSoup) -> Optional[Document]:
+        """Build a document for a WeChat picture post (图片消息, item_show_type 8).
+
+        Measured 2026-12-22 on /s/xdHGAZnNLyynPLf38Z26GA: HTTP 200, no #js_content element, the
+        caption is the script string content_noencode (an HTML fragment, newlines kept), the pictures
+        are picture_page_info_list. In each picture's object the picture's own cdn_url is the one
+        followed by width; watermark_info and share_cover carry other copies of it.
+
+        Returns None when the page has no picture list or no caption, so a short post and a status
+        page are judged as before.
+        """
+        start = html.find("picture_page_info_list: [")
+        caption = _PICTURE_CAPTION.search(html)
+        if start < 0 or caption is None:
+            return None
+        end = html.find("locationlist:", start)
+        pictures = [unescape(_js_text(m)) for m in
+                    _PICTURE_URL.findall(html[start:end if end > 0 else start + 200_000])]
+        body = _js_text(caption.group(1)).strip()
+        if not pictures or not body:
+            return None
+
+        og = soup.select_one('meta[property="og:title"]')
+        account = _PICTURE_ACCOUNT.search(html)
+        account_name = _js_text(account.group(1)).strip() if account else ""
+        posted = _PICTURE_POSTED.search(html)
+        text = html_to_md(body.replace("\n", "<br>"))
+        shown = "\n".join(f"![图 {n}]({src})" for n, src in enumerate(pictures, 1))
+        return Document(
+            source="wechat",
+            source_id=_wx_source_id(url),  # one id per article, whatever the share params (recall key)
+            url=url,
+            title=(og.get("content") or "").strip() if og else "(no title)",
+            content=f"{text}\n\n{shown}",
+            author=account_name or None,
+            date=to_utc(int(posted.group(1))) if posted else None,
+            media=pictures,
+            metadata={
+                "account_name": account_name or None,
+                "author_name": None,
+                "post_kind": "picture",  # distinguishes 图片消息 from a 图文 article and 短内容
             },
         )
 

@@ -50,7 +50,9 @@ _JUDGE_INSTRUCTIONS = (
     "fabrication, not structure. A recall overlap of 0 is equally consistent with new "
     "information, a new language/paraphrase, OR fabrication -- require corroborating body "
     "content. A too-clean probe on a first-seen or query-driven host is a UA-sniff risk. "
-    "stage4_live is the real parse through the proposed family. web_baseline_request lists "
+    "stage4_live counts the probed page: parsed_via names the parser (the family's own parse code "
+    "under proposed_config_row, or the generic mode probe for a family that does not read the url). "
+    "web_baseline_request lists "
     "queries derived from the source's OWN item titles; YOU run web search for them and fold the "
     "results into baseline_ref -- the code did NOT run web search. The DECISION POSTURE to apply "
     "is given separately in policy_posture (operator data)."
@@ -170,9 +172,11 @@ def _stage2_dedup(candidate: dict) -> dict:
 
 
 def _stage4_live(candidate: dict) -> dict:
-    """Real parse through the proposed family via fetch_one. live_reached (a source claimed the
-    URL / the fetch returned) is distinct from fetched_ok (docs came back). It sends nothing itself:
-    it reads the probe the caller already ran (bounded, server._abounded)."""
+    """The parse of the probed page. live_reached (the fetch returned) is distinct from fetched_ok
+    (items came back). For a family that parses the candidate url itself (rss, news_scraper,
+    page_watch) the count is that family's own parse of the probed bytes under the proposed row
+    (probe.family_parse; parsed_via names the parser); otherwise it is the generic mode probe's count. It sends nothing itself: it reads the probe the caller already ran (bounded,
+    server._abounded)."""
     family = (candidate.get("proposed_family") or "other").lower()
     row = _proposed_config_row(candidate)
     result = {
@@ -183,41 +187,38 @@ def _stage4_live(candidate: dict) -> dict:
         "parse_error": None,
         "family_dryrun": _family_dryrun(family, row),
     }
-    # phase 1 does NOT register the candidate live (no overlay loader). We can only DRY-RUN: report
-    # the exact config row the family loader would consume. A genuine live parse requires the
-    # row to be registered, which phase 1 deliberately does not do. So fetched_ok stays False here
-    # unless a probe already fetched the URL (probe_reached) -- which we surface as live_reached.
+    # The candidate is not registered live here: family_dryrun reports the row the loader would
+    # consume, and the counts come from the probe's one fetch (probe_reached -> live_reached).
     probe = candidate.get("_probe_cache") or {}
     if probe.get("probe_reached"):
         result["live_reached"] = True
+        fam = probe.get("family_parse")
+        if fam:
+            # The proposed row (draft.row, else the thin row) through the family's own parse code, over
+            # the bytes the probe fetched: the count the admitted source would yield from that page.
+            result["parsed_via"] = fam.get("via")
+            result["entries_parsed"] = fam.get("entries_parsed") or []
+            result["entries_not_probed"] = fam.get("entries_not_probed") or []
+            result["parse_error"] = fam.get("parse_error")
+            titles = fam.get("sample_titles") or []
+            result["fetched_ok"] = bool(fam.get("item_count"))
+            result["parsed_doc_count"] = fam.get("item_count") or 0
+            result["sample_parsed_titles"] = titles[:5]
+            return result
+        result["parsed_via"] = "generic mode probe"
         diff = probe.get("diff") or {}
         titles = diff.get("sample_titles") or []
-        if titles:
-            result["fetched_ok"] = True
-            result["parsed_doc_count"] = diff.get("item_count") or len(titles)
-            result["sample_parsed_titles"] = titles[:5]
+        count = diff.get("item_count") or len(titles)
+        result["fetched_ok"] = bool(count)
+        result["parsed_doc_count"] = count
+        result["sample_parsed_titles"] = titles[:5]
     return result
 
 
 def _proposed_config_row(candidate: dict) -> Optional[dict]:
-    """Build the exact one-line config row the proposed family loader would consume."""
-    family = (candidate.get("proposed_family") or "other").lower()
-    name = candidate.get("name")
-    urls = candidate.get("urls") or []
-    desc = (candidate.get("rationale_text") or "")[:200] or name
-    if family == "rss":
-        return {"name": name, "description": desc, "feeds": urls}
-    if family == "news_scraper":
-        return {"name": name, "description": desc, "sites": [{"url": u} for u in urls]}
-    if family == "org_watch":
-        return {"name": name, "affiliations": candidate.get("affiliations") or [],
-                "description": desc, "regions": candidate.get("proposed_regions") or []}
-    if family == "page_watch":
-        return {"name": name, "label": name, "url": urls[0] if urls else ""}
-    if family == "search_index":
-        host = urlparse(urls[0]).hostname if urls else ""
-        return {"name": name, "description": desc, "site": host or ""}
-    return None
+    """The exact one-line config row the proposed family loader would consume (candidates.config_row:
+    the draft.row, else a thin row from the urls)."""
+    return _cand.config_row(candidate)
 
 
 def _family_dryrun(family: str, row: Optional[dict]) -> str:
@@ -315,7 +316,8 @@ def build_packet_for(cand: dict) -> dict:
                    "staged row stages to the operator. (phase 1.5 overlay loader required to ever flip "
                    "this true.)"),
         "proposed_config_row": row,
-        "config_file": _apply._FAMILY_CONFIG_FILE.get(family),
+        "config_file": (_apply._DECLARATIVE_CONFIG_FILE if _apply._looks_declarative(row)
+                        else _apply._FAMILY_CONFIG_FILE.get(family)),
     }
 
     packet = {

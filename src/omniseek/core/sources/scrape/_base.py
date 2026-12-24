@@ -311,6 +311,9 @@ class BaseScrapeAdapter(SourceBase):
                 except Exception as exc:  # noqa: BLE001 -- malformed payload -> [] (mirror search)
                     logger.warning("%s: async _to_documents failed: %s", self.name, exc)
                     return []
+                if not cached:
+                    await self._anote_unread(raw)
+                    return []                                          # failure -> [], NOT cached
                 await anyio.to_thread.run_sync(
                     functools.partial(cache.set_docs, key, cached, ttl=self._fetch_ttl()), limiter=portal.IO_LANE)
             return self._scored(cached, query)                         # pure CPU, on loop
@@ -326,11 +329,37 @@ class BaseScrapeAdapter(SourceBase):
         except Exception as exc:  # noqa: BLE001 -- malformed payload -> [] (mirror search)
             logger.warning("%s: async _to_documents failed: %s", self.name, exc)
             return []
+        if not docs and await self._anote_unread(raw):
+            return []                                                  # failure -> [], NOT cached
         if self.rank and docs:
             docs = self._rank(docs, query)                             # pure CPU, on loop
         await anyio.to_thread.run_sync(                                # disk write OFF loop
             functools.partial(cache.set_docs, key, docs, ttl=self.cache_ttl), limiter=portal.IO_LANE)
         return docs
+
+    async def _awhy_unread(self, raw: Any) -> Optional[str]:
+        """Why an answer that came back and gave no document is a failure, or None when it simply holds
+        nothing for the query: a bot check served as an ordinary page, or a listing that is the same
+        whatever is asked (``query_independent``) of which nothing could be read. mpnp_draws was empty for
+        months twice (2026-07 a 415, 2026-12 a bot check with HTTP 200) while its health read OK."""
+        html = raw[0] if isinstance(raw, tuple) else raw
+        if isinstance(html, str) and html.strip():
+            from omniseek.core import web_fallback
+            shows = await anyio.to_thread.run_sync(web_fallback.page_challenge, html, limiter=portal.IO_LANE)
+            if shows:
+                return f"the site answered a bot check, not its page (it shows {shows!r})"
+        if self.query_independent:
+            return "the page came back and nothing on it could be read: its layout has changed"
+        return None
+
+    async def _anote_unread(self, raw: Any) -> bool:
+        """Note ``_awhy_unread`` as this source's failure; False when there is nothing to note."""
+        why = await self._awhy_unread(raw)
+        if why:
+            logger.warning("%s: %s", self.name, why)
+            url = self.search_url if self.search_url and "{" not in self.search_url else None
+            diag.note(f"{self.name}.page", url=url, exc=RuntimeError(why))
+        return bool(why)
 
     @staticmethod
     def _rank(docs: list[Document], query: str) -> list[Document]:
@@ -384,12 +413,16 @@ class BaseScrapeAdapter(SourceBase):
 
     async def ahealth_check(self) -> tuple[bool, str]:
         """Default probe: a cheap fetch with a trivial query proves the
-        endpoint answers. Override for a lighter/different liveness signal (e.g. an
+        endpoint answers; a page must also be the page (``_awhy_unread``), and a listing that is the same
+        whatever is asked must have something on it. Override for a lighter/different liveness signal (e.g. an
         API ``/info`` endpoint or a quota readout)."""
         try:
             raw, why = await self._ahealth_fetch("test", fallback="no payload without an observed egress failure")
+            if raw is None:
+                return False, why
+            html = raw[0] if isinstance(raw, tuple) else raw
+            if isinstance(html, str) and not (self.query_independent and await self._aparse(raw, "", 1, len(html))):
+                why = await self._awhy_unread(raw) or ""
         except Exception as exc:  # noqa: BLE001
             return False, f"{type(exc).__name__}: {str(exc)[:80]}"
-        if raw is None:
-            return False, why
-        return True, "OK"
+        return (False, why) if why else (True, "OK")

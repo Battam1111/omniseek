@@ -69,10 +69,10 @@ def fast(callback):
 # 'fast' tightened 2026-06-14 (operator: compress xhs human delays to ~2-3s total). Magnitudes
 # roughly halved, but the two anti-detection essentials are KEPT: (1) JITTER — lognormal spread +
 # uniform ranges with non-zero floors, so no delay is ever a fixed constant (a metronomic cadence
-# was the ORIGINAL 小红书 ban signature, see module header); (2) the call STRUCTURE — dwell on load,
+# is itself a robot's signature, see module header); (2) the call STRUCTURE — dwell on load,
 # pause between actions, settle after scroll — stays, only shorter. Only 'fast' changes, so only
 # xiaohongshu (the sole operator-cleared source) is affected; 'safe' (every other CDP source +
-# the 大号 9222 sessions) is byte-for-byte untouched.
+# the sessions on 9222) is byte-for-byte untouched.
 _DWELL = {"safe": (1.7, 0.45, 3.0, 15.0), "fast": (-0.6, 0.4, 0.2, 1.1)}
 _ACTION = {"safe": (0.35, 0.5, 0.8, 4.0), "fast": (-1.0, 0.4, 0.1, 0.6)}
 _SHORT = {"safe": (0.2, 0.9), "fast": (0.03, 0.13)}

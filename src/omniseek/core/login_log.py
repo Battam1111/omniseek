@@ -25,7 +25,6 @@ Nothing here raises: a failed write is logged at debug and the caller goes on.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import os
@@ -34,6 +33,7 @@ from datetime import datetime
 from typing import Any
 
 from omniseek import where
+from omniseek.core import _flock
 
 log = logging.getLogger(__name__)
 
@@ -108,11 +108,11 @@ def _locked():
     d.mkdir(parents=True, exist_ok=True)
     fd = os.open(d / _LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _flock.lock(fd)
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _flock.unlock(fd)
         finally:
             os.close(fd)
 
@@ -147,6 +147,17 @@ def _mark(account: str, verdict: str, source: str) -> None:
             _write_down(down)
     except Exception as exc:  # noqa: BLE001
         log.debug("login-down not updated (%s): %r", account, exc)
+
+
+def label_of(source: str) -> str:
+    """The site as a person calls it (``知乎``), for a message to one; the source's own name when it has no account."""
+    return account_of(source).split("@", 1)[0] or source
+
+
+def is_down(source: str) -> bool:
+    """True while ``source``'s account stands logged out: an "out" verdict, and no "in" since."""
+    account = account_of(source)
+    return bool(account) and account in _read_down()
 
 
 def claim_push(source: str) -> bool:

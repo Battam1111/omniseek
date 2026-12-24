@@ -67,5 +67,14 @@
   ],
   "cache_ttl": 10800,
   "url_pattern": "(baseten\\.co|aisi\\.gov\\.uk|apolloresearch\\.ai|sensetime\\.com|peytonjones\\.org)"
+ },
+ {
+  "name": "neurips_blog",
+  "description": "NeurIPS 官方博客最新博文 (标题、日期、链接): 获奖公告 (如 Sejnowski-Hinton Prize)、各 track 评审回顾、投稿与评审政策、newsletter. 读 neurips.cc 首页服务端渲染的 \"Latest NeurIPS Blog Entries\" 列表 (最新 6 篇), 不读 blog.neurips.cc: 那台主机对眼的出口开着 JS 人机校验 (见 ml_conferences). 只有标题、日期、链接, 没有正文; 文章链接指 blog.neurips.cc, 校验开着时读不了全文. 与 ml_conferences (ICML / ICLR 博客) 互补.",
+  "sites": [
+   {"url": "https://neurips.cc/", "css": {"item": "div.rssfeed-modern a.rssfeed-item", "title": ".rssfeed-title", "date": ".rssfeed-date"}}
+  ],
+  "cache_ttl": 21600,
+  "url_pattern": null
  }
 ]

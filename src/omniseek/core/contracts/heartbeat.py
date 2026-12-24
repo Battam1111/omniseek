@@ -17,7 +17,7 @@ from omniseek.core.contracts.build_identity import validate_build_id
 
 
 _CONTRACTS_DIR = Path(__file__).resolve().parent
-_SCHEMA_PATH = _CONTRACTS_DIR / "scheduler-heartbeat-v1.json"
+_SCHEMA_PATH = _CONTRACTS_DIR / "scheduler_heartbeat.json"
 
 
 @dataclass(frozen=True)

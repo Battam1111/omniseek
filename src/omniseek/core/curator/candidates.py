@@ -23,6 +23,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 from omniseek.core import cache
 from omniseek import where
@@ -255,6 +256,39 @@ def add(candidate: dict) -> str:
             rows[idx] = row
         _save_all(rows)
     return cid
+
+
+def draft_row(cand: dict) -> Optional[dict]:
+    """The submitter's whole config row (``draft.row``), or None when the candidate carries none."""
+    draft = cand.get("draft")
+    row = draft.get("row") if isinstance(draft, dict) else None
+    return row if isinstance(row, dict) else None
+
+
+def config_row(cand: dict) -> Optional[dict]:
+    """The exact one-line config row the proposed family loader would consume: the submitter's whole
+    draft.row when the candidate carries one (selectors, json calls, path filters and the rest ride in
+    it), else a thin row built from the candidate's urls. None for a family with no row template."""
+    row = draft_row(cand)
+    if row is not None:
+        return row
+    family = (cand.get("proposed_family") or "other").lower()
+    name = cand.get("name")
+    urls = cand.get("urls") or []
+    desc = (cand.get("rationale_text") or "")[:200] or name
+    if family == "rss":
+        return {"name": name, "description": desc, "feeds": urls}
+    if family == "news_scraper":
+        return {"name": name, "description": desc, "sites": [{"url": u} for u in urls]}
+    if family == "org_watch":
+        return {"name": name, "affiliations": cand.get("affiliations") or [],
+                "description": desc, "regions": cand.get("proposed_regions") or []}
+    if family == "page_watch":
+        return {"name": name, "label": name, "url": urls[0] if urls else ""}
+    if family == "search_index":
+        host = urlparse(urls[0]).hostname if urls else ""
+        return {"name": name, "description": desc, "site": host or ""}
+    return None
 
 
 def get(cid: str) -> Optional[dict]:

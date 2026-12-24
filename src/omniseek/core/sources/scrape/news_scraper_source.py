@@ -10,7 +10,10 @@ like an article, optionally narrowed by a per-site ``path_contains`` filter.
 A site whose list is filled by its page's own JSON call names that call instead
 (``"json": {"endpoint", "items", "title"?, "link"?, "text"?, "date"?, "tz"?}``: ``items`` the dotted path of
 the list, ``link`` a field or a "{field}" template, ``tz`` the hours ahead of UTC of a date written without
-one); its items carry the text and the date the call gives. A page that only bounces (a meta refresh) is
+one); its items carry the text and the date the call gives. A page whose list is marked up as a list
+(a server-rendered widget whose links do not look like articles, with a date beside each) names its
+selectors instead (``"css": {"item", "title"?, "date"?}``: ``item`` an anchor or a block holding one,
+``title`` and ``date`` inside it; neurips.cc's "Latest NeurIPS Blog Entries"). A page that only bounces (a meta refresh) is
 followed once. ``"render": true`` loads a page in the shared CDP Chrome: no row needs it any more
 (2026-12-02: gter, HKSTP, NTU and ITIB moved to their JSON calls and to the page the refresh names).
 Adding a site is a one-row JSON edit (like rss_bundles).
@@ -205,6 +208,26 @@ def _extract_links(html: str, base: str, path_contains: Optional[str]) -> list[d
     return out
 
 
+def _css_items(html: str, s: dict) -> list[dict]:
+    """The items of a ``css`` site's page: one per ``item`` element that holds a link and a title. Pure."""
+    spec = s["css"]
+    out: list[dict] = []
+    for el in BeautifulSoup(html, "lxml").select(spec["item"]):
+        a = el if el.name == "a" and el.get("href") else el.find("a", href=True)
+        t = (el.select_one(spec["title"]) if spec.get("title") else None) or a
+        d = el.select_one(spec["date"]) if spec.get("date") else None
+        title = t.get_text(" ", strip=True) if t else ""
+        if a and title:
+            out.append({"title": title, "url": urljoin(s["url"], a["href"].strip()),
+                        "date": _date(d.get_text(" ", strip=True)) if d else None})
+    return out
+
+
+def _page_items(html: str, s: dict) -> list[dict]:
+    """The items of one fetched page: by the site's ``css`` selectors, else the headline-link heuristic. Pure."""
+    return _css_items(html, s) if s.get("css") else _extract_links(html, s["url"], s.get("path_contains"))
+
+
 def _extract_pages(sites: list, pages: list) -> list[dict]:
     """Every page of a row, in site order (pure CPU: run through aparse, the process lane for a long
     parse). A ``json`` site's entry is its items already."""
@@ -213,7 +236,7 @@ def _extract_pages(sites: list, pages: list) -> list[dict]:
         if isinstance(html, list):
             items.extend(html)
         elif html:
-            items.extend(_extract_links(html, s["url"], s.get("path_contains")))
+            items.extend(_page_items(html, s))
     return items
 
 
@@ -230,7 +253,7 @@ class _ScrapeSite(SourceBase):
                  url_pattern: Optional[str] = None, explicit_only=False) -> None:
         self.name = name
         self.description = description
-        self.sites = sites  # list of {"url": str, "path_contains"?: str, "json"?: dict, "render"?: bool}
+        self.sites = sites  # list of {"url": str, "path_contains"?: str, "json"?: dict, "css"?: dict, "render"?: bool}
         self.cache_ttl = cache_ttl
         self.url_pattern = url_pattern
         self.explicit_only = explicit_only  # row-declared: True / reason string / absent
@@ -346,7 +369,7 @@ class _ScrapeSite(SourceBase):
                     return True, f"OK (list API; {len(self.sites)} site(s), first yields items)"
                 continue
             html = await _arender(s["url"]) if s.get("render") else await _aget(s["url"])
-            if html and await aparse(len(html), _extract_links, html, s["url"], s.get("path_contains")):
+            if html and await aparse(len(html), _page_items, html, s):
                 return True, f"OK (scrape; {len(self.sites)} site(s), first yields items)"
         return False, f"0 items from {len(self.sites)} site(s) (JS-rendered? selector drift?)"
 

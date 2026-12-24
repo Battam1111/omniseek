@@ -13,6 +13,7 @@ import contextvars
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -22,7 +23,7 @@ from typing import Any, Optional
 import anyio
 from platformdirs import user_cache_dir
 
-from omniseek.core import _guard, portal
+from omniseek.core import _guard, _probe, diag, portal
 from omniseek.core import filters as _filters
 
 # OMNISEEK_CACHE_DIR moves the whole cache elsewhere. The service leaves it unset; a test or one-off
@@ -60,8 +61,8 @@ def set_refresh_margin(seconds: float) -> None:
     _refresh_margin_var.set(max(0.0, float(seconds)))
 
 
-# Per-thread "cache-only" flag: when set, the live egresses (http._arequest_capped + cdp_call)
-# short-circuit (return None / raise), so a search reads ONLY warm cache and does ZERO live work.
+# Per-thread "cache-only" flag: when set, every way out of OmniSeek refuses (``not_kept`` below), so a
+# search reads ONLY warm cache and does ZERO live work.
 # This is the basis of the cache_only=True pickup: pick up walled results that have self-warmed after a fire,
 # WITHOUT re-firing a still-cold source (no extra CDP nav / account traffic; poll-safe). The
 # adapter always checks the cache BEFORE an egress, so a warm source returns normally; only a
@@ -75,6 +76,25 @@ def set_cache_only(value: bool) -> None:
 
 def cache_only() -> bool:
     return _cache_only_var.get()
+
+
+NOT_KEPT = "cache_only"   # the diag helper of the note below
+
+
+class CacheOnlyMiss(RuntimeError):
+    """A cache-only call came to something nothing is kept for. Nothing was sent."""
+
+
+def not_kept(url: Optional[str] = None) -> CacheOnlyMiss:
+    """What a way out of OmniSeek says in cache-only mode instead of sending: noted for the running source, so its
+    empty answer reads "nothing kept yet" (``fetcher`` lists it in ``_meta.not_kept``), never "nothing found" or a
+    failure of the site. Raise it, or return None where a helper's contract is None on failure. The gates every
+    request passes (``_guard``) raise it too, so a way out added later sends nothing either. Until 2026-12-25 the
+    direct layer, OpenAlex, Semantic Scholar, curl and yt-dlp did not look at the flag: a collect went out to the
+    sites, and spent OpenAlex's daily budget."""
+    exc = CacheOnlyMiss("nothing is kept for this yet, and a cache-only call sends nothing")
+    diag.note(NOT_KEPT, url=url, exc=exc)
+    return exc
 
 
 def _key_path(key: str) -> Path:
@@ -115,6 +135,8 @@ def _read(key: str, margin: float = 0.0) -> Optional[Any]:
     # entry is served untouched. margin 0 (the default) collapses this to the plain TTL check.
     if data.get("expires_at", 0) < time.time() + margin:
         return None
+    if data.get("why"):
+        diag.again(data["why"])   # this empty was kept with its reason (see ``set``)
     return data.get("value")
 
 
@@ -162,36 +184,55 @@ def set(key: str, value: Any, ttl: Optional[int] = None, *,  # noqa: A001 (shado
 
     FLOOR: an EMPTY value (see _is_empty) is capped to EMPTY_TTL_CAP unless ``authoritative_empty=True``.
     The safe default is that an un-vouched empty self-heals fast rather than masking a transient outage;
-    pass authoritative_empty=True only for a GENUINE no-result answer you want remembered long."""
+    pass authoritative_empty=True only for a GENUINE no-result answer you want remembered long.
+
+    An empty kept that briefly is kept with what the source noted before it came back empty (a login page, a
+    bot check, a timeout): whoever reads it back is told the same, not that nothing was found.
+    Two answers are not kept at all, for an empty one left here would be the next live search's answer: any in
+    cache-only mode (nobody was asked), and an empty one when a gate of OmniSeek turned a request of this source
+    call away (its caller's time was up, say, and the site was not asked)."""
+    if _cache_only_var.get() or (_is_empty(value) and _probe.held_so_far()):
+        return
     eff_ttl = ttl or DEFAULT_TTL
     if _is_empty(value) and not authoritative_empty:
         eff_ttl = min(eff_ttl, EMPTY_TTL_CAP)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     path = _key_path(key)
     payload = {"expires_at": time.time() + eff_ttl, "value": value}
+    if _is_empty(value) and eff_ttl <= EMPTY_TTL_CAP and (why := diag.so_far()):
+        payload["why"] = why[-5:]
     _atomic_write_text(path, json.dumps(payload, default=str, ensure_ascii=False))
     _end_flight(path, filled=True)   # a caller waiting on this key reads what was just written
 
 
+_EXPIRY = re.compile(r'\{"expires_at": (\d+(?:\.\d+)?)')   # how ``set`` begins a file
+
+
+def _is_dead(path: Path, now: float) -> bool:
+    """Whether a file of the cache is of no more use: its time is up (read from its first bytes: together the
+    files are over a hundred megabytes), it is not one ``set`` wrote, or it is what a killed write left."""
+    if path.suffix == ".tmp":
+        return path.stat().st_mtime < now - 3600
+    with open(path, encoding="utf-8", errors="replace") as f:
+        expiry = _EXPIRY.match(f.read(64))
+    return expiry is None or float(expiry[1]) < now
+
+
 def clear_expired() -> int:
-    """Delete cache files whose TTL has passed. The TTL only gates READS; expired
-    files otherwise sit on disk forever, so a long-lived host slowly accumulates
-    dead JSON. Called at service startup (serve_http). Returns count removed."""
+    """Delete the cache files nobody will read again (``_is_dead``). The TTL only gates READS; expired
+    files otherwise sit on disk forever, and every search adds its own. Called when the HTTP service or a
+    server an app starts over stdio comes up, and once a day in the service. Returns count removed."""
     if not CACHE_DIR.exists():
         return 0
     now = time.time()
     removed = 0
-    for f in CACHE_DIR.glob("*.json"):
+    for f in (*CACHE_DIR.glob("*.json"), *CACHE_DIR.glob("*.tmp")):
         try:
-            expired = json.loads(f.read_text(encoding="utf-8")).get("expires_at", 0) < now
-        except (OSError, json.JSONDecodeError):
-            expired = True  # unreadable/corrupt: treat as dead
-        if expired:
-            try:
+            if _is_dead(f, now):
                 f.unlink()
                 removed += 1
-            except OSError:
-                pass
+        except OSError:
+            pass   # gone already, or another process has it open: the next pass looks again
     return removed
 
 
@@ -221,7 +262,8 @@ def make_key(*parts: str) -> str:
 # Inside a ``flight_scope`` (the fetcher opens one around every source call) a cache miss on a fetch
 # result (``aget_docs`` / ``aget_once`` and their sync entries) is single-flight: the first caller of a key
 # fetches it, every other caller of the same key waits for that fetch and reads what it wrote. The wait
-# ends at the waiter's own deadline (``_guard.current_deadline``): past it the waiter goes on as it
+# ends at the waiter's own deadline for the answer (``_guard.current_answer_deadline``: the gates' deadline,
+# or a broad sweep's longer one for a paper source it waits for): past it the waiter goes on as it
 # would have before (fetches itself, and the gates refuse it if its time is up), so no number is
 # chosen here; a caller with no deadline does not wait. A leader's flight ends when it writes the key
 # (``set``) or when its scope ends (the source call returned, written or not); a waiter whose leader
@@ -302,7 +344,7 @@ def _join(key: str) -> Optional[_Flight]:
 
 
 def _time_left() -> Optional[float]:
-    d = _guard.current_deadline()
+    d = _guard.current_answer_deadline()
     return None if d is None else d - time.monotonic()
 
 
@@ -320,7 +362,7 @@ async def _await_flight(key: str) -> Optional[Any]:
                 return None
             await anyio.sleep(_guard._ADMISSION_POLL_S)
         if fl.filled:
-            value = await anyio.to_thread.run_sync(_read, key, limiter=portal.IO_LANE)
+            value = await anyio.to_thread.run_sync(_read, key, limiter=portal.CACHE_LANE)
             if value is not None:
                 return value
 
@@ -343,6 +385,14 @@ def _read_docs(key: str):
     return None if cached is None else _to_docs(cached)
 
 
+def read_docs_written_within(age_s: float, key: str, ttl: float):
+    """The documents a ``set_docs(key, ..., ttl=ttl)`` wrote less than ``age_s`` ago, for a caller asking for
+    fresh data too: for a source that publishes a whole file once a month or a year, where a copy of
+    today is as fresh as another download."""
+    raw = _read(key, ttl - age_s)
+    return None if raw is None else _to_docs(raw)
+
+
 async def aget_docs(key: str):
     """Return a cached ``list[Document]`` if present + fresh, else None.
 
@@ -351,7 +401,7 @@ async def aget_docs(key: str):
     fetching it a second time; otherwise this caller becomes the one that fetches it. The first read
     runs in a worker thread (disk IO off the loop), the wait for another caller's fetch on the loop
     (no worker thread blocks on it)."""
-    cached = await anyio.to_thread.run_sync(_read_docs, key, limiter=portal.IO_LANE)
+    cached = await anyio.to_thread.run_sync(_read_docs, key, limiter=portal.CACHE_LANE)
     if cached is not None:
         return cached
     raw = await _await_flight(key)
@@ -367,7 +417,7 @@ async def aget_once(key: str) -> Optional[Any]:
     """``get`` with the single flight of ``aget_docs``: for a cached fetch result (a raw payload) whose
     key is always written after a successful fetch. Never for a state key that a fetch may leave
     unwritten (a caller would wait for nothing). First read in a worker thread, the wait on the loop."""
-    hit = await anyio.to_thread.run_sync(get, key, limiter=portal.IO_LANE)
+    hit = await anyio.to_thread.run_sync(get, key, limiter=portal.CACHE_LANE)
     if hit is not None:
         return hit
     return await _await_flight(key)
@@ -409,8 +459,27 @@ def set_docs(key: str, docs, ttl: Optional[int] = None, empty_ttl: Optional[int]
 URL_READ_TTL = 3600
 
 # A doc carrying one of these flags is a stand-in (a search snippet, a generic read standing in for the
-# owning adapter that failed, a partial archive copy): an honest answer for this call, never one to reuse.
-_URL_READ_DEGRADED = ("body_needs_read", "fulltext_fallback", "owner_adapter_missed", "partial")
+# owning adapter that failed, a partial archive copy) or lost a part to a passing failure (comment pages
+# or a forum discussion that did not come back, a caption track or the video's metadata that could not be
+# fetched): an honest answer for this call, never one to reuse.
+_URL_READ_DEGRADED = ("body_needs_read", "fulltext_fallback", "owner_adapter_missed", "partial",
+                      "comments_incomplete", "discussion_incomplete", "transcript_incomplete",
+                      "metadata_unavailable")
+
+
+def url_read_cacheable(doc) -> bool:
+    """A read worth keeping: a document with a non-empty body, no stand-in flag, and not one that came
+    back without its full text (``metadata.fulltext`` False) unless the adapter says the upstream has
+    none to give (``metadata.fulltext_lasting``: no PDF behind the link, no text layer, no HTML version).
+    An abstract that stands in for a full text blocked by a 429, a timeout, a 5xx or a missing login
+    would otherwise answer every read of the link for URL_READ_TTL. Judged again on every hit
+    (``fetcher.afetch_url_with_reason``), so a copy kept before this rule is read again, not handed back."""
+    if doc is None or not (getattr(doc, "content", "") or "").strip():
+        return False
+    meta = getattr(doc, "metadata", None) or {}
+    if meta.get("fulltext") is False and not meta.get("fulltext_lasting"):
+        return False
+    return not any(meta.get(flag) for flag in _URL_READ_DEGRADED)
 
 
 def url_read_key(url: str, variant: str = "") -> str:
@@ -423,14 +492,6 @@ def url_read_key(url: str, variant: str = "") -> str:
     parts = urlsplit(str(url).strip())
     norm = urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, ""))
     return make_key("url_read", norm, variant) if variant else make_key("url_read", norm)
-
-
-def url_read_cacheable(doc) -> bool:
-    """A read worth keeping: a document with a non-empty body and no stand-in flag."""
-    if doc is None or not (getattr(doc, "content", "") or "").strip():
-        return False
-    meta = getattr(doc, "metadata", None) or {}
-    return not any(meta.get(flag) for flag in _URL_READ_DEGRADED)
 
 
 def get_url_read(url: str, variant: str = ""):

@@ -163,9 +163,10 @@ class PageWatchAdapter(SourceBase):
             source="page_watch",
             source_id=f"{row['name']}:{fp}",
             url=row["url"],
-            title=f"{row['label']} · 内容指纹 {fp}",
+            title=f"{row['label']} · content fingerprint {fp}",
             content=(text[:_MAX_CHARS] + ("…" if len(text) > _MAX_CHARS else "")
-                     + "\n\n(此文档代表该页当前内容版本; 指纹变化 = 页面已被改动, 打开 URL 看现行规则)"),
+                     + "\n\n(This is the page as it is now. A changed fingerprint means the page was edited: open "
+                       "its URL for the rules in force.)"),
             tags=["page-watch"] + (row.get("regions") or []),
             metadata={"page": row["name"], "fingerprint": fp, "chars": len(text),
                       "note": row.get("note", "")},

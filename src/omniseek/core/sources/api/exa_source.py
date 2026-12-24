@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 _API = "https://api.exa.ai/search"
 _TTL = 3600
 
+auth.register_template("exa", {
+    "api_key": "", "_help": "Search through Exa, which bills by the search: https://dashboard.exa.ai/api-keys"})
+
 # Exa bills a credit per /search call and exposes NO zero-credit liveness endpoint (the only
 # API surface in this client is the billed search), so the health probe MUST be a real search.
 # Cache + single-flight it: before this, health_check fired a fresh billed search on every
@@ -61,6 +64,7 @@ async def _aprobe(key: str, timeout: int) -> tuple[Optional[bool], str]:
 class ExaAdapter(SourceBase):
     name = "exa"
     needs_credentials = True
+    key_file = "exa"
     kind = "proxy"
     explicit_only = "Exa neural/semantic web search (spends an API credit per call)"
     description = (
@@ -152,7 +156,7 @@ class ExaAdapter(SourceBase):
     async def ahealth_check(self) -> tuple[Optional[bool], str]:
         key = self._key()
         if not key:
-            return False, f"no api_key ({where.show(where.credentials())}/exa.json)"
+            return False, auth.no_key("exa")
         # Delegate to the shared TTL-cached single-flight probe so the 6-hourly sweep + every
         # agent omniseek_health_check collapse to ONE billed search per window, not one credit each.
         return await _ahealth(key)

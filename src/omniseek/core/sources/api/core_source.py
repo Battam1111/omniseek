@@ -58,13 +58,8 @@ TIMEOUT = 30
 # (https://api.core.ac.uk/docs/v3, the search operation's `limit` parameter); `offset` pages on.
 _PAGE_MAX = 100
 
-# Drop a credential template on first import (free registered key, see module docstring).
-auth.register_template(
-    "core",
-    {"_comment": "FREE registered key from https://core.ac.uk/services/api (no cost). "
-                 "The anonymous no-key tier is rate-walled and not usable.",
-     "api_key": ""},
-)
+auth.register_template("core", {
+    "api_key": "", "_help": "Full texts of open-access papers. Free: https://core.ac.uk/services/api"})
 
 # Global in-flight cap on CORE egress: api.core.ac.uk runs on ONE shared registered-key quota (free
 # tier ~5 req/10s). CORE bypasses the shared http helper (keyed source, direct httpx), so it had no
@@ -131,6 +126,7 @@ async def _acore_get(url: str, **kwargs):
 class CoreAdapter(BaseAPIAdapter):
     name = "core"
     needs_credentials = True
+    key_file = "core"
     description = (
         "CORE (core.ac.uk): largest open-access research aggregator; the ONLY eye "
         "paper source that returns the EXTRACTED FULL-TEXT body (work.fullText) + a "
@@ -212,7 +208,7 @@ class CoreAdapter(BaseAPIAdapter):
             if resp.status_code == 404:
                 # CORE's API has no work with this id: a settled "not there", the read ends here.
                 diag.note("core.fetch_url", url=url, status=404, final=True,
-                          body=f"CORE 上没有这篇（works/{core_id}，API 回 404）")
+                          body=f"CORE has no such paper (works/{core_id}: its API answers 404)")
                 return None
             resp.raise_for_status()
             work = resp.json()
@@ -227,7 +223,7 @@ class CoreAdapter(BaseAPIAdapter):
     async def ahealth_check(self) -> tuple[Optional[bool], str]:
         key = self._key()
         if not key:
-            return False, f"no api_key ({where.show(where.credentials())}/core.json)"
+            return False, auth.no_key("core")
         try:
             resp = await _acore_get(CORE_SEARCH, params={"q": "test", "limit": 1},
                              headers=self._headers(key), timeout=10,

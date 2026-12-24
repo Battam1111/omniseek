@@ -29,12 +29,11 @@ Four things, each answering an incident:
 from __future__ import annotations
 
 import atexit
-import fcntl
 import itertools
 import json
 import logging
 import os
-import select
+import queue
 import shutil
 import socket
 import subprocess
@@ -45,6 +44,7 @@ from pathlib import Path
 from typing import Optional
 
 from omniseek import procs, where
+from omniseek.core import _childlines, _flock
 
 log = logging.getLogger(__name__)
 
@@ -213,18 +213,19 @@ def _lockfile(path: Path) -> int:
 def _try_flock(path: Path) -> Optional[int]:
     fd = _lockfile(path)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return fd
+        if _flock.try_lock(fd):
+            return fd
     except OSError:
-        os.close(fd)
-        return None
+        pass
+    os.close(fd)
+    return None
 
 
 def _unflock(fd: Optional[int]) -> None:
     if fd is None:
         return
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        _flock.unlock(fd)
     finally:
         os.close(fd)
 
@@ -375,6 +376,7 @@ class _Worker:
     def __init__(self, proc: subprocess.Popen):
         self.proc = proc
         self.pid = proc.pid
+        self.answers = _childlines.ChildLines(proc.stdout, "asr-worker-answers")
         self.started = time.monotonic()
         self.jobs = 0
         self.peak_mb = 0.0
@@ -434,11 +436,10 @@ class Pool:
                 w.proc.wait(timeout=10)
         except Exception as exc:  # noqa: BLE001
             log.warning("asr: worker %d did not end cleanly (%s)", w.pid, exc)
-        for f in (w.proc.stdout, w.proc.stdin):
-            try:
-                f.close()
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            w.proc.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
         self.ended_at = time.monotonic()
         swept = {}
         try:
@@ -542,6 +543,7 @@ class Pool:
         limit_s = START_ALLOWANCE_S + max(audio_s, 1.0) * rtf_limit()
         req = dict(req, id=ticket.id)
         t0 = time.monotonic()
+        w.answers.drop()
         try:
             w.proc.stdin.write((json.dumps(req) + "\n").encode())
             w.proc.stdin.flush()
@@ -549,24 +551,21 @@ class Pool:
             self.counters["crashes"] += 1
             self._end("could not take the job", kill=True)
             raise JobError("the speech worker ended before it took the job; call again")
-        fd = w.proc.stdout.fileno()
-        buf = b""
         job_peak = 0.0
         while True:
-            ready, _, _ = select.select([fd], [], [], POLL_S)
-            if ready:
-                chunk = os.read(fd, 1 << 20)
-                if not chunk:
-                    code = w.proc.wait(timeout=10)
-                    self.counters["crashes"] += 1
-                    w.peak_mb = max(w.peak_mb, job_peak)
-                    self._end(f"crashed with exit code {code}")
-                    raise JobError(f"the speech worker crashed (exit code {code}) while transcribing; "
-                                   "nothing was cached, call again to retry")
-                buf += chunk
-                if b"\n" in buf:
-                    line = buf.split(b"\n", 1)[0]
+            try:
+                line = w.answers.take(POLL_S)
+            except queue.Empty:
+                pass
+            else:
+                if line is not None:
                     break
+                code = w.proc.wait(timeout=10)
+                self.counters["crashes"] += 1
+                w.peak_mb = max(w.peak_mb, job_peak)
+                self._end(f"crashed with exit code {code}")
+                raise JobError(f"the speech worker crashed (exit code {code}) while transcribing; "
+                               "nothing was cached, call again to retry")
             fp = _footprint_mb(w.pid)
             if fp is not None:
                 job_peak = max(job_peak, fp)
@@ -701,6 +700,8 @@ def _ensure_control() -> None:
         if _control_started:
             return
         _control_started = True
+        if not hasattr(socket, "AF_UNIX"):
+            return                 # Windows: Python has no Unix sockets there, and nothing outside asks
         path = _control_path()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)

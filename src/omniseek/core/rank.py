@@ -513,6 +513,17 @@ _ATTENTION = ("engagement", "citation")
 # re-running the replay with other pair weights on a newer recording (pw:<x>).
 PHRASE_WEIGHT = 0.10 / 0.85
 
+# The text scoring's stand-in when it runs out of its budget (fetcher._RANK_BUDGET_S; in a burst of
+# broad searches that is the wait for a slot of the process lane, 12-09 14:16: three searches in a row):
+# the same scoring and blend (text_scores, _merge_finish) over each document's title and the first
+# FALLBACK_BODY_CHARS characters of its body, on the event loop. Before, the documents came back in
+# source order, and the first source of that order with an answer took the whole top: ai_incidents, a
+# local index that answers at once with 8 incidents holding a common word ("report", "release"), took
+# all 8 places for "Qwen3.5 technical report Gated DeltaNet hybrid" and "Qwen4-35B-A3B release".
+# PROVISIONAL 500: the span _extract_hook reads the hook from (a lede or the head of an abstract).
+# Its cost on the event loop was measured on the two recorded batches of that search.
+FALLBACK_BODY_CHARS = 500
+
 
 def _heat(doc: Document) -> Optional[float]:
     """The document's attention on a FIXED scale per signal name, 0..1, or None when it carries no
@@ -634,9 +645,9 @@ def _merge_prep(results, backend_of):
 
 
 class RankTimeout(Exception):
-    """``amerge_rank``'s text scoring did not finish within its ``timeout``. ``docs`` holds the
-    deduplicated documents in their unranked order (flatten order: source by source, the recalled
-    index last), the first ``limit`` of them, unstamped."""
+    """``amerge_rank``'s text scoring did not finish within its ``timeout``. ``docs`` holds the first
+    ``limit`` deduplicated documents ranked by the stand-in scoring over their titles and the heads of
+    their bodies (FALLBACK_BODY_CHARS), stamped as merge_rank stamps them."""
 
     def __init__(self, docs: list) -> None:
         super().__init__("text scoring did not finish within its budget")
@@ -657,7 +668,8 @@ async def amerge_rank(results, query: str, limit: int = 15,
     ``timeout`` (seconds, the wait for a slot of the lane included): past it the scoring is cancelled,
     which ends its worker process (anyio's to_process with cancellable=True kills it and drops it from
     the pool, so a stuck worker is replaced by a fresh one on the next call), and RankTimeout carries
-    the unranked documents. None waits as long as it takes."""
+    the documents ranked by the stand-in scoring over titles and body heads (FALLBACK_BODY_CHARS), done
+    here on the loop. None waits as long as it takes."""
     import anyio
     from omniseek.core import portal
     docs, texts, survivors = _merge_prep(results, backend_of)
@@ -665,7 +677,8 @@ async def amerge_rank(results, query: str, limit: int = 15,
         inset, rels = await portal.run_cpu(text_scores, texts, survivors, query or "",
                                            cancellable=timeout is not None)
     if scope.cancelled_caught:
-        raise RankTimeout(docs[:limit])
+        inset, rels = text_scores([(s, t, c[:FALLBACK_BODY_CHARS]) for s, t, c in texts], survivors, query or "")
+        raise RankTimeout(_merge_finish(docs, inset, rels, query, limit))
     return _merge_finish(docs, inset, rels, query, limit)
 
 

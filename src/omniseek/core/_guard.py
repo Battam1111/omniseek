@@ -418,10 +418,46 @@ def current_deadline() -> Optional[float]:
     return _deadline_var.get()
 
 
-# WHO ASKED. A gate refusal says which part of OmniSeek sent the request
-# (检索 search, 收录 recall ingest, 健康检查 health check, 盯梢 sensor, 预热 prewarm, 读取 omniseek_read), so the
-# refusals can be counted per initiator instead of guessed from time windows. Set where the work
-# starts; like the deadline it rides a context variable (a pool thread is handed it explicitly).
+# THE ANSWER'S DEADLINE, where the caller waits for a source's answer longer than it lets that source's
+# requests queue in its gates: a broad sweep waits for its late paper sources to _PAPER_DEADLINE_S (45 s) but
+# keeps their gates at its own 11 s. What comes after the answer is part of the answer and waits to this one:
+# the parse's slot in the process lane (portal.run_cpu), and the wait for another caller's fetch of the same
+# cache key (cache._await_flight). Held to the gates' deadline, an answer that came at 17.7 s was refused its
+# parse ("process lane: no start before the caller's deadline"), dropped and never cached (biorxiv,
+# 2026-12-08). With none set it is the gates' deadline. Set it OUTSIDE deadline_until: it takes an earlier
+# outer deadline (the answer's, else the gates') as it finds it.
+_answer_deadline_var: contextvars.ContextVar = contextvars.ContextVar("omniseek_eye_answer_deadline", default=None)
+
+
+@contextlib.contextmanager
+def answer_deadline_until(at: Optional[float]):
+    """Inside this block the waits after a source's answer (the process lane, a cache flight) last until
+    monotonic time ``at``, not the gates' deadline; an earlier deadline already in force wins. ``None``
+    changes nothing."""
+    if at is None:
+        yield
+        return
+    cur = current_answer_deadline()
+    token = _answer_deadline_var.set(at if cur is None else min(cur, at))
+    try:
+        yield
+    finally:
+        try:
+            _answer_deadline_var.reset(token)
+        except (ValueError, RuntimeError):  # reset from another context: the value dies with it
+            pass
+
+
+def current_answer_deadline() -> Optional[float]:
+    """How long the caller waits for the answer here: answer_deadline_until's, else the gates' deadline."""
+    answer = _answer_deadline_var.get()
+    return _deadline_var.get() if answer is None else answer
+
+
+# WHO ASKED. A gate refusal says which part of OmniSeek sent the request (search, ingest for the recall
+# index, health check, sensor, prewarm), so the refusals can be counted per initiator instead of guessed
+# from time windows. Set where the work starts; like the deadline it rides a context variable (a pool
+# thread is handed it explicitly).
 _initiator_var: contextvars.ContextVar = contextvars.ContextVar("omniseek_eye_initiator", default=None)
 
 
@@ -445,6 +481,29 @@ def initiator(label: Optional[str], *, keep_outer: bool = False):
 def current_initiator() -> Optional[str]:
     """The initiator in force here, or None."""
     return _initiator_var.get()
+
+
+# NAMED OR SWEPT. True inside a broad sweep's per-source task: the caller did not name this source. A
+# source whose extra step spends a paid monthly quota takes that step only for a caller who named it.
+_swept_var: contextvars.ContextVar = contextvars.ContextVar("omniseek_eye_swept", default=False)
+
+
+@contextlib.contextmanager
+def swept(on: bool):
+    """Inside this block the source was reached by a broad sweep (``on``), not named by the caller."""
+    token = _swept_var.set(bool(on))
+    try:
+        yield
+    finally:
+        try:
+            _swept_var.reset(token)
+        except (ValueError, RuntimeError):  # reset from another context: the value dies with it
+            pass
+
+
+def in_broad_sweep() -> bool:
+    """Whether this source runs because of a broad sweep, not because the caller named it."""
+    return _swept_var.get()
 
 
 def wait_until(max_wait: float) -> float:
@@ -648,6 +707,14 @@ def answered(records: Optional[Iterable]) -> bool:
         if not counts_against_upstream(status=rec.get("status"), settled=bool(rec.get("final"))):
             return True
     return False
+
+
+def refuse_cache_only(url: Optional[str] = None) -> None:
+    """In cache-only mode no gate lets a request through (``cache.not_kept``): the last place every request
+    passes, for a way out that does not look at the flag itself."""
+    from omniseek.core import cache   # here, not above: cache imports this module
+    if cache.cache_only():
+        raise cache.not_kept(url)
 
 
 class BackendGuard:
@@ -876,6 +943,7 @@ class BackendGuard:
         registered with ``register_unsent``, or a cancel before the body) hands its reservation back,
         unless a response already arrived for it while it was held.
         Re-entrant per holder: inside an outer hold of the same guard by the same holder it is a no-op."""
+        refuse_cache_only()
         holder = _holder(holder)
         if self.held(holder):
             yield None
@@ -952,6 +1020,7 @@ class BackendGuard:
         after it is taken; see ``ahold``); a deadline already past refuses at once. Guarantees release. (The sync ``slot`` was
         deleted 11-04, async migration step seven: its last caller, the sync OpenAlex egress, went
         with it.)"""
+        refuse_cache_only()
         t0 = time.monotonic()
         end = self._end(until, True)
         if end <= t0:
@@ -986,8 +1055,11 @@ class BackendGuard:
         Only a failure that says the upstream is unhealthy is counted (``counts_against_upstream``):
         hand over what is known of the cause (the exception, the status, ``throttled`` for the
         upstream's own rate-limit answer, ``settled`` for an adapter's "not there"). A failure that
-        is not counted leaves the streak as it was. A bare call (cause unknown) counts. Returns
-        whether it counted."""
+        is not counted leaves the streak as it was. A bare call (cause unknown) counts, except in cache-only
+        mode, where nothing was asked. Returns whether it counted."""
+        from omniseek.core import cache   # here, not above: cache imports this module
+        if cache.cache_only():
+            return False
         if not counts_against_upstream(exc, status=status, throttled=throttled, settled=settled):
             self._log.debug("%s: failure not counted by the breaker (the upstream answered: %s)",
                             self.name, status if status is not None else failure_status(exc))

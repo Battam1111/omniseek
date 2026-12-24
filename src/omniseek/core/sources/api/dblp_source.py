@@ -384,7 +384,8 @@ class DBLPAdapter(BaseAPIAdapter):
         if not asked:
             if terms:
                 diag.note("dblp.no_match", url=SPARQL_URL, body=(
-                    f"没有发：{_relax.tried_text([terms])} 里能配上英文题名的词不足两个（中日韩文字的词配不上）"))
+                    f"not asked: fewer than two words of {_relax.tried_text([terms])} can match an English title "
+                    "(Chinese, Japanese and Korean words cannot)"))
             return []
         plan = await _relax.aplan(asked, **RELAX)
         sets = [asked] + plan.sets
@@ -396,7 +397,7 @@ class DBLPAdapter(BaseAPIAdapter):
             if heard and all(str(r.get("body") or "").startswith(http.GATE_NOT_SENT) for r in heard):
                 # Nothing was sent: the dblp gate (one request per 10 s) had no start before the
                 # caller's deadline. The gate's refusal is already captured, so the search reads as
-                # held (时限不够), not as a failed upstream; [] is never cached by the base.
+                # held ("no time left"), not as a failed upstream; [] is never cached by the base.
                 return []
             raise RuntimeError("dblp SPARQL search failed (see the dblp.sparql / http.get diag note)")
         if len(got[0]) >= min(_relax.MIN_HITS, limit):
@@ -411,7 +412,7 @@ class DBLPAdapter(BaseAPIAdapter):
                     rows.append(row)
         if not rows:
             diag.note("dblp.no_match", url=SPARQL_URL,
-                      body=f"上游回 0 条（试过的词组：{_relax.tried_text(sets)}）: the endpoint "
+                      body=f"dblp has nothing for these words (tried: {_relax.tried_text(sets)}): the endpoint "
                            "answered SPARQL JSON with no title holding every word of any set")
         return self._rank_rows(rows, query)
 

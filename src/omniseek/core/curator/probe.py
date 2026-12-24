@@ -16,6 +16,7 @@ mechanics + rationale now live in safeurl's docstring.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -31,6 +32,7 @@ import httpx  # kept so the moved-fetcher goldens' probe.httpx.Client / .MockTra
 # so no curator import cycle). They are RE-EXPORTED here so probe's callers (mode_probe + the mode
 # probes below) stay byte-identical: they exercise the MOVED impl through
 # these names (curator.probe.safe_fetch IS safeurl.safe_fetch).
+from omniseek.core.curator.candidates import config_row
 from omniseek.core.normalize import html_fragment_text
 from omniseek.core.safeurl import (  # noqa: F401
     _DEFAULT_MAX_BYTES, _aread_capped, _blocked, _host_suffix_blocked, _ip_is_blocked,
@@ -355,6 +357,7 @@ def _probe_monitor(candidate: dict, fetch: dict) -> dict:
         "pubdate_spread": {"oldest": oldest, "newest": newest},
         "has_stable_item_ids": has_stable_ids,
         "item_count": len(titles),
+        "sample_titles": titles[:10],
         "cadence_confidence": "single-sample",
     }
     provenance = {
@@ -363,6 +366,7 @@ def _probe_monitor(candidate: dict, fetch: dict) -> dict:
         "pubdate_spread": "derived",
         "has_stable_item_ids": "derived",
         "item_count": "derived",
+        "sample_titles": "derived",
         "cadence_confidence": "derived",
     }
     return {"diff": diff, "diff_provenance": provenance,
@@ -437,7 +441,89 @@ def mode_probe(candidate: dict, *, deadline_s: float = 25.0, walled: bool = Fals
     base["diff_provenance"] = result.get("diff_provenance", {})
     base["web_baseline_request"] = result.get(
         "web_baseline_request", {"suggested_queries": _baseline_queries([])})
+    row = config_row(candidate)
+    if row is not None:
+        try:
+            base["family_parse"] = family_parse(
+                (candidate.get("proposed_family") or "other").lower(), row,
+                [url, fetch.get("final_url")], fetch.get("text") or "", fetch.get("status"))
+        except Exception as exc:  # noqa: BLE001: recorded, never raised out
+            base["family_parse"] = {"via": None, "item_count": 0, "sample_titles": [], "entries_parsed": [],
+                                    "entries_not_probed": [], "parse_error": f"{type(exc).__name__}: {exc}"[:160]}
     return base
+
+
+def _same_url(a: Optional[str], b: Optional[str]) -> bool:
+    return bool(a and b) and a.strip().rstrip("/") == b.strip().rstrip("/")
+
+
+def family_parse(family: str, row: dict, probed: list, text: str, status: Optional[int] = None) -> Optional[dict]:
+    """Parse the bytes the probe already fetched through the proposed family's own parse code, with the
+    row the family would be registered with (candidates.config_row: the submitter's draft.row, else the
+    thin row from the urls): the items that family would yield from that page. Only the row
+    entries whose url is the probed one are parsed (the probe fetched one url); the rest are listed in
+    entries_not_probed. None for a family that does not read the candidate url itself (org_watch and
+    search_index query an API) or a declarative row (sources.json, its own loader)."""
+    entries: list = []
+    if family == "news_scraper" and isinstance(row.get("sites"), list):
+        from omniseek.core.sources.scrape import news_scraper_source as ns
+
+        def count_of(s: dict) -> list:
+            if s.get("json"):
+                return [it["title"] for it in ns._json_items(s, json.loads(text))]
+            return [it["title"] for it in ns._page_items(text, s)]
+
+        for s in row["sites"]:
+            if isinstance(s, dict):
+                at = (s.get("json") or {}).get("endpoint") if s.get("json") else s.get("url")
+                entries.append((at, s))
+        via = "news_scraper_source._json_items / _page_items"
+    elif family == "rss" and isinstance(row.get("feeds"), list):
+        from omniseek.core.sources.scrape import _rss
+
+        def count_of(feed: str) -> list:
+            parsed, event = _rss._parse_quiet(text, feed, status)
+            if parsed is None:
+                raise ValueError(f"not a feed: {event[0] if event else '?'}")
+            return [(e.get("title") or "").strip() for e in parsed.entries]
+
+        entries = [(f, f) for f in row["feeds"] if isinstance(f, str)]
+        via = "_rss._parse_quiet"
+    elif family == "page_watch" and row.get("url"):
+        from omniseek.core.sources.scrape import page_watch_source as pw
+
+        def count_of(r: dict) -> list:
+            return [r.get("label") or r.get("name")] if pw._strip_to_text(text) else []
+
+        entries = [(row["url"], row)]
+        via = "page_watch_source._strip_to_text"
+    else:
+        return None
+
+    titles: list = []
+    parsed_entries: list = []
+    not_probed: list = []
+    error = None
+    for at, entry in entries:
+        if not any(_same_url(at, p) for p in probed):
+            not_probed.append(at)
+            continue
+        try:
+            got = [t for t in count_of(entry) if t]
+        except Exception as exc:  # noqa: BLE001: a parse failure is a fact for the packet
+            error = f"{type(exc).__name__}: {exc}"[:160]
+            parsed_entries.append({"url": at, "item_count": 0, "parse_error": error})
+            continue
+        titles.extend(got)
+        parsed_entries.append({"url": at, "item_count": len(got)})
+    return {
+        "via": via,
+        "item_count": len(titles),
+        "sample_titles": titles[:10],
+        "entries_parsed": parsed_entries,
+        "entries_not_probed": not_probed,
+        "parse_error": error,
+    }
 
 
 # ── phase 2: the wall-aware render (jailed browser) ─────────────────────────────────────

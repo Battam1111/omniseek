@@ -50,7 +50,7 @@ import anyio
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt
 
 from omniseek.core import _guard as _guard_mod
-from omniseek.core import _probe, diag, paging, portal, upstreams
+from omniseek.core import _probe, cache, diag, paging, portal, upstreams
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +95,7 @@ _BREAK_FOR_S = 120.0  # seconds the circuit stays open
 _guard = upstreams.guard("s2", log=logger)
 _MAX_CONCURRENCY = _guard.max_inflight
 _MIN_INTERVAL_S = _guard.min_interval_s
-_state = _guard.state   # health / recently_throttled read fails / open_until / last_429
+_state = _guard.state   # health reads fails / open_until / last_429
 _lock = _guard.lock
 _sema = _guard.sema
 _pace_state = _guard.pace_state   # the guard's start-slot state (an alias)
@@ -132,17 +132,6 @@ def breaker_open() -> bool:
     flag without an upstream probe."""
     with _lock:
         return time.time() < _state["open_until"]
-
-
-def recently_throttled(within_s: float = 120.0) -> bool:
-    """True iff S2 rate-limited us (HTTP 429) within ``within_s`` seconds, OR the circuit is open.
-    Lets a caller tell a THROTTLE-induced empty result (retry / switch backend) apart from a genuine
-    no-match. The 429 is stamped by _record_fail on a SINGLE failure, so this catches a cold-call
-    throttle that has not yet tripped the (5-consecutive) breaker."""
-    with _lock:
-        last = _state.get("last_429", 0.0)
-        open_until = _state.get("open_until", 0.0)
-    return time.time() < open_until or (last > 0 and time.time() - last < within_s)
 
 
 # ── shared client (singleton, lazy, thread-safe) ─────────────────────────────
@@ -250,24 +239,25 @@ def _is_rate_limit(exc: Exception) -> bool:
     return "429" in msg or "Too Many Requests" in msg or "ConnectionRefusedError" in msg
 
 
-_RL_TEXT = ("HTTP 429 from Semantic Scholar (rate limit; the semanticscholar library raises it as "
-            "ConnectionRefusedError, no connection was refused)")
-
-
 def _failure_text(exc: Exception) -> str:
     """What a failure says in the log and the diagnostic: a rate limit is named as one. The library's
-    ConnectionRefusedError for a 429 read as "the host refuses connections" to a caller (PQDVRF
-    tspcf2, 2026-10-20) while the host answered every time (10-16 to 10-20: 331 of 920 requests were
+    ConnectionRefusedError for a 429 read as "the host refuses connections" to a caller
+    (2026-10-20) while the host answered every time (10-16 to 10-20: 331 of 920 requests were
     429, no connection failed, OmniSeek's host breaker for it never opened)."""
-    return _RL_TEXT if _is_rate_limit(exc) else str(exc)
+    if not _is_rate_limit(exc):
+        return str(exc)
+    return "Semantic Scholar answered HTTP 429, its rate limit" + (
+        "" if _load_api_key() else ". Without a key everybody shares one pool; `omniseek key semantic_scholar` says "
+                                   "where to get a free one and saves it")
 
 
 def _note_failed(label: str, exc: Exception) -> None:
-    """The failure's diagnostic: a rate limit as the 429 S2 answered, not the library's exception."""
+    """The failure's diagnostic, with the status S2 answered: a rate limit as its 429, not the library's
+    exception, and "no such paper" as its 404 (an answer, not a failure)."""
     if _is_rate_limit(exc):
-        diag.note(f"s2.{label}", status=429, body=_RL_TEXT)
+        diag.note(f"s2.{label}", status=429, body=_failure_text(exc))
     else:
-        diag.note(f"s2.{label}", exc=exc)
+        diag.note(f"s2.{label}", status=_LIB_ANSWER_STATUS.get(type(exc).__name__), exc=exc)
 
 
 # The semanticscholar library turns an answered 400 / 404 into exceptions of its own that carry no
@@ -309,6 +299,7 @@ async def _acall(label: str, afn):
     the loop (``_guard.ahold``) and OmniSeek-owned rate-limit retry (``_aretry_rl``). ``S2Down``
     propagates immediately while the circuit is open; a 429 is retried a few times (bounded); any other
     exception trips the breaker and re-raises so the wrapper degrades."""
+    _guard_mod.refuse_cache_only()
     _check_open()
 
     async def _attempt():
@@ -345,6 +336,9 @@ async def _abounded(label: str, amake_iter, cap: int) -> list:
     only while fewer than ``cap`` items are in hand, the lib reports a next page, and the caller's
     deadline leaves room for it (``paging.room_for_another``). A later page that fails ends the
     paging with the items already in hand."""
+    if cache.cache_only():
+        cache.not_kept()
+        return []
     try:
         _check_open()
 
@@ -514,14 +508,15 @@ async def aget_paper_citations(paper_id: str, limit: int, fields: Optional[list[
 
 
 async def aget_recommended_papers(paper_id: str, fields: Optional[list[str]] = None,
-                                  limit: int = 20) -> list:
-    """Recommended papers for ONE seed. The lib returns a plain list, but we cap
+                                  limit: int = 20, pool: str = "recent") -> list:
+    """Recommended papers for ONE seed, out of S2's recent papers or (``pool="all-cs"``) every
+    computer-science paper. The lib returns a plain list, but we cap
     defensively to ``limit`` regardless. Degrades to [] on error / breaker-open."""
     try:
         kwargs = {"fields": fields} if fields else {}
         raw = await _acall("get_recommended_papers",
                            lambda: get_client()._AsyncSemanticScholar.get_recommended_papers(
-                               norm_s2_id(paper_id), limit=min(limit, 100), **kwargs))
+                               norm_s2_id(paper_id), limit=min(limit, 100), pool_from=pool, **kwargs))
     except Exception as exc:  # noqa: BLE001
         logger.warning("s2 get_recommended_papers %s failed: %s", paper_id, exc)
         return []

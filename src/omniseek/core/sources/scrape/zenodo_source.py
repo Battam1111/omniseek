@@ -29,10 +29,8 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from markdownify import markdownify as html_to_md
-
 from omniseek.core import http, paging, relevance
-from omniseek.core.normalize import Document, jsonsafe, mk_signal, to_utc
+from omniseek.core.normalize import Document, html_to_md, jsonsafe, mk_signal, to_utc
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 API_URL = "https://zenodo.org/api/records"
@@ -166,7 +164,7 @@ def _description_to_md(desc: Any) -> str:
     if not isinstance(desc, str) or not desc.strip():
         return ""
     try:
-        return html_to_md(desc, heading_style="ATX").strip()
+        return html_to_md(desc)
     except Exception:  # noqa: BLE001 — markdownify can be picky on weird HTML
         return desc.strip()
 

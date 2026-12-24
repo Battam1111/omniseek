@@ -81,12 +81,13 @@ REFRESH_MARGIN_S = WARM_INTERVAL_S + 300
 
 
 def warm_list() -> list[str]:
-    """Static base + every org_watch lab (isinstance-discovered → zero maintenance on add)."""
+    """Static base + every org_watch lab (isinstance-discovered → zero maintenance on add), of what this
+    deployment may read unasked (fetcher.unasked)."""
     from omniseek.core import fetcher
     from omniseek.core.sources.api.org_watch_source import _OrgWatchAdapter
     org_watch = sorted(n for n in fetcher.all_adapter_names()
                        if isinstance(fetcher.get_adapter(n), _OrgWatchAdapter))
-    return _BASE + org_watch
+    return fetcher.unasked(_BASE + org_watch)
 
 
 def warm_sources() -> tuple[int, int]:
@@ -106,7 +107,7 @@ def warm_sources() -> tuple[int, int]:
             t0 = time.monotonic()
             try:
                 warm = getattr(fetcher.get_adapter(src), "awarm", None)
-                with _guard.initiator("预热"):   # a gate refusal names who asked
+                with _guard.initiator("prewarm"):   # a gate refusal names who asked
                     n = portal.run(warm) if warm else len(
                         portal.run(fetcher.afetch_one, src, "", limit=200, deadline_s=None))
                 log.info("prewarm %s: %d docs in %.1fs", src, n, time.monotonic() - t0)

@@ -70,6 +70,7 @@ _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like
 _BILI_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
 _NEXT = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 _AUDIO_EXT = (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".opus")
+_VIDEO_EXT = (".mp4", ".mov", ".m4v", ".mkv", ".webm")   # on this machine's disk; a video URL goes through yt-dlp
 # SenseVoice emits rich tags <|zh|><|HAPPY|><|Speech|>… + emoji event markers; strip for clean text.
 _TAG_RE = re.compile(r"<\|[^|]*\|>")
 _EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF☀-➿\U0001F1E6-\U0001F1FF️]")
@@ -159,7 +160,7 @@ def _asr_install_message(missing: list[str], system: Optional[str] = None,
         steps.append(_torch_install_hint(system, cuda))
     return (f"audio transcription is not installed (missing: {', '.join(missing)}). "
             f"Install with uv: {_uv_asr_install(system, cuda)}. "
-            f"Installed with pip instead: {'; then '.join(steps)}. {_MODEL_DISK_NOTE}")
+            f"Installed with pip instead{_optdep.pip_where('asr')}: {'; then '.join(steps)}. {_MODEL_DISK_NOTE}")
 
 
 def _ffmpeg_exe() -> str:
@@ -491,7 +492,7 @@ def _ytdlp_download(url: str, ticket=None) -> tuple[Optional[str], dict]:
     has its own activated-session path that yt-dlp structurally can't do; see _bilibili_audio).
     A real UA is the difference between working and blocked. Returns (path, meta); caller removes
     the file + its dir."""
-    import yt_dlp
+    from omniseek.core import ytdlp  # OmniSeek's yt-dlp entry: its SlidesLive extractor reads the moved player token
     tmpdir = tempfile.mkdtemp(prefix="omniseek-asr-dl-", dir=_workdir(ticket))
 
     def _hook(_d):  # a cancelled transcription stops downloading
@@ -502,7 +503,7 @@ def _ytdlp_download(url: str, ticket=None) -> tuple[Optional[str], dict]:
             "format": "bestaudio/best", "outtmpl": os.path.join(tmpdir, "a.%(ext)s"),
             "postprocessors": [], "http_headers": {"User-Agent": _UA}, "progress_hooks": [_hook]}
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with ytdlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
         files = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if not f.endswith(".txt")]
         path = files[0] if files else None
@@ -536,7 +537,7 @@ def _rm(path: Optional[str]) -> None:
 # 抖音: its videos were resolved through OmniSeek's logged-in douyin browser, which was withdrawn on
 # 2026-10-20 (yt-dlp's Douyin extractor rejects even logged-in cookies, so there is no other way in).
 # A douyin URL now gets this one sentence and nothing is fetched.
-DOUYIN_UNSUPPORTED = "抖音视频暂不支持转写（登录浏览器已撤）"
+DOUYIN_UNSUPPORTED = "Douyin videos cannot be transcribed: Douyin serves them only to a logged-in browser, and none is set up for it"
 
 
 def _remember_transcript(rec: dict) -> None:
@@ -835,7 +836,8 @@ def _transcribe_uncached(url, language, start_s, dur_s, segments, diarize, speak
                 return {"url": url, "transcript": "",
                         "error": backup_route.with_reason("could not resolve bilibili audio (anti-crawler 412?)")}
             wav = _decode_to_wav(ytmp, start_s, dur_s, t)
-        elif url.lower().split("?")[0].endswith(_AUDIO_EXT):
+        elif url.lower().split("?")[0].endswith(_AUDIO_EXT) or (
+                "://" not in url and url.lower().endswith(_VIDEO_EXT)):  # ffmpeg reads a local video's track itself
             meta = {"source": "audio"}
             wav = _decode_to_wav(url, start_s, dur_s, t)
         else:  # other video/podcast hosts → yt-dlp download (robust)

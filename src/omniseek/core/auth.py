@@ -8,9 +8,9 @@ dict — or None if the file doesn't exist.
 This module only READS that directory; it never creates it and never writes into it.
 Since the cutover (2026-10-15) the directory belongs to the credential tool. An
 adapter that needs credentials declares the expected file shape with register_template()
-at import: the template goes into the in-memory TEMPLATES registry, nothing touches the
-disk, and the human-readable list is docs/credential-templates.md (rendered from TEMPLATES
-by `scripts/creds_doctor.py --templates`).
+at import: the template goes into the in-memory TEMPLATES registry and nothing touches the disk.
+A source that can answer nothing without its key also sets ``key_file``, the name of that file:
+without it the source is not asked, and the answer says so (``no_key``) instead of "nothing found".
 
 A credentials directory this process may not read (PermissionError, or an OSError
 whose errno is EACCES / EPERM: e.g. a sandbox that denies the path) reads as "no
@@ -25,6 +25,7 @@ import errno
 import json
 import logging
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Optional
@@ -85,8 +86,10 @@ def load(source: str) -> Optional[dict]:
         _note_denied(exc)
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        # As bytes, here and wherever a file is written by hand: json then finds the encoding itself. Windows
+        # PowerShell 5.1 saves UTF-16, or UTF-8 with a mark in front, and neither reads as plain UTF-8 text.
+        return json.loads(path.read_bytes())
+    except (ValueError, OSError):   # not JSON, or not in any encoding JSON may have
         return None
 
 
@@ -112,12 +115,26 @@ def register_template(source: str, template: dict) -> None:
     TEMPLATES[source] = template
 
 
-TEMPLATE_DOC = "docs/credential-templates.md"
+def text_parts(source: str) -> "list[str]":
+    """The plain text values <source>.json has to hold, by name."""
+    return [k for k, v in (TEMPLATES.get(source) or {}).items() if isinstance(v, str) and not k.startswith("_")]
 
 
-def template_hint(source: str) -> str:
-    """Where a person finds the template of one source (for a "not configured" message)."""
-    return f"template: {TEMPLATE_DOC}, section {source}"
+def no_key(source: str) -> str:
+    """"" when <source>.json is here with every text value its template names; else one line for a person: how to
+    add it (omniseek.keys; by hand in our own deployment, and where the template says nothing of where to get one),
+    and where to get it. The search, the health check and the source list all say this line."""
+    template, needed = TEMPLATES.get(source) or {}, text_parts(source)
+    held = load(source)
+    if isinstance(held, dict) and held and all(held.get(k) not in (None, "", template[k]) for k in needed):
+        return ""   # a value still equal to the template's own placeholder was never filled in
+    shape, file = json.dumps({k: '...' for k in needed}), where.show(CREDS_DIR / (source + '.json'))
+    if held is None and is_configured(source):
+        return f"no key here: {file} is there, but it cannot be read as JSON; it should hold {shape}"
+    page = re.search(r"https?://[^\s),;]+", str(template.get("_help") or template.get("_comment") or ""))
+    by_hand = where.has_table() or not template.get("_help")
+    return ("no key here: " + (f"put {shape} in {file}" if by_hand else f"run `omniseek key {source}` in a terminal")
+            + (f"; get one at {page[0].rstrip('.')}" if page else ""))
 
 
 def is_configured(source: str) -> bool:

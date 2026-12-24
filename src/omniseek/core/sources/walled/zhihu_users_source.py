@@ -34,6 +34,7 @@ from omniseek.core import auth, cache, diag, portal, relevance
 from omniseek.core.sources._base import SourceBase
 from omniseek.core.normalize import Document, jsonsafe
 from omniseek.core.sources.walled._cdp import cdp_call, cdp_health
+from omniseek.core.sources.walled.zhihu_source import BOT_CHECK, _me_answer, bot_check
 from omniseek import where
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,8 @@ auth.register_template(
 # pattern, instead of re-navving on EVERY different query). POSTS_PER_HANDLE caps recent posts.
 POSTS_PER_HANDLE = 25
 POSTS_TTL = 3600  # 1h: a researcher posts a few times/day at most; the prewarmer keeps it hot
+CUT_TTL = 300     # a list cut to its newest post (nobody logged in): the whole one is wanted soon after the login
+_CUT = "nobody is logged in to zhihu, so it shows this person's newest post only"
 
 
 class ZhihuUsersAdapter(SourceBase):
@@ -121,11 +124,9 @@ class ZhihuUsersAdapter(SourceBase):
         all_docs.sort(key=sort_key, reverse=True)
         all_docs = all_docs[:limit]
 
-        # A cache-only collect skips every cold handle (cdp_call raises CacheOnlyMiss, swallowed above),
-        # so its answer is only the warm subset: writing it under the query key would serve that partial
-        # (or empty) list to the next LIVE search as if it were the full answer (2026-10-08 audit).
-        if not cache.cache_only():
-            cache.set_docs(key, all_docs, ttl=1800, empty_ttl=300)  # session/selector empty must not pin 30m
+        # (A cache-only collect writes nothing: cache.set. Its answer is only the warm subset, 2026-10-08 audit.)
+        cut = any(d.metadata.get("list_cut") for d in all_docs)
+        cache.set_docs(key, all_docs, ttl=CUT_TTL if cut else 1800, empty_ttl=300)  # an empty must not pin 30m
         return all_docs
 
     def _fetch_user_posts(self, handle: str, display_name: str) -> list[Document]:
@@ -154,27 +155,12 @@ class ZhihuUsersAdapter(SourceBase):
             for _ in range(3):
                 page.evaluate("window.scrollBy(0, 3000)")
                 page.wait_for_timeout(1000)
-            return page.content(), (page.url or "")
+            return page.content(), (page.url or ""), _me_answer(page)
 
         try:
-            html, final_url = cdp_call(navigate_and_extract, initial_url=url)
+            html, final_url, me = cdp_call(navigate_and_extract, initial_url=url)
         except Exception as exc:  # noqa: BLE001
             logger.warning("CDP fetch failed for %s: %s", handle, exc)
-            return []
-
-        # Logged-out shared 9222 session bounces /people/<handle>/posts to /signin: the page loads
-        # cleanly (no exception) but yields zero anchors, so caching [] as "no posts"
-        # would mis-read an auth outage as an empty researcher. Fail LOUD like zhihu_source (typed diag,
-        # NO cache-poison), so /eye-fix and the shared session heal see the real cause. zhihu login is
-        # QR/SMS (no autofill relogin), so surfacing it is the correct reactive move.
-        from urllib.parse import urlsplit
-        from omniseek.core import login_log
-        if "/signin" in final_url or "/login" in final_url:
-            login_log.record("zhihu_users", "out", by="adapter", path="people_posts",
-                             landed_on=urlsplit(final_url).path)
-            diag.note("zhihu_users.auth_expired", url=final_url, body=(
-                "AUTH_EXPIRED: zhihu shared-Chrome session logged out (login wall on /people posts). "
-                "Needs a VNC re-login on the host machine; QR/SMS login cannot autofill-relogin."))
             return []
 
         soup = BeautifulSoup(html, "lxml")
@@ -184,9 +170,27 @@ class ZhihuUsersAdapter(SourceBase):
         if not anchors:
             anchors = soup.select("a[href*='zhuanlan.zhihu.com/p/'], a[href*='/p/']")
 
-        if anchors:
-            login_log.record("zhihu_users", "in", by="adapter", path="people_posts",
-                             landed_on=urlsplit(final_url).path, post_anchors=len(anchors))
+        # Is anybody logged in? What zhihu's own /api/v4/me says, never the posts on the page: without a login
+        # this page shows the newest one (a login: 20 to 40) or sends the browser to /signin. Read as a login,
+        # that one post closed every half hour the logout the search had just recorded, so from 2026-12-14 the
+        # push asking for a new login went out three times a day for ten days. Nobody but a person can log in
+        # here (QR or SMS), so it is said, and an empty page is not kept as "no posts".
+        from urllib.parse import urlsplit
+        from omniseek.core import login_log
+        logged_out = "/signin" in final_url or "/login" in final_url or me.get("status") == 401
+        login_log.record("zhihu_users", "out" if logged_out else "in" if me.get("has_id") else "unknown",
+                         by="adapter", path="people_posts", landed_on=urlsplit(final_url).path,
+                         post_anchors=len(anchors), api_v4_me=me)
+        if logged_out:
+            diag.note("zhihu_users.auth_expired", url=final_url, body=(
+                f"{_CUT if anchors else 'zhihu shows its login page, not the posts of this person'}: a person has to log in "
+                "to zhihu.com (QR or SMS) in the Chrome on port 9222 of the computer OmniSeek runs on"))
+            if not anchors:
+                return []
+        if not anchors and bot_check(final_url, html):   # not "no posts", and not kept
+            diag.note("zhihu_users.blocked", url=final_url, body=BOT_CHECK)
+            return []
+
         docs: list[Document] = []
         seen_urls: set[str] = set()
         for a in anchors:
@@ -197,10 +201,13 @@ class ZhihuUsersAdapter(SourceBase):
                 continue
             if doc and doc.url not in seen_urls:
                 seen_urls.add(doc.url)
+                if logged_out:
+                    doc.metadata["list_cut"] = _CUT
                 docs.append(doc)
                 if len(docs) >= POSTS_PER_HANDLE:
                     break
-        cache.set_docs(pkey, docs, ttl=POSTS_TTL, empty_ttl=300)  # a selector-drift empty must not pin 1h
+        cache.set_docs(pkey, docs, ttl=CUT_TTL if logged_out else POSTS_TTL,
+                       empty_ttl=300)  # a selector-drift empty must not pin 1h
         return docs
 
     async def afetch_url(self, url: str) -> Optional[Document]:
@@ -238,7 +245,8 @@ class ZhihuUsersAdapter(SourceBase):
             )
             if not posts:
                 return False, f"fetched 0 posts for {first.get('display_name', '?')}: login expired?"
-            return True, f"OK ({len(users)} users configured; first probe returned {len(posts)} posts)"
+            cut = f"; {_CUT}" if posts[0].metadata.get("list_cut") else ""
+            return True, f"OK ({len(users)} users configured; first probe returned {len(posts)} posts{cut})"
         except Exception as exc:  # noqa: BLE001
             return False, f"{type(exc).__name__}: {exc}"
 

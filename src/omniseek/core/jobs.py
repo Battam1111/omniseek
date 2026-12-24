@@ -771,8 +771,28 @@ def scheduler_contract_status() -> dict:
     }
 
 
+def scheduler_alive() -> bool:
+    """Whether a scheduler looks after this data folder: this process's own, or another process's whose
+    heartbeat is fresh. A server an app starts over stdio has none, so nothing runs a sensor on time there."""
+    if _scheduler_heartbeat is not None:
+        return True
+    try:
+        return time.time() - HEARTBEAT_PATH.stat().st_mtime < TICK_SECONDS * WEDGE_FACTOR
+    except OSError:
+        return False
+
+
 def _read_host_boot_id() -> str:
-    """macOS boot-session UUID, else the Linux kernel boot_id (docker / any public checkout)."""
+    """macOS boot-session UUID, Windows' boot counter, else the Linux kernel boot_id (docker / any public
+    checkout)."""
+    if os.name == "nt":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager"
+                                                           r"\Memory Management\PrefetchParameters") as key:
+                return f"windows-boot-{winreg.QueryValueEx(key, 'BootId')[0]}"
+        except OSError as exc:
+            raise RuntimeError(f"cannot read a host boot identity ({exc})") from None
     try:
         result = subprocess.run(
             ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
@@ -933,7 +953,8 @@ def register_shipped_jobs() -> None:
     # sensors run and when, read on every tick; without one each sensor keeps its own schedule. This
     # row only sets how often that is checked.
     register_job("sensors", "every:900s", sensor.scheduler_tick_for_sensors,
-                 description="标准查询 + novelty 监控(配置了常驻任务表 SERVICES.tsv 时按表跑，否则按各 sensor 自己的 schedule)")
+                 description="Runs the watches that are due and keeps what is new (by the resident-task table where "
+                             "there is one, else on each watch's own schedule)")
 
     # Transplanted infra rows (see infra_jobs.py for each core's transplanted rationale + state).
     # source-health: ONE job every 6h. Every run probes the non-CDP sources, so a dead open-API/RSS
@@ -943,18 +964,24 @@ def register_shipped_jobs() -> None:
     # infra_jobs.HEALTH_EVERY_S, which the lane cadence uses (test_health_state_scope pins the two).
     register_job("source-health", "every:21600s", infra_jobs.run_source_health,
                  budget_s=infra_jobs.HEALTH_BUDGET_S,
-                 description="每 6h 探非 CDP 源健康,走浏览器(CDP)的源每天带一轮;标 down / 恢复 / 降级(watchdog down 的来源)")
-    register_job("session-warmer", "daily@09:17,14:17,19:17", infra_jobs.run_session_warmer,
-                 budget_s=900, description="每日暖 CDP 登录态(小红书 / 9222 论坛)",
-                 process_entrypoint=("omniseek.core.infra_jobs", "run_session_warmer"))
-    # On-demand CDP lifecycle: four browsers resident forever hold
-    # 3.1 GB on a 16 GB machine for ~24 calls a day. This row stops the idle ones; _cdp.ensure_browser
-    # brings one back in ~1s on the next call. Process-isolated so it reads last-use stamps off disk.
-    register_job("cdp-reaper", "every:600s", infra_jobs.run_cdp_reaper, budget_s=120,
-                 description="每 10min 停掉空闲的 CDP 浏览器(下次调用 1s 内自动拉起),并删 Chrome 留下的签名克隆",
-                 process_entrypoint=("omniseek.core.infra_jobs", "run_cdp_reaper"))
+                 description="Asks every source whether it answers, and marks the ones that stay down; those read "
+                             "through a browser once a day")
+    # The browsers the login sources read through: warmed and stopped only where they are services of the
+    # deployment itself. On an ordinary install they are a person's own, opened and logged in by hand, and
+    # neither row exists there: the reaper would close them, the warmer would act on accounts nobody lent it.
+    if where.has_table():
+        register_job("session-warmer", "daily@09:17,14:17,19:17", infra_jobs.run_session_warmer,
+                     budget_s=900, description="Keeps the logins of the sources read through a browser alive",
+                     process_entrypoint=("omniseek.core.infra_jobs", "run_session_warmer"))
+        # On-demand CDP lifecycle: four browsers resident forever hold
+        # 3.1 GB on a 16 GB machine for ~24 calls a day. This row stops the idle ones; _cdp.ensure_browser
+        # brings one back in ~1s on the next call. Process-isolated so it reads last-use stamps off disk.
+        register_job("cdp-reaper", "every:600s", infra_jobs.run_cdp_reaper, budget_s=120,
+                     description="Stops browsers that stand idle (the next call starts them again) and removes the "
+                                 "app copies Chrome leaves behind",
+                     process_entrypoint=("omniseek.core.infra_jobs", "run_cdp_reaper"))
     register_job("log-rotation", "daily@04:50", infra_jobs.run_log_rotation,
-                 description="每日转日志（整份压缩留 30 天，含登录判定记录）、删过期的缓存文件")
+                 description="Packs the day's log away (kept 30 days) and removes expired cache files")
     # The NSERC cache prime (monthly) and the weekly reading list (weekly, with its briefing agent)
     # were withdrawn on 2026-10-20 with the NSERC source.
     # The AI Incident Database snapshot. The upstream publishes one a
@@ -964,5 +991,5 @@ def register_shipped_jobs() -> None:
     # retry_after_s: a failed or overrun check runs once more the next day at the same time instead of
     # a week later (the operator 2026-11-29, after the 11-23 download crawled into the budget).
     register_job("aiid-snapshot", "weekly@mon-21:30", infra_jobs.run_aiid_snapshot, budget_s=1500,
-                 description="每周一查 AI 事故库（AIID）快照页，有新的才下、核完整、建本地索引并换上（ai_incidents 源）",
+                 description="Looks for a newer weekly snapshot of the AI Incident Database and rebuilds its local index",
                  process_entrypoint=("omniseek.core.infra_jobs", "run_aiid_snapshot"), retry_after_s=86400)

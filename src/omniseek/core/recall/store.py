@@ -119,7 +119,7 @@ CREATE INDEX IF NOT EXISTS vec_chunk_rowid ON vec_chunk(rowid);
 -- Rows written but not embedded yet (2026-11-18): the writer lists a row here when it needs vectors
 -- (lane 'doc': key docs.rowid, its head and passage vectors; lane 'thin': key graph_nodes.id, its
 -- title vector), and takes it off in the transaction that stores them (writer._apply_vecs). The embed
--- worker reads it oldest first; a start lists what has no vector for a new model (writer._seed_vec_todo).
+-- worker reads it newest first; a start lists what has no vector for a new model (writer._seed_vec_todo).
 CREATE TABLE IF NOT EXISTS vec_todo(
   lane      TEXT NOT NULL,
   key       TEXT NOT NULL,
@@ -260,34 +260,69 @@ def search(query: str, k: int = 60, sources: "Optional[frozenset[str]]" = None) 
     con = _read_con()
     if con is None:
         return []
-    # ONE query, one predicate added: sources=None -> src_pred='' -> the exact pre-Wave-2 SQL.
-    src_pred = ""
-    params: list = [expr]
-    if sources:
-        src_list = list(sources)
-        src_pred = " AND d.source IN (%s)" % ",".join("?" * len(src_list))
-        params.extend(src_list)
-    params.append(k)
     try:
-        rows = con.execute(
-            "SELECT d.doc_json, d.last_seen, d.source FROM fts "
-            "JOIN docs d ON fts.rowid = d.rowid WHERE fts MATCH ?" + src_pred
-            + " ORDER BY bm25(fts) LIMIT ?",
-            params,
-        ).fetchall()
+        if sources:
+            src_list = list(sources)
+            ph = ",".join("?" * len(src_list))
+            src_pred = f" AND d.source IN ({ph})"
+            # Covering-index count selects the faster join order: tiny source pools (<= 500 rows)
+            # avoid scanning tens of thousands of off-source FTS postings when hits are scarce,
+            # while larger pools rely on FTS5 rank-ordered early LIMIT stopping.
+            src_rows = con.execute(
+                f"SELECT count(*) FROM docs WHERE source IN ({ph})",
+                src_list,
+            ).fetchone()[0]
+            if not src_rows:
+                return []
+            if src_rows <= 500:
+                rows = con.execute(
+                    "WITH matched AS ("
+                    f"  SELECT d.rowid AS rid, fts.rank AS r FROM docs d "
+                    f"  CROSS JOIN fts ON fts.rowid = d.rowid "
+                    f"  WHERE d.source IN ({ph}) AND fts MATCH ? "
+                    "  ORDER BY fts.rank LIMIT ?"
+                    ") "
+                    "SELECT d.doc_json, d.last_seen, d.source, d.seg FROM matched "
+                    "JOIN docs d ON d.rowid = matched.rid ORDER BY matched.r",
+                    [*src_list, expr, k],
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "WITH matched AS ("
+                    "  SELECT fts.rowid AS rid, fts.rank AS r FROM fts "
+                    "  JOIN docs d ON fts.rowid = d.rowid WHERE fts MATCH ?" + src_pred
+                    + " ORDER BY fts.rank LIMIT ?"
+                    ") "
+                    "SELECT d.doc_json, d.last_seen, d.source, d.seg FROM matched "
+                    "JOIN docs d ON d.rowid = matched.rid ORDER BY matched.r",
+                    [expr, *src_list, k],
+                ).fetchall()
+        else:
+            # Select top-k rowids via FTS5 native rank first, then join docs for only k rows
+            # (measured 6786 -> 37.7 ms with identical row ordering).
+            rows = con.execute(
+                "WITH top AS (SELECT rowid, rank FROM fts WHERE fts MATCH ? ORDER BY rank LIMIT ?) "
+                "SELECT d.doc_json, d.last_seen, d.source, d.seg FROM top "
+                "JOIN docs d ON d.rowid = top.rowid ORDER BY top.rank",
+                (expr, k),
+            ).fetchall()
     except Exception as exc:  # noqa: BLE001
         logger.debug("recall search failed: %s", exc)
         return []
     out: list[Document] = []
     now = time.time()
-    for doc_json, last_seen, source in rows:
+    ran_cache: dict[str, Optional[float]] = {}
+    for doc_json, last_seen, source, seg in rows:
         try:
             d = Document.model_validate(json.loads(doc_json))
         except Exception:  # noqa: BLE001 — skip a corrupt row, never fail the whole recall
             continue
-        if not relevance.matches(segment_doc(d).split(), query):
+        tokens = seg.split() if seg else segment_doc(d).split()
+        if not relevance.matches(tokens, query):
             continue  # an OR-of-bigrams FTS hit on a lone fragment of a Chinese run is not a match
-        ran = _ran_at(con, source)
+        if source not in ran_cache:
+            ran_cache[source] = _ran_at(con, source)
+        ran = ran_cache[source]
         d.metadata = dict(d.metadata or {})
         d.metadata["from_index"] = True
         d.metadata["recall_via"] = "lexical"
@@ -407,12 +442,15 @@ _VEC_DEBOUNCE = 20.0   # under a burst of ingest, rebuild the matrix at most eve
 # this matrix without disturbing the docs vec matrix and vice versa. Same
 # model_version gate (a model swap drops the old space out of BOTH). Rows here key on the graph
 # node_id string (a thin row has no docs.rowid), so ids are an object array of strings, not int64.
-_thin_M = None         # (N, DIM) float32, L2-normalized rows
+_thin_M = None         # (N, DIM) float16, L2-normalized rows
 _thin_ids = None       # (N,) object array of node_id strings aligned to _thin_M rows
 _thin_built_ts = 0.0
+_thin_last_used = 0.0
 _thin_built_gen = -1
 _thin_built_mv = ""
 _thin_lock = threading.Lock()
+_THIN_IDLE_S = 600.0   # release the infrequently-used thin matrix after 10 min idle
+_MATVEC_CHUNK = 2048   # chunk size for float16 -> float32 BLAS dot products (keeps temp buffer small)
 
 # Chunk matrix: the SAME cache pattern for vec_chunk (a long doc's TAIL passages), a SEPARATE cache
 # with its OWN invalidation (keyed on _chunk_write_gen) so a chunk write refreshes THIS matrix without
@@ -459,9 +497,11 @@ _FILL_CHUNK = 16 << 20
 
 
 def _alloc_rows(rows: int, dim: int):
-    """A (rows, dim) float32 array backed by a deleted temporary file next to the index, or in
-    process memory when that file cannot be made. Contents are unspecified (like ``np.empty``)."""
-    nbytes = rows * dim * 4
+    """A (rows, dim) float16 array backed by a deleted temporary file next to the index, or in
+    process memory when that file cannot be made. Contents are unspecified (like ``np.empty``).
+    Storing the normalized matrix in float16 halves mapping/page-cache footprint while chunked
+    float32 BLAS dot products preserve cosine top-k parity."""
+    nbytes = rows * dim * 2
     if nbytes:
         try:
             d = DB_PATH.parent
@@ -479,11 +519,72 @@ def _alloc_rows(rows: int, dim: int):
             # close while one does is refused (BufferError) instead.
             pin = (ctypes.c_char * nbytes).from_buffer(mm)
             pin.mapping = mm
-            return _np.ndarray((rows, dim), dtype=_np.float32, buffer=pin)
+            return _np.ndarray((rows, dim), dtype=_np.float16, buffer=pin)
         except (OSError, ValueError) as e:
             logger.warning("recall matrix: file-backed rows unavailable (%s); holding %d MB in memory",
                         e, nbytes >> 20)
-    return _np.empty((rows, dim), dtype=_np.float32)
+    return _np.empty((rows, dim), dtype=_np.float16)
+
+
+def _matvec(M, q, idx=None):
+    """Compute ``M @ q`` in float32, supporting both compact float16 and legacy float32 matrices.
+    When ``idx`` (a 1-D integer index array) is given and selects at most half the matrix, only
+    those rows are multiplied and off-index entries are set to ``-inf``."""
+    n = M.shape[0]
+    if idx is not None and len(idx) == 0:
+        return _np.full(n, -_np.inf, dtype=_np.float32)
+    if M.dtype == _np.float32:
+        if idx is not None and len(idx) * 2 <= n:
+            out = _np.full(n, -_np.inf, dtype=_np.float32)
+            out[idx] = M[idx] @ q
+            return out
+        return M @ q
+    dim = M.shape[1]
+    if idx is not None and len(idx) * 2 <= n:
+        out = _np.full(n, -_np.inf, dtype=_np.float32)
+        m = len(idx)
+        ch = min(_MATVEC_CHUNK, m)
+        buf = _np.empty((ch, dim), dtype=_np.float32)
+        for start in range(0, m, ch):
+            end = min(start + ch, m)
+            sl = idx[start:end]
+            b = buf[:end - start]
+            _np.copyto(b, M[sl], casting="unsafe")
+            out[sl] = b @ q
+        return out
+    out = _np.empty(n, dtype=_np.float32)
+    ch = min(_MATVEC_CHUNK, n) if n else 1
+    buf = _np.empty((ch, dim), dtype=_np.float32)
+    for start in range(0, n, ch):
+        end = min(start + ch, n)
+        b = buf[:end - start]
+        _np.copyto(b, M[start:end], casting="unsafe")
+        out[start:end] = b @ q
+    return out
+
+
+def release_idle_thin(idle_s: float = _THIN_IDLE_S) -> bool:
+    """Drop the thin title matrix mapping once it has been idle for ``idle_s`` seconds."""
+    global _thin_M, _thin_ids, _thin_built_gen
+    if _thin_M is None:
+        return False
+    now = time.time()
+    if _thin_last_used and (now - _thin_last_used) < idle_s:
+        return False
+    if not _thin_lock.acquire(blocking=False):
+        return False
+    try:
+        if _thin_M is None or (_thin_last_used and (now - _thin_last_used) < idle_s):
+            return False
+        st = _mstate["thin"]
+        old = [_mapping_of(_thin_M), _mapping_of(st.bufM)]
+        _thin_M = _thin_ids = None
+        _thin_built_gen = -1
+        st.adopt(None, None, None)
+        _release(old, "thin-idle")
+        return True
+    finally:
+        _thin_lock.release()
 
 
 # Releasing a replaced matrix. The file behind a matrix has no name, so its disk space
@@ -520,9 +621,36 @@ def _release(maps, what: str) -> None:
             logger.debug("recall matrix: closing the replaced %s matrix failed: %s", what, exc)
 
 
+def _decode_vec_batch(batch: list) -> "_np.ndarray":
+    """Decode a batch of ``(id, blob, dim[, source])`` rows into a (k, dim) float32 block.
+    Transparently supports both compact float16 (2 bytes/dim) and legacy float32
+    (4 bytes/dim) blobs, including mixed batches during incremental migration."""
+    k = len(batch)
+    dim = int(batch[0][2])
+    b0 = len(batch[0][1])
+    if all(len(r[1]) == b0 and int(r[2]) == dim for r in batch):
+        if b0 == dim * 2:
+            return _np.frombuffer(b"".join(r[1] for r in batch), dtype=_np.float16).reshape(k, dim).astype(_np.float32)
+        if b0 == dim * 4:
+            return _np.frombuffer(b"".join(r[1] for r in batch), dtype=_np.float32).reshape(k, dim)
+    block = _np.empty((k, dim), dtype=_np.float32)
+    for i, r in enumerate(batch):
+        blob = r[1]
+        rdim = int(r[2])
+        if rdim != dim:
+            raise ValueError(f"vector dim mismatch: {rdim} != {dim}")
+        if len(blob) == dim * 2:
+            block[i] = _np.frombuffer(blob, dtype=_np.float16)
+        elif len(blob) == dim * 4:
+            block[i] = _np.frombuffer(blob, dtype=_np.float32)
+        else:
+            raise ValueError(f"unexpected vector blob size {len(blob)} for dim {dim}")
+    return block
+
+
 def _build_rows(con, count_sql: str, sql: str, params: tuple, int_ids: bool, with_src: bool,
                 spare: bool = False):
-    """Stream ``sql`` (rows ``(id, blob[, source])``) into (M, ids, srcs) with M L2-normalized float32.
+    """Stream ``sql`` (rows ``(id, blob, dim[, source])``) into (M, ids, srcs) with M L2-normalized float32.
     The row count is read first to size the arrays; rows the writer added in between grow them, rows
     it removed are trimmed. M is backed by a deleted temporary file when possible (``_alloc_rows``). Returns (None, None, None) for no rows. Raises on a malformed row.
     With ``spare``, max(_BUILD_BATCH, count // _HEADROOM_FRAC) extra rows are allocated past the count
@@ -541,7 +669,7 @@ def _build_rows(con, count_sql: str, sql: str, params: tuple, int_ids: bool, wit
             if not batch:
                 break
             k = len(batch)
-            block = _np.frombuffer(b"".join(r[1] for r in batch), dtype=_np.float32).reshape(k, -1)
+            block = _decode_vec_batch(batch)
             if M is None:
                 cap = max(n, k)
                 M = _alloc_rows(cap, block.shape[1])
@@ -558,10 +686,11 @@ def _build_rows(con, count_sql: str, sql: str, params: tuple, int_ids: bool, wit
                 if srcs is not None:
                     srcs = _np.concatenate([srcs[:filled], _np.empty(grow - filled, dtype=object)])
             nrm = _np.linalg.norm(block, axis=1, keepdims=True)
-            _np.divide(block, _np.where(nrm > 0, nrm, 1.0), out=M[filled:filled + k])
+            _np.divide(block, _np.where(nrm > 0, nrm, 1.0), out=block)
+            M[filled:filled + k] = block.astype(M.dtype, copy=False)
             ids[filled:filled + k] = [r[0] for r in batch]
             if srcs is not None:
-                srcs[filled:filled + k] = [interned.setdefault(r[2], r[2]) for r in batch]
+                srcs[filled:filled + k] = [interned.setdefault(r[3], r[3]) for r in batch]
             filled += k
     except BaseException:
         # The traceback keeps this frame, and with it the partly built file, alive for as long as the
@@ -726,7 +855,8 @@ def _apply_deltas(st: _MatrixState, M, mv: str, int_ids: bool):
         if block.shape[1] != st.bufM.shape[1]:
             return None
         nrm = _np.linalg.norm(block, axis=1, keepdims=True)
-        _np.divide(block, _np.where(nrm > 0, nrm, 1.0), out=st.bufM[n:n + len(rows)])
+        _np.divide(block, _np.where(nrm > 0, nrm, 1.0), out=block)
+        st.bufM[n:n + len(rows)] = block.astype(st.bufM.dtype, copy=False)
         bufI[n:n + len(rows)] = [k for k, _v, _s in rows]
         if bufS is not None:
             bufS[n:n + len(rows)] = [s for _k, _v, s in rows]
@@ -776,7 +906,7 @@ def _ensure_matrix(con):
             M, ids, srcs = _build_rows(
                 con,
                 "SELECT count(*) FROM vec v JOIN docs d ON v.rowid = d.rowid WHERE v.model_version = ?",
-                "SELECT v.rowid, v.v, d.source FROM vec v JOIN docs d ON v.rowid = d.rowid "
+                "SELECT v.rowid, v.v, v.dim, d.source FROM vec v JOIN docs d ON v.rowid = d.rowid "
                 "WHERE v.model_version = ?", (mv,), int_ids=True, with_src=True, spare=True)
         except Exception as exc:  # noqa: BLE001
             logger.debug("recall matrix build failed: %s", exc)
@@ -797,12 +927,13 @@ def _ensure_thin_matrix(con):
     a docs-vec write refreshes the OTHER, neither disturbing the other. Rows key on the
     node_id STRING (a thin row has no docs.rowid), so ``ids`` is an object array of strings. Returns
     (M, ids) or (None, None); fail-open like the docs matrix (a bad row/space -> no thin matrix)."""
-    global _thin_M, _thin_ids, _thin_built_ts, _thin_built_gen, _thin_built_mv
+    global _thin_M, _thin_ids, _thin_built_ts, _thin_last_used, _thin_built_gen, _thin_built_mv
     if _np is None:
         return None, None
     mv = _model_version()
     now = time.time()
     with _thin_lock:
+        _thin_last_used = now
         gen = _thin_write_gen  # write-gen, not row-count; read under the lock publish_staged takes
         st = _mstate["thin"]
         same_space = (_thin_M is not None and _thin_built_mv == mv)
@@ -824,7 +955,7 @@ def _ensure_thin_matrix(con):
         try:
             M, ids, _ = _build_rows(
                 con, "SELECT count(*) FROM vec_thin WHERE model_version = ?",
-                "SELECT node_id, v FROM vec_thin WHERE model_version = ?", (mv,),
+                "SELECT node_id, v, dim FROM vec_thin WHERE model_version = ?", (mv,),
                 int_ids=False, with_src=False, spare=True)
         except Exception as exc:  # noqa: BLE001
             logger.debug("recall thin matrix build failed: %s", exc)
@@ -872,7 +1003,7 @@ def _ensure_chunk_matrix(con):
                 con,
                 "SELECT count(*) FROM vec_chunk c JOIN docs d ON c.rowid = d.rowid "
                 "WHERE c.model_version = ?",
-                "SELECT c.rowid, c.v, d.source FROM vec_chunk c JOIN docs d ON c.rowid = d.rowid "
+                "SELECT c.rowid, c.v, c.dim, d.source FROM vec_chunk c JOIN docs d ON c.rowid = d.rowid "
                 "WHERE c.model_version = ?", (mv,), int_ids=True, with_src=True, spare=True)
         except Exception as exc:  # noqa: BLE001
             logger.debug("recall chunk matrix build failed: %s", exc)
@@ -920,12 +1051,19 @@ def vector_search(qvec, k: int = 60, sources: "Optional[frozenset[str]]" = None)
     except Exception as exc:  # noqa: BLE001
         logger.debug("vector_search failed: %s", exc)
         return []
+    release_idle_thin()
+    src_list = list(sources) if sources else None
     with _vec_lock:
         M, ids, srcs = _vec_M, _vec_ids, _vec_srcs
         try:
             if M is None or ids is None or len(ids) == 0 or q.shape[0] != M.shape[1]:
                 return []
-            sims = M @ q
+            idx = None
+            if src_list is not None:
+                if srcs is None or len(srcs) != len(ids):
+                    return []
+                idx = _np.flatnonzero((ids >= 0) & _np.isin(srcs, src_list))
+            sims = _matvec(M, q, idx=idx)
         except Exception as exc:  # noqa: BLE001
             logger.debug("vector_search failed: %s", exc)
             return []
@@ -933,14 +1071,11 @@ def vector_search(qvec, k: int = 60, sources: "Optional[frozenset[str]]" = None)
             M = None
     try:
         sims[ids < 0] = -_np.inf  # rows removed by an incremental update (see _apply_deltas)
-        if sources:
-            # Scope BEFORE the top-k: any row whose source is not requested is pushed to -inf so
-            # argpartition can never spend a slot on it (the 1.1 recall-bypass fix). srcs is the
-            # per-row source array read in lockstep with M/ids above; a length mismatch (out-of-band
-            # corruption) fails CLOSED here rather than mis-scoping.
+        if src_list is not None:
+            # Scope BEFORE the top-k: ensure any off-scope row is -inf even when _matvec took the full path.
             if srcs is None or len(srcs) != len(ids):
                 return []
-            sims[~_np.isin(srcs, list(sources))] = -_np.inf
+            sims[~_np.isin(srcs, src_list)] = -_np.inf
         # CHUNK max-pool (long-doc tail recall): CONCATENATE the chunk rows so a doc surfaces if its
         # HEAD (vec) OR any TAIL passage (vec_chunk) matches; the per-rowid dedup below keeps the MAX
         # (a doc's best passage), so passages never flood top-k. When vec_chunk is empty (Mc is None)
@@ -952,15 +1087,23 @@ def vector_search(qvec, k: int = 60, sources: "Optional[frozenset[str]]" = None)
             Mc, ids_c, srcs_c = _chunk_M, _chunk_ids, _chunk_srcs
             try:
                 if Mc is not None and ids_c is not None and len(ids_c) and Mc.shape[1] == q.shape[0]:
-                    sims_c = Mc @ q
+                    idx_c = None
+                    if src_list is not None:
+                        if srcs_c is None or len(srcs_c) != len(ids_c):
+                            sims_c = None
+                        else:
+                            idx_c = _np.flatnonzero((ids_c >= 0) & _np.isin(srcs_c, src_list))
+                            sims_c = _matvec(Mc, q, idx=idx_c)
+                    else:
+                        sims_c = _matvec(Mc, q)
             finally:
                 Mc = None
         if sims_c is not None:
             sims_c[ids_c < 0] = -_np.inf
-            if sources and (srcs_c is None or len(srcs_c) != len(ids_c)):
+            if src_list is not None and (srcs_c is None or len(srcs_c) != len(ids_c)):
                 sims_c = None  # cannot honestly scope the chunk rows -> fall back to doc-only
-            elif sources:
-                sims_c[~_np.isin(srcs_c, list(sources))] = -_np.inf
+            elif src_list is not None:
+                sims_c[~_np.isin(srcs_c, src_list)] = -_np.inf
             if sims_c is not None:
                 all_sims = _np.concatenate([sims, sims_c])
                 all_ids = _np.concatenate([ids, ids_c])
@@ -1043,7 +1186,7 @@ def similar_anchor(source: str, source_id: str):
                     if M is not None and ids is not None and len(ids) > 0:
                         pos = _np.where(ids == int(rid))[0]
                         if pos.size > 0:
-                            return M[int(pos[0])].copy(), node_id
+                            return _np.asarray(M[int(pos[0])], dtype=_np.float32).copy(), node_id
                 finally:
                     M = None
         # (b) vec_thin by node_id (a thin doc whose title is embedded).
@@ -1054,7 +1197,7 @@ def similar_anchor(source: str, source_id: str):
                 if Mt is not None and tids is not None and len(tids) > 0:
                     tpos = _np.where(tids == node_id)[0]
                     if tpos.size > 0:
-                        return Mt[int(tpos[0])].copy(), node_id
+                        return _np.asarray(Mt[int(tpos[0])], dtype=_np.float32).copy(), node_id
             finally:
                 Mt = None
     except Exception as exc:  # noqa: BLE001
@@ -1082,22 +1225,33 @@ def similar_neighbors(anchor_vec, anchor_node_id: str, k: int = 10):
         n = _np.linalg.norm(q)
         if n > 0:
             q = q / n
+        kk = max(1, int(k))
+        pool_n = max(kk * 4 + 4, 64)
         scored: list = []   # (cosine, node_id) across both stores, self excluded
-        docs_rowids: list = []
+        docs_candidates: list = []  # (cosine, rowid)
         # Each matrix is used only under its lock and dropped before leaving it (see _release).
-        # (a) docs vec matrix: ids are rowids; map to node_id + title AFTER ranking.
+        # (a) docs vec matrix: ids are rowids; top-pool before hydrating to stay well under SQLite's bind cap.
         _ensure_matrix(con)
         sims = None
         with _vec_lock:
             M, ids = _vec_M, _vec_ids
             try:
                 if M is not None and ids is not None and len(ids) > 0 and M.shape[1] == q.shape[0]:
-                    sims = M @ q
+                    sims = _matvec(M, q)
             finally:
                 M = None
         if sims is not None:
-            for i in range(len(ids)):
-                docs_rowids.append(int(ids[i]))  # a removed row (-1) hydrates to no node and is skipped
+            sims[ids < 0] = -_np.inf
+            take = min(pool_n, len(ids))
+            if take < len(ids):
+                top_idx = _np.argpartition(-sims, take - 1)[:take]
+            else:
+                top_idx = _np.arange(len(ids))
+            for i in top_idx:
+                sc = float(sims[i])
+                if sc == -_np.inf:
+                    continue
+                docs_candidates.append((sc, int(ids[i])))
         # (b) thin matrix: ids are node_id strings; self-exclude by node_id here.
         _ensure_thin_matrix(con)
         tsims = None
@@ -1105,42 +1259,51 @@ def similar_neighbors(anchor_vec, anchor_node_id: str, k: int = 10):
             Mt, tids = _thin_M, _thin_ids
             try:
                 if Mt is not None and tids is not None and len(tids) > 0 and Mt.shape[1] == q.shape[0]:
-                    tsims = Mt @ q
+                    tsims = _matvec(Mt, q)
             finally:
                 Mt = None
         thin_pairs: list = []
         if tsims is not None:
-            for i in range(len(tids)):
-                if tids[i] is None:
-                    continue   # a row removed by an incremental update (see _apply_deltas)
+            if _mstate["thin"].dead > 0:
+                dead = _np.fromiter((x is None for x in tids), dtype=bool, count=len(tids))
+                tsims[dead] = -_np.inf
+            take_t = min(pool_n, len(tids))
+            if take_t < len(tids):
+                top_t = _np.argpartition(-tsims, take_t - 1)[:take_t]
+            else:
+                top_t = _np.arange(len(tids))
+            for i in top_t:
+                sc = float(tsims[i])
+                if sc == -_np.inf or tids[i] is None:
+                    continue
                 nid = str(tids[i])
                 if nid == anchor_node_id:
                     continue   # exclude the anchor itself
-                thin_pairs.append((float(tsims[i]), nid))
+                thin_pairs.append((sc, nid))
     except Exception as exc:  # noqa: BLE001
         logger.debug("similar_neighbors ranking failed: %s", exc)
         return []
     # Resolve docs rowids -> node_id + title in ONE query, self-excluded by node_id.
     docs_titles: dict = {}
     docs_nid: dict = {}
-    if docs_rowids:
-        qmarks = ",".join("?" * len(docs_rowids))
+    if docs_candidates:
+        cand_rowids = [rid for (_c, rid) in docs_candidates]
+        qmarks = ",".join("?" * len(cand_rowids))
         try:
             for rid, dsource, dsid, dtitle in con.execute(
                 f"SELECT rowid, source, source_id, title FROM docs WHERE rowid IN ({qmarks})",
-                docs_rowids,
+                cand_rowids,
             ).fetchall():
                 nid = _anchor_node_id(dsource, dsid)
                 docs_nid[int(rid)] = nid
                 docs_titles[nid] = dtitle
         except Exception as exc:  # noqa: BLE001
             logger.debug("similar_neighbors docs hydrate failed: %s", exc)
-    if sims is not None:
-        for i, rid in enumerate(docs_rowids):
+        for sc, rid in docs_candidates:
             nid = docs_nid.get(rid)
             if nid is None or nid == anchor_node_id:
                 continue
-            scored.append((float(sims[i]), nid))
+            scored.append((sc, nid))
     # thin candidates carry their title from graph_nodes.label.
     thin_titles: dict = {}
     if thin_pairs:

@@ -2,11 +2,12 @@
 ingest hooks.
 
 SQLite is single-writer; OmniSeek is highly concurrent (one uvicorn worker, a 64-wide fetch pool,
-256 anyio threads) and runs SEPARATE cron processes (watchtower / digest / health). So ALL writes
-funnel through ONE daemon thread owning ONE WAL connection, and writes are GATED to OmniSeek-http
-process via ``WRITES_ENABLED`` (set once in ``serve_http.main``). A cron process imports this module
-fresh -> ``WRITES_ENABLED`` stays False -> the same ingest hook is a silent no-op there: no second
-writer, no cross-process write contention (crons may only ever READ).
+256 anyio threads) and runs SEPARATE cron processes (watchtower / digest / health). So ALL writes of a
+process funnel through ONE daemon thread owning ONE WAL connection, and a process writes only when it
+was told to: ``WRITES_ENABLED``, set once by the HTTP service, and by a server an app starts over stdio
+in an ordinary install (``server._do_without_a_service``), which has no service beside it to do the writing. A
+cron process imports this module fresh -> ``WRITES_ENABLED`` stays False -> the same ingest hook is a
+silent no-op there (crons may only ever READ).
 
 ``maybe_ingest`` is the hook spliced into the fetcher return path (the true chokepoint — every
 adapter's ``search`` returns ``list[Document]`` there, regardless of its internal cache
@@ -19,18 +20,26 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import re
+import shutil
 import threading
 import time
 from typing import Any, Optional
 
+from omniseek.core import _flock
 from omniseek.core.normalize import Document
 from omniseek.core.recall import store
 
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
+
 logger = logging.getLogger(__name__)
 
-WRITES_ENABLED = False          # flipped True ONCE in serve_http.main(); cron processes leave it False
+WRITES_ENABLED = False          # flipped True ONCE by the process that writes (see above); crons leave it False
 RETAIN_DAYS = 3650              # roll-off age cap, ten years (immutable sources are never swept) — operator knob
 _DRAIN = 200                    # max queue items (observations) merged into one write transaction
 
@@ -179,25 +188,28 @@ def maybe_ingest(docs) -> None:
       - ``indexable(source)`` -> the FULL row (title + content + vector).
       - otherwise (query-keyed / walled sources recall deliberately excludes) -> a THIN document node
         (title + url + fp + external_ids ONLY, never content), so the graph's perception history is
-        COMPLETE, not just the ~40 enumerable sources. Walled / circumvention-tier docs get a thin
-        row only when ``profile.remember_walled_retrievals()`` says so: the profile's
-        ``walled.remember_retrievals``, else on in a deployment with a parts table and off in the
-        public build (what a deployer's logged-in account retrieved is their privacy)."""
+        COMPLETE, not just the ~40 enumerable sources.
+    Walled / circumvention-tier docs get a row of either kind only when
+    ``profile.remember_walled_retrievals()`` says so: the profile's ``walled.remember_retrievals``, else on
+    in a deployment with a parts table and off in the public build (what a deployer's logged-in account
+    retrieved is their privacy)."""
     if not WRITES_ENABLED or store._disabled or not docs:
         return
     try:
         from omniseek.core import fetcher, profile
         from omniseek.core.recall import indexable
         remember_walled = profile.remember_walled_retrievals()
+        lanes: "dict[str, str]" = {}   # source -> its lane, "" for one that is not kept
         items = []
         for d in docs:
             source = getattr(d, "source", None)
             if not source:
                 continue
-            if indexable(source):
-                items.append(_observation(d, "full"))
-            elif remember_walled or not fetcher.is_walled_source(source):
-                items.append(_observation(d, "thin"))
+            if source not in lanes:
+                kept = remember_walled or not fetcher.is_walled_source(source)
+                lanes[source] = ("full" if indexable(source) else "thin") if kept else ""
+            if lanes[source]:
+                items.append(_observation(d, lanes[source]))
         _hand_off(items)
     except Exception as exc:  # noqa: BLE001 — never propagate into the fetcher
         logger.debug("maybe_ingest swallowed: %s", exc)
@@ -299,12 +311,18 @@ def _writer_loop() -> None:
     lifecycle.register_loop("recall-writer", _STOP, threading.current_thread(), drain_last=True)
     _BOOTED["event"].set()
     last_sweep = 0.0
+    last_f16 = 0.0
+    f16_done = False
     while not _STOP.is_set():
         try:
             try:
                 item = _queue.get(timeout=_STOP_POLL_S)  # bounded so a stop wakes the idle loop;
                                                          # a real enqueue still returns instantly
             except queue.Empty:
+                now_idle = time.time()
+                if not f16_done and now_idle - last_f16 >= _F16_IDLE_INTERVAL_S:
+                    last_f16 = now_idle
+                    f16_done = _compact_f32_vecs(con)
                 continue
             items = [item]
             try:
@@ -367,7 +385,7 @@ def _apply_todo(con, item) -> None:
     _tag, rows, mv, done = item
     try:
         now = time.time()
-        con.execute("BEGIN")
+        _begin(con)
         con.executemany("INSERT OR IGNORE INTO vec_todo(lane, key, queued_at) VALUES(?, ?, ?)",
                         [(lane, key, now) for lane, key in rows])
         con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('vec_todo_model', ?)", (mv,))
@@ -419,6 +437,13 @@ _vec_fail = 0                  # persistent batch-embed failures (surfaced in he
 
 def vec_embed_failures() -> int:
     return _vec_fail
+
+
+def _begin(con) -> None:
+    """Open a transaction with the write lock already in hand (waiting for it up to the busy timeout). Two
+    apps each start their own OmniSeek, so two processes may write this file: a transaction that reads first
+    and asks for the lock later is refused when the other has written in between."""
+    con.execute("BEGIN IMMEDIATE")
 
 
 def _commit(con) -> None:
@@ -498,7 +523,7 @@ def _apply(con, items) -> None:
         elif tag in ("__vecs__", "__todo__"):
             vec_items.append(it)
     if docs or thin_docs or tombstones or graph_batches or marks:
-        con.execute("BEGIN")
+        _begin(con)
         queued = False
         for d in docs:
             try:
@@ -543,30 +568,50 @@ def _apply(con, items) -> None:
 # A row that needs a vector is listed in vec_todo when it is written: lane 'doc' (key docs.rowid: its
 # head vector over title + content[:_CHUNK_SIZE], and its tail passages when it is long) and lane 'thin'
 # (key graph_nodes.id: its title). Until its vectors are written the row is found by the lexical recall
-# only. ONE embed worker (``_embed_loop``, thread recall-embed) reads a page of listed rows on its own
-# read connection, computes the vectors outside any transaction, and hands them to the writer
+# only. ONE embed worker (``_embed_loop``, thread recall-embed; one process of a computer at a time,
+# ``_embedding_is_ours``) reads a page of listed rows on its own read connection, computes the vectors
+# outside any transaction, and hands them to the writer
 # (``__vecs__``), which stores them only if the row is still what was embedded (docs.version, the thin
 # label) and takes the row off the list, in one transaction; so there is still one writer, and the
 # observation writes never wait on the model. Documents go before thin titles (the documents feed
-# omniseek_search's vector arm, the titles only ``similar``); within a lane the oldest listed goes first.
-# A page whose forward fails is set aside until the next start (the rows stay listed and are found
+# omniseek_search's vector arm, the titles only ``similar``); within a lane the newest listed goes first: one
+# broad search lists hundreds, a slow computer never gets to the end of them, and what the next question is
+# about is mostly what was just found. A page whose forward fails is set aside until the next start (the rows stay listed and are found
 # lexically).
-# _EMBED_PASSAGES (texts per page) is PROVISIONAL. The MPS memory does not depend on it: embed_passage
-# runs forwards of at most embed._PASSAGE_LOCK_CHUNK (4) texts, each forward's buffers stay under
-# embed._MPS_BUF_CAP (8 MiB) and the device cache is released after every forward, so the MPS peak is
-# the weights plus one forward of 4 whatever the page holds. What the page sets is how long a row waits
-# between its first forward and being stored, which is also the computed work a hard restart throws
-# away: at the calibrated 111 ms a text in forwards of 4 (embed.py), 64 texts is about 7 s. The writer
-# transaction that stores a page is 64 rows of 4 KB, milliseconds. A long document is up to
-# 1 + _CHUNK_MAX = 17 texts, so a page holds at least three of them; a document is never split across
-# pages. Calibrate from the replay readings (texts a second, the backlog curve): a larger page only
-# pays when the per-call cost dominates, which it does not past 4 texts a forward.
+# A page is what a stop throws away (a hard restart, an app that is closed), so it is as many texts as this
+# computer embeds in _PAGE_S, measured on the page before it, and at most _EMBED_PASSAGES: 111 ms a text on
+# the GPU this was calibrated on (embed.py), so 64 in about 7 s, and a few seconds a text on a processor
+# alone, where a fixed 64 took longer than an app is often open. A larger page would only pay where the
+# per-call cost dominates, which it does not past 4 texts a forward; the memory does not depend on it. A
+# document is never split across pages (a long one is up to 1 + _CHUNK_MAX = 17 texts).
 _EMBED_PASSAGES = 64
+_PAGE_S = 10.0
+_page_texts = 8                 # the next page's size
 _VEC_WAKE = threading.Event()
 _EMBED_STOP = threading.Event()
 _HANDOFF_WAIT_S = 60.0
 _BOOTED = {"event": threading.Event()}   # set by the writer once it has its connection
 _vec_skip: set = set()          # (lane, key) whose forward failed in this process: retried after a restart
+_embed_lock: "int | None" = None   # the open file whose lock this process holds (_embedding_is_ours)
+
+
+def _embedding_is_ours() -> bool:
+    """Whether this process computes the vectors on this computer. Each app starts a server of its own and all
+    of them see the same list of rows, so without this every one of them would load the model and embed the
+    same texts. The system lets go of the lock when the process holding it ends, and the next one takes over."""
+    global _embed_lock
+    if _embed_lock is None:
+        fd = os.open(store.DB_PATH.with_name("index-embed.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            taken = _flock.try_lock(fd)
+        except OSError:
+            os.close(fd)
+            raise
+        if taken:
+            _embed_lock = fd
+        else:
+            os.close(fd)
+    return _embed_lock is not None
 
 
 def _embed_loop() -> None:
@@ -589,7 +634,7 @@ def _embed_loop() -> None:
         did = 0
         try:
             from omniseek.core import recall
-            if embed.available() and not recall.warming():   # the boot warmup loads the model first
+            if embed.available() and not recall.warming() and _embedding_is_ours():   # the boot warmup goes first
                 if con is None:
                     con = store.connect()
                 did = _embed_page(con, embed)
@@ -603,7 +648,8 @@ def _embed_loop() -> None:
 def _embed_page(con, embed) -> int:
     """Embed one page of listed rows and hand the vectors to the writer; return how many rows it
     settled (embedded, set aside or found gone), 0 when there was nothing to do."""
-    global _vec_fail
+    global _vec_fail, _page_texts
+    page = _page_texts
     skip = _vec_skip
     texts: list = []
     plan_docs: list = []     # (rowid, version, first text index, passages)
@@ -612,7 +658,7 @@ def _embed_page(con, embed) -> int:
     rows = con.execute(
         "SELECT t.key, d.rowid, d.version, d.title, d.content FROM vec_todo t "
         "LEFT JOIN docs d ON d.rowid = CAST(t.key AS INTEGER) WHERE t.lane = 'doc' "
-        "ORDER BY t.queued_at LIMIT ?", (_EMBED_PASSAGES + len(skip),)).fetchall()
+        "ORDER BY t.queued_at DESC LIMIT ?", (page + len(skip),)).fetchall()
     for key, rid, version, title, content in rows:
         if ("doc", key) in skip:
             continue
@@ -621,16 +667,16 @@ def _embed_page(con, embed) -> int:
             continue
         head = _embed_text(title, content)
         passages = _chunk_passages(title or "", content or "")
-        if texts and len(texts) + 1 + len(passages) > _EMBED_PASSAGES:
+        if texts and len(texts) + 1 + len(passages) > page:
             break
         plan_docs.append((rid, version, len(texts), len(passages)))
         texts.append(head)
         texts.extend(passages)
-    if len(texts) < _EMBED_PASSAGES:
+    if len(texts) < page:
         rows = con.execute(
             "SELECT t.key, g.label FROM vec_todo t LEFT JOIN graph_nodes g ON g.id = t.key "
-            "WHERE t.lane = 'thin' ORDER BY t.queued_at LIMIT ?",
-            (_EMBED_PASSAGES - len(texts) + len(skip),)).fetchall()
+            "WHERE t.lane = 'thin' ORDER BY t.queued_at DESC LIMIT ?",
+            (page - len(texts) + len(skip),)).fetchall()
         for key, label in rows:
             if ("thin", key) in skip:
                 continue
@@ -638,7 +684,7 @@ def _embed_page(con, embed) -> int:
             if not label:
                 gone.append(("thin", key))
                 continue
-            if len(texts) >= _EMBED_PASSAGES:
+            if len(texts) >= page:
                 break
             plan_thin.append((key, label, len(texts)))
             texts.append(label)
@@ -648,7 +694,10 @@ def _embed_page(con, embed) -> int:
     docs_out: list = []
     thin_out: list = []
     if texts:
+        t0 = time.monotonic()
         vecs = embed.embed_passage(texts)
+        took = max(time.monotonic() - t0, 0.01)
+        _page_texts = max(1, min(_EMBED_PASSAGES, int(len(texts) * _PAGE_S / took)))
         if vecs is None or len(vecs) != len(texts):
             _vec_fail += 1
             skip.update(keys)
@@ -676,6 +725,99 @@ def _embed_page(con, embed) -> int:
     return len(texts) + len(gone) or 1
 
 
+# 暂定：依据 2026-12-11 线上实测 index.db 3.89 GB 中 vec_thin(1.31 GB)+vec(791 MB)+vec_chunk(316 MB) 占 2.42 GB，
+# float16 落盘实测最大余弦误差 0.000030、top-60 召回率 60/60 且直省一半磁盘（约 1.21 GB）；单写者空闲每 10 秒
+# 小批转换 2,000 行不阻塞读写，全部转完后若空闲页超 256 MiB 且剩余盘超 10 GiB 则做一次 VACUUM 归还空间。
+# 校准：迁移完成后两周复核 index.db 体积与检索召回质量。
+_F16_IDLE_INTERVAL_S = 10.0
+_F16_BATCH = 2000
+_F16_VACUUM_FREELIST_BYTES = 256 * 1024 * 1024
+_F16_VACUUM_MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
+
+
+def _to_f16_bytes(vec) -> bytes:
+    """L2-normalize a float vector and serialize as compact float16 bytes (2 bytes/dim, 50% size of float32)."""
+    v32 = vec.astype("float32")
+    if _np is not None:
+        nrm = float(_np.linalg.norm(v32))
+        if nrm > 0:
+            v32 = v32 / nrm
+    return v32.astype("float16").tobytes()
+
+
+def _compact_f32_vecs(con) -> bool:
+    """On writer idle, incrementally convert legacy float32 blobs (4*dim bytes) in vec/vec_chunk/vec_thin
+    to float16 (2*dim bytes). Does NOT bump store write_gen because the in-memory float32 matrix stays
+    equivalent within 3e-5 cosine diff. Returns True once all three tables are migrated."""
+    if _np is None:
+        return True
+    try:
+        done_row = con.execute("SELECT v FROM meta WHERE k = 'vec_f16_migrated'").fetchone()
+        if done_row is not None and done_row[0] == "1":
+            return True
+        targets = (
+            ("vec", "SELECT rowid, dim, v FROM vec WHERE length(v) = dim * 4 LIMIT ?",
+             "UPDATE vec SET v = ? WHERE rowid = ?"),
+            ("vec_chunk", "SELECT rowid, chunk_idx, dim, v FROM vec_chunk WHERE length(v) = dim * 4 LIMIT ?",
+             "UPDATE vec_chunk SET v = ? WHERE rowid = ? AND chunk_idx = ?"),
+            ("vec_thin", "SELECT node_id, dim, v FROM vec_thin WHERE length(v) = dim * 4 LIMIT ?",
+             "UPDATE vec_thin SET v = ? WHERE node_id = ?"),
+        )
+        for tbl, sel_sql, upd_sql in targets:
+            rows = con.execute(sel_sql, (_F16_BATCH,)).fetchall()
+            if not rows:
+                continue
+            updates = []
+            for row in rows:
+                if tbl == "vec_chunk":
+                    rid, cidx, dim, blob = row
+                    arr = _np.frombuffer(blob, dtype=_np.float32)
+                    if arr.size != int(dim):
+                        continue
+                    updates.append((_to_f16_bytes(arr), rid, cidx))
+                else:
+                    key, dim, blob = row
+                    arr = _np.frombuffer(blob, dtype=_np.float32)
+                    if arr.size != int(dim):
+                        continue
+                    updates.append((_to_f16_bytes(arr), key))
+            if not updates:
+                continue
+            _begin(con)
+            con.executemany(upd_sql, updates)
+            _commit(con)
+            return False  # more rows may remain; yield back to live queue first
+        # All three tables have 0 float32 rows left
+        _begin(con)
+        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('vec_f16_migrated', '1')")
+        _commit(con)
+        # Reclaim freed disk pages once when freelist >= 256 MiB and plenty of free disk exists
+        try:
+            ps = int(con.execute("PRAGMA page_size").fetchone()[0] or 4096)
+            fc = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+            free_disk = shutil.disk_usage(store.DB_PATH.parent).free
+            if fc * ps >= _F16_VACUUM_FREELIST_BYTES and free_disk >= _F16_VACUUM_MIN_FREE_BYTES:
+                prev_iso = con.isolation_level
+                try:
+                    con.commit()
+                    con.isolation_level = None
+                    con.execute("VACUUM")
+                    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    con.isolation_level = prev_iso
+                logger.info("recall f16 migration: vacuumed %.1f MB freelist", fc * ps / 1048576.0)
+        except Exception as exc:  # noqa: BLE001 — fail-open; pages stay reusable inside SQLite
+            logger.debug("recall f16 post-vacuum skipped: %s", exc)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("recall f16 compaction step skipped: %s", exc)
+        try:
+            _rollback(con)
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
 def _apply_vecs(con, item) -> None:
     """Store the vectors the embed worker computed (writer thread, one transaction): only for rows
     still as they were embedded; each stored row leaves vec_todo. Tells the worker when done."""
@@ -684,20 +826,20 @@ def _apply_vecs(con, item) -> None:
     mv, dim = embed.MODEL_VERSION, embed.DIM
     wrote_doc = wrote_chunk = wrote_thin = False
     try:
-        con.execute("BEGIN")
+        _begin(con)
         for rid, version, head, chunks in docs_out:
             row = con.execute("SELECT version, source FROM docs WHERE rowid = ?", (rid,)).fetchone()
             if row is None or row[0] != version:
                 continue   # deleted or rewritten since it was read: a rewrite listed it again
             v32 = head.astype("float32")
             con.execute("INSERT OR REPLACE INTO vec(rowid, model_version, dim, v) VALUES(?,?,?,?)",
-                        (rid, mv, dim, v32.tobytes()))
+                        (rid, mv, dim, _to_f16_bytes(v32)))
             store.stage_vec(rid, v32, row[1], mv)
             cleared = con.execute("DELETE FROM vec_chunk WHERE rowid = ?", (rid,)).rowcount
             cvs = [c.astype("float32") for c in chunks]
             for idx, c in enumerate(cvs):
                 con.execute("INSERT OR REPLACE INTO vec_chunk(rowid, chunk_idx, model_version, dim, v) "
-                            "VALUES(?,?,?,?,?)", (rid, idx, mv, dim, c.tobytes()))
+                            "VALUES(?,?,?,?,?)", (rid, idx, mv, dim, _to_f16_bytes(c)))
             if cvs or cleared:
                 store.stage_chunks(rid, cvs, row[1], mv)
                 wrote_chunk = True
@@ -709,7 +851,7 @@ def _apply_vecs(con, item) -> None:
                 continue
             v32 = v.astype("float32")
             con.execute("INSERT OR REPLACE INTO vec_thin(node_id, model_version, dim, v) VALUES(?,?,?,?)",
-                        (key, mv, dim, v32.tobytes()))
+                        (key, mv, dim, _to_f16_bytes(v32)))
             store.stage_thin(key, v32, mv)
             con.execute("DELETE FROM vec_todo WHERE lane = 'thin' AND key = ?", (key,))
             wrote_thin = True
@@ -1032,7 +1174,7 @@ def _sweep(con) -> None:
                 logger.warning("recall roll-off kept malformed document node id %r", nid)
                 continue
             identities.add((parts[1], parts[2]))
-        con.execute("BEGIN")
+        _begin(con)
         for source, source_id in sorted(identities):
             _delete_observation(con, source, source_id)
         _commit(con)

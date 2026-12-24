@@ -262,18 +262,18 @@ def _env_mb(name: str, default: int) -> int:
 
 
 def _release_device_caches() -> None:
-    """Free what the process holds without needing it: first a full garbage collection, then the cached
-    MPS blocks. The collection frees reference cycles: a failed fetch leaves its
-    exception, traceback and frames in a cycle with the frames' locals (the answer, the parsed
-    documents), and with a large long-lived heap Python's own full collection comes rarely; after a
-    replay of 11-17's sessions one collection took the footprint from 4,892 to 3,142 MB, in 0.75 s (it
-    holds the interpreter that long, once per crossing). The MPS release only touches torch if it is
-    already imported (the guard must not be the thing that loads it), and takes the embedder's forward
-    lock so it never runs inside an embedding forward."""
+    """Free what the process holds without needing it: first a full garbage collection, then stop the
+    idle-exiting embed worker (if alive) and release any in-process MPS cache if torch was imported."""
     try:
         gc.collect()
     except Exception as exc:  # noqa: BLE001
         log.debug("memguard: garbage collection skipped (%s)", exc)
+    emb = sys.modules.get("omniseek.core.recall.embed")
+    if emb is not None and hasattr(emb, "stop_worker"):
+        try:
+            emb.stop_worker("memguard release")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("memguard: embed worker stop skipped (%s)", exc)
     torch = sys.modules.get("torch")
     if torch is None:
         return
@@ -364,7 +364,14 @@ def snapshot() -> dict:
         out["inflight"] = inflight()
         out["streams"] = streams()
         emb = sys.modules.get("omniseek.core.recall.embed")
-        out["embed"] = "loaded" if emb is not None and getattr(emb, "_model", None) is not None else "none"
+        epid = emb.worker_pid() if (emb is not None and hasattr(emb, "worker_pid")) else None
+        if epid is not None:
+            out["embed"] = f"worker:{epid}"
+            efp = footprint_mb(epid)
+            if efp is not None:
+                out["embed_worker_mb"] = round(efp)
+        else:
+            out["embed"] = "loaded" if emb is not None and getattr(emb, "_model", None) is not None else "none"
         torch = sys.modules.get("torch")
         if torch is not None and torch.backends.mps.is_available():
             out["mps_driver_mb"] = round(torch.mps.driver_allocated_memory() / 2**20)

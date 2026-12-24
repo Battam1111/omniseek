@@ -2,7 +2,7 @@
 
 Phase 4 (2026-05-29). The funding/fellowship dimension was a total blind
 spot. A research pass (40+ calls) mapped the landscape, verifying which awards
-are **open to international / HK applicants** (many are citizens-only → excluded)
+are **open to international applicants** (many are citizens-only → excluded)
 and which are feed-trackable.
 
 Two layers:
@@ -19,7 +19,7 @@ Two layers:
 
 Key corrections from the recon (don't re-add these):
 - **Banting & Vanier are DISCONTINUED** — replaced by NSERC CGRS-Doctoral / CPRA.
-- **A*STAR AIF / CDF** are citizens/PR-only or internal → NOT open to a HK PhD.
+- **A*STAR AIF / CDF** are citizens/PR-only or internal → NOT open to applicants from abroad.
 - Mitacs Globalink = undergrad only; Marie Curie = Europe-bound. Excluded.
 """
 
@@ -39,25 +39,25 @@ _KW = re.compile(
 
 # Batch C — awards with no trackable feed. (name, url, note: international-openness + window)
 LINKS: list[tuple[str, str, str]] = [
-    # 工业 AI PhD fellowships（与研究者方向最契合，多数全球开放）
-    ("Microsoft Research PhD Fellowship", "https://www.microsoft.com/en-us/research/academic-program/microsoft-research-fellowship/", "国际·明列 HK · 截~12月 · 学费+$17K"),
-    ("Meta PhD Research Fellowship", "https://metaresearchphdfellowship.smapply.io/", "全球·无国籍限 · 8月开/9月截"),
-    ("Qualcomm Innovation Fellowship", "https://www.qualcomm.com/research/university-relations/innovation-fellowship", "有 APAC 区 · 截~4月 · $40K"),
-    # 新加坡轴（落地通道：在读→博后→独立 PI）
-    ("NRF Fellowship (Singapore)", "https://www.nrf.gov.sg/grants/nrf-fellowship", "任何国籍·PhD 后≤7y · 独立 PI 落地 SG"),
-    ("NUS Presidential Postdoctoral Fellowship", "https://www.nus.edu.sg/careers/nus-programmes/", "全球·PhD±1y · 全年滚动"),
-    ("A*STAR SINGA (Singapore PhD)", "https://www.a-star.edu.sg/Scholarships/for-graduate-studies/singapore-international-graduate-award-singa", "国际博士 · 截~12/1"),
-    ("Lee Kuan Yew Postdoctoral Fellowship (NTU)", "https://www.ntu.edu.sg/research/research-careers", "Eng/Sci/Med · 截~1月"),
-    # 加拿大轴
-    ("NSERC CGS-D / CGRS-Doctoral (Canada)", "https://www.nserc-crsng.canada.ca/Students-Etudiants/PG-CS/CGSD-BESCD_eng.asp", "须在加就读 · 截~10/17 (替代已停办的 Vanier)"),
-    ("Canada Postdoctoral Research Award (CPRA)", "https://www.nserc-crsng.canada.ca/", "国际≤20%名额·须在加 (替代已停办的 Banting)"),
-    # 全球可携带 AI / AI-safety（给独立/早期研究者，多数滚动）
-    ("Cooperative AI PhD Fellowship", "https://www.cooperativeai.com/phd-fellowship", "无国籍/地点限 · $40K/yr×3 · 截~11/16"),
-    ("Open Philanthropy — early-career / AI safety", "https://www.openphilanthropy.org/how-to-apply-for-funding/", "任何国家 · 滚动"),
-    ("EA Long-Term Future Fund (LTFF)", "https://funds.effectivealtruism.org/funds/far-future", "个人/PhD · 滚动 · 中位~$25K"),
-    ("Branco Weiss Fellowship (ETH Zürich)", "https://brancoweissfellowship.org/", "所有国籍 · PhD≤5y · 截~1/15"),
-    ("Foresight AI-Safety / AI-for-Science grants", "https://foresight.org/grants/grants-ai-for-science-safety/", "每月末滚动 · $10–100K"),
-    ("Manifund (AI-safety regranting)", "https://manifund.org/about/open-call", "公开提案 · $5–50K"),
+    # PhD fellowships of industrial AI labs, most of them open worldwide
+    ("Microsoft Research PhD Fellowship", "https://www.microsoft.com/en-us/research/academic-program/microsoft-research-fellowship/", "international, Hong Kong named; closes around December; tuition plus $17K"),
+    ("Meta PhD Research Fellowship", "https://metaresearchphdfellowship.smapply.io/", "worldwide, any nationality; opens in August, closes in September"),
+    ("Qualcomm Innovation Fellowship", "https://www.qualcomm.com/research/university-relations/innovation-fellowship", "has an APAC region; closes around April; $40K"),
+    # Singapore
+    ("NRF Fellowship (Singapore)", "https://www.nrf.gov.sg/grants/nrf-fellowship", "any nationality, within 7 years of the PhD; to start as an independent PI in Singapore"),
+    ("NUS Presidential Postdoctoral Fellowship", "https://www.nus.edu.sg/careers/nus-programmes/", "worldwide, within a year of the PhD; open all year"),
+    ("A*STAR SINGA (Singapore PhD)", "https://www.a-star.edu.sg/Scholarships/for-graduate-studies/singapore-international-graduate-award-singa", "for international PhD students; closes around 1 December"),
+    ("Lee Kuan Yew Postdoctoral Fellowship (NTU)", "https://www.ntu.edu.sg/research/research-careers", "engineering, science, medicine; closes around January"),
+    # Canada
+    ("NSERC CGS-D / CGRS-Doctoral (Canada)", "https://www.nserc-crsng.canada.ca/Students-Etudiants/PG-CS/CGSD-BESCD_eng.asp", "for students at a Canadian university; closes around 17 October (replaces Vanier, discontinued)"),
+    ("Canada Postdoctoral Research Award (CPRA)", "https://www.nserc-crsng.canada.ca/", "at most 20% go to international applicants, held in Canada (replaces Banting, discontinued)"),
+    # AI and AI safety, held anywhere (independent and early-career researchers)
+    ("Cooperative AI PhD Fellowship", "https://www.cooperativeai.com/phd-fellowship", "any nationality, any place; $40K a year for 3 years; closes around 16 November"),
+    ("Open Philanthropy — early-career / AI safety", "https://www.openphilanthropy.org/how-to-apply-for-funding/", "any country; open all year"),
+    ("EA Long-Term Future Fund (LTFF)", "https://funds.effectivealtruism.org/funds/far-future", "individuals and PhD students; open all year; median around $25K"),
+    ("Branco Weiss Fellowship (ETH Zürich)", "https://brancoweissfellowship.org/", "any nationality, within 5 years of the PhD; closes around 15 January"),
+    ("Foresight AI-Safety / AI-for-Science grants", "https://foresight.org/grants/grants-ai-for-science-safety/", "decided at the end of each month; $10K to $100K"),
+    ("Manifund (AI-safety regranting)", "https://manifund.org/about/open-call", "open call; $5K to $50K"),
 ]
 
 
@@ -66,7 +66,7 @@ class FellowshipsAdapter(RSSAdapterBase):
     description = (
         "海外 PhD/postdoc 资助与 Fellowship：Vector/CIFAR/IVADO(加) + AISG/NRF/"
         "SINGA(新) + Google/Apple/NVIDIA/Meta/MS PhD Fellowship + Schmidt/OpenPhil/"
-        "LTFF(全球 AI). 国际开放 + HK→SG/加拿大路径; RSS 自动 + 静态链接人工核窗口"
+        "LTFF(全球 AI). 以对国际申请人开放的为主; RSS 自动 + 静态链接人工核窗口"
     )
     cache_ttl = 21600  # 6h
     feeds = [
@@ -88,8 +88,8 @@ class FellowshipsAdapter(RSSAdapterBase):
                 source=self.name,
                 source_id=url,
                 url=url,
-                title=f"[资助] {name}",
-                content=f"{name} — {note}",
+                title=name,
+                content=f"{name}: {note} (资助 奖学金)",   # a question asked in Chinese finds it by these words
                 tags=["fellowship", "manual-track"],
                 metadata={
                     "manual_track": True,

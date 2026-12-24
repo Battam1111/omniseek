@@ -124,7 +124,7 @@ class HostDown(UpstreamBusy):
     """The host's breaker is open (``HOST_DOWN_AFTER`` connections in a row were not made): the request
     was NOT sent and took no permit. An ``UpstreamBusy`` so every caller's existing failure mapping
     holds, but recorded as evidence the host is down, not as a gate holding a request back: a health
-    check that meets it reads False, and the search _meta names the reason 主机断路."""
+    check that meets it reads False, and the search _meta names the reason ``host down``."""
 
     def __init__(self, *args) -> None:
         RuntimeError.__init__(self, *args)
@@ -630,7 +630,7 @@ def _check_host(url: str) -> None:
     until = host_down_until(h) if h else None
     if until is not None:
         rec = _host_live.get(h) or {}
-        raise HostDown(f"{h}: 主机连不上，断路到 {_clock(until)} (last: {rec.get('last', '')}); "
+        raise HostDown(f"{h}: does not take connections, left alone until {_clock(until)} (last: {rec.get('last', '')}); "
                        f"not sent{_refusal_tail(url)}")
 
 
@@ -716,6 +716,7 @@ class AsyncHopGates:
         host = _host(url)
         if host == self._host:
             return
+        _guard.refuse_cache_only(url)
         await self.close()
         if self._check_host:
             _check_host(url)   # a host whose breaker is open: refused here, before any gate or permit

@@ -29,7 +29,7 @@ import logging
 from typing import Any, Optional
 
 from omniseek.core import http, paging, relevance
-from omniseek.core.normalize import Document, html_fragment_text, jsonsafe, to_utc
+from omniseek.core.normalize import Document, html_fragment_text, html_to_md, jsonsafe, to_utc
 from omniseek.core.sources.scrape._base import BaseScrapeAdapter
 
 logger = logging.getLogger(__name__)
@@ -129,8 +129,7 @@ def _strip_html(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         return ""
     try:
-        from markdownify import markdownify as html_to_md
-        return html_to_md(value, heading_style="ATX").strip()
+        return html_to_md(value)
     except Exception:  # noqa: BLE001 (markdownify can be picky on weird HTML)
         return html_fragment_text(value)
 

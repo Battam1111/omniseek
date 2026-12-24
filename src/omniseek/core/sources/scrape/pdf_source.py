@@ -72,6 +72,9 @@ TEXT_QUALITY_HINT = (
     "this PDF's text layer is unreliable (garbled font encoding or words broken apart): read the "
     "pages as images with omniseek_view render_pages=\"1,2,...\"; a term not found in this text may still "
     "be in the paper")
+NO_TEXT_HINT = (
+    "this PDF holds no words of its own, only pictures of its pages (a scan): see them with omniseek_view "
+    "render_pages=\"1,2,...\", or have the words in them read with omniseek_read ocr=true")
 
 
 def text_quality(text: str) -> Optional[dict]:
@@ -93,7 +96,7 @@ def text_quality(text: str) -> Optional[dict]:
             "readings": {"language_share": round(language_share, 3), "stray_letters": round(stray_letters, 3)},
             "thresholds": {"language_share_min": _TQ_MIN_LANGUAGE_SHARE,
                            "stray_letters_max": _TQ_MAX_STRAY_LETTERS},
-            "hint": TEXT_QUALITY_HINT}
+            "hint": TEXT_QUALITY_HINT if long_words or cjk else NO_TEXT_HINT}
 
 
 def reader_missing() -> Optional[str]:
@@ -101,10 +104,17 @@ def reader_missing() -> Optional[str]:
     downloads a PDF through its own route asks this BEFORE the download, so an install without the
     extra neither fetches bytes it cannot read nor reports the gap as "no extractable text"."""
     try:
-        _optdep.require("fitz", "pdf")
+        _optdep.require("pymupdf", "pdf")
     except RuntimeError as exc:
         return str(exc)
     return None
+
+
+def page_text(page) -> str:
+    """A PyMuPDF page's text with ligature characters spelled out (ﬁ -> fi). PyMuPDF keeps them by default, so a
+    search for "specific" missed every occurrence set with the ligature. Shared with docreader."""
+    import pymupdf
+    return page.get_text("text", flags=pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES) or ""
 
 
 def extract_text(content: Union[bytes, str, Path], *,
@@ -116,15 +126,15 @@ def extract_text(content: Union[bytes, str, Path], *,
     downloads a PDF through its own route (openreview, arxiv), so every PDF OmniSeek reads is extracted
     alike. A path is opened in place, so a large download is never read whole into memory here."""
     try:
-        import fitz  # PyMuPDF; lazy so a missing dep can never break server import
+        import pymupdf  # lazy so a missing dep can never break server import
     except Exception as exc:  # noqa: BLE001
         logger.warning("pdf adapter: PyMuPDF unavailable: %s", exc)
         return None
     try:
         if isinstance(content, (str, Path)):
-            doc = fitz.open(str(content), filetype="pdf")
+            doc = pymupdf.open(str(content), filetype="pdf")
         else:
-            doc = fitz.open(stream=content, filetype="pdf")
+            doc = pymupdf.open(stream=content, filetype="pdf")
     except Exception as exc:  # noqa: BLE001
         logger.warning("pdf adapter: open failed (%s): %s", label, exc)
         return None
@@ -132,7 +142,7 @@ def extract_text(content: Union[bytes, str, Path], *,
         parts: list[str] = []
         total = 0
         for page in doc:
-            t = page.get_text() or ""
+            t = page_text(page)
             parts.append(t)
             total += len(t)
             if total > _MAX_CHARS:
@@ -160,6 +170,11 @@ class PdfAdapter(SourceBase):
         "so you can read the WHOLE paper, not just the abstract (pair with omniseek_paper_enrich's pdf_url)"
     )
 
+    @property
+    def explicit_only(self) -> str:
+        """Not part of a sweep or a health run where the optional PDF reader is not installed."""
+        return "" if _optdep.extra_installed("pdf") else "PDF reading is not installed (the pdf extra)"
+
     async def asearch(self, query: str, limit: int = 10) -> list[Document]:
         # URL-only adapter: there is no index to search, BUT the description tells the agent
         # to hand this source a PDF url, and omniseek_search 单源钻取 routes the query here (not to the URL read).
@@ -185,7 +200,7 @@ class PdfAdapter(SourceBase):
 
     def _read_pdf(self, url: str) -> Optional[Document]:
         try:
-            import fitz  # noqa: F401  PyMuPDF; lazy so a missing dep can never break server import
+            import pymupdf  # noqa: F401  lazy so a missing dep can never break server import
         except Exception as exc:  # noqa: BLE001
             logger.warning("pdf adapter: PyMuPDF unavailable: %s", exc)
             return None
@@ -229,7 +244,7 @@ class PdfAdapter(SourceBase):
         # unverified None (pilot ruling 2026-10-04; None would leave it unverified forever). A
         # missing PyMuPDF stays False (the source cannot serve at all).
         try:
-            import fitz  # noqa: F401
+            import pymupdf  # noqa: F401
             return True, "OK (PyMuPDF ready; no fixed upstream to probe)"
         except Exception as exc:  # noqa: BLE001
             return False, f"PyMuPDF missing: {exc}"

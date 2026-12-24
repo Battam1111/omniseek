@@ -2,6 +2,14 @@
 
 Each MCP tool description of OmniSeek carries only its contract: what the tool does, one line per parameter, the keys it returns and when it refuses. This file is the full reference those descriptions point at: the usage patterns, the meaning of every returned field and the reasons behind them. Change a tool's behaviour and you change its section here and, if the contract moved, its description in `src/omniseek/server.py`.
 
+## Setup, check, and which tools a server lists
+
+`omniseek setup` registers an install in Claude Code, Codex and Cursor and starts it once; `omniseek doctor` runs every check it knows (the Python, the data folder, keys, proxy, extras, and each registration: start, one page, one search) and prints the command that fixes what fails; `omniseek doctor --sources` asks every source whether it answers from this computer; `omniseek key` lists the API keys there are, and `omniseek key NAME` saves one and tries it. Each has `--help`.
+
+A server lists every tool unless told otherwise. `--toolset core|research|full` on its command line, or `OMNISEEK_TOOLSET` in its environment, lists fewer, so that a client that sends every schema with every turn pays for less: `core` is omniseek_search, omniseek_read, omniseek_view, omniseek_transcribe, omniseek_sources, omniseek_gather and omniseek_sensor; `research` adds the scholarly tools and omniseek_graph. A read-only tool that is not listed still runs through omniseek_gather; the tools that write (omniseek_ruling, omniseek_statement, omniseek_curator_act) need a set that lists them. The server's instructions, and `toolset_note` in a bare omniseek_sources, name what is not listed.
+
+Requests follow this computer's own proxy: HTTP_PROXY, HTTPS_PROXY and ALL_PROXY, else the system setting; http, https and SOCKS 5 addresses; NO_PROXY and the system's exceptions go out directly. The setting is read again every few seconds. A proxy script (PAC) is not read.
+
 ## Server guide
 
 What the server sends a client at connect time is the short routing note in `_OMNISEEK_INSTRUCTIONS`; the longer guide is below.
@@ -23,7 +31,7 @@ QUICK START (one call, no setup): omniseek_search(query) does a ranked, cross-li
 
 (6) EVIDENCE GRAPH: structure investigation findings as a J-tier overlay of the unified graph (schema in omniseek.core.recall.graph). Three node types: Document (from eye output, mechanical), Claim (agent-extracted assertion with confidence + scope), Gap (identified absence with severity + dimension). Five edge types: sourced_from (Claim->Document, provenance), supports / contradicts (Doc/Claim->Claim, evidential), depends_on (Claim->Claim, logical dependency), addresses (Doc/Claim->Gap, coverage). The agent builds the graph; OmniSeek never constructs it. Phase A signals feed directly into graph nodes (corroboration, freshness_class, handles on document GraphNodes; conflicts inform contradicts edges; absent_perspectives inform gap GraphNodes). Identity rulings (same_as / not_same_as) persist in <state dir>/graph_rulings.json (the sensors.json precedent: OmniSeek stores your judgment as declarative state, never makes one); write them via omniseek_ruling(action=create) and they are applied at read time under the working policy. Relations you judge FROM content (typed, directed, attributed: 'X acquired_by Y', 'P refutes Q') persist the same way via omniseek_statement, and project at read time under working / exploratory (never conservative); identity stays omniseek_ruling (statements refuse same_as / not_same_as). A conclusion that reads as PROSE (a lesson, a synthesis) belongs in the agent's own notes, not the wall's J channel, which holds graph-shaped relations between wall-addressable ids.
 
-(7) WALLED SOURCES: explicit_only sources are left out of the broad sweep: the logged-in ones (zhihu, xiaohongshu, yipinsanfendi, ...), the ones read through the shared logged-in Chrome (ircc_ee_rounds, ircc_processing_times, ...), the ones that spend a paid or small daily quota per call, exact-name lookups (tickers, URLs, people), and the few measured as slower than the broad deadline; omniseek_sources gives each one's reason. A lookup source that also has a keyword search upstream is IN the broad sweep (eastmoney, worldbank_stats, eurostat_stats, statcan_wds, orcid, wikidata_identity): its exact form (a stock name or code, '<COUNTRY> <INDICATOR>', a person's name) still gets the lookup (for eurostat_stats and statcan_wds only when every word is one the lookup understands: a curated indicator keyword, the geo code or country, a year), any other words get its keyword search (EastMoney news; the indicators, datasets or tables about the words, not their numbers; the people whose ORCID keywords or Wikidata entries match), and metadata.route on each doc says which way it answered. Name them BY DOMAIN match only; naming the whole cluster serializes into a long wait (one shared Chrome, serialized BY DESIGN). The named drill is omniseek_search(query, sources=["zhihu"], raw=True, full=True). Fire-then-collect: (a) FIRE omniseek_search(query, sources=[walled], wait_s=12), (b) COLLECT omniseek_search(query, sources=[walled], staleness="cache_only") reads whatever warmed (never re-fires, poll-safe). Use the SAME limit both times. USE THE SAME PATTERN FOR ORDINARY BROAD SEARCH, it is the better default: FIRE omniseek_search(query, wait_s=3) for first results in ~3s, then COLLECT omniseek_search(query, staleness="cache_only") ~20s later. Measured 2026-07-25: ~296 docs vs ~223 for the blocking ~16s call, so it is 5x faster to first result AND ~33% more complete (deadline-cut sources keep running detached and warm the cache unbounded). Plateaus at ~+20s. Zhihu CDP returns FULL bodies; omniseek_read on a xiaohongshu note URL returns full note + comment thread. xiaohongshu cards and notes carry their author in metadata.author / author_id / author_url (a rednote.com /user/profile/<id> link); omniseek_read on such a profile link (rednote.com or xiaohongshu.com) returns "<nickname> 的小红书主页": bio, metadata.following / followers / likes_and_collects (ints, the page's own text in counts_as_shown) and the posted notes one per line (title, the counts the page gives, publish time when given, link), scrolled until the platform says there are no more or 200 notes; metadata.note_count, notes (structured), notes_stop / notes_complete say where the list stopped. Many other walled sources return only titles/snippets (often sufficient). If top results miss, RE-QUERY with sharper terms (OmniSeek returns raw; you refine). kind=stream sources (nowcoder, the org_watch family, ...) are FEEDS: a query FILTERS the recent feed (or, for nowcoder, adds a site search) rather than searching the venue's archive; read `kind` in omniseek_sources before expecting archive search.
+(7) WALLED SOURCES: explicit_only sources are left out of the broad sweep: the logged-in ones (zhihu, xiaohongshu, yipinsanfendi, ...), the ones read through the shared logged-in Chrome (ircc_ee_rounds, ircc_processing_times, ...), the ones that spend a paid or small daily quota per call (the org_watch family among them while OpenAlex has no key here), exact-name lookups (tickers, URLs, people), and the few measured as slower than the broad deadline; omniseek_sources gives each one's reason. A lookup source that also has a keyword search upstream is IN the broad sweep (eastmoney, worldbank_stats, eurostat_stats, statcan_wds, orcid, wikidata_identity): its exact form (a stock name or code, '<COUNTRY> <INDICATOR>', a person's name) still gets the lookup (for eurostat_stats and statcan_wds only when every word is one the lookup understands: a curated indicator keyword, the geo code or country, a year), any other words get its keyword search (EastMoney news; the indicators, datasets or tables about the words, not their numbers; the people whose ORCID keywords or Wikidata entries match), and metadata.route on each doc says which way it answered. Name them BY DOMAIN match only; naming the whole cluster serializes into a long wait (one shared Chrome, serialized BY DESIGN). The named drill is omniseek_search(query, sources=["zhihu"], raw=True, full=True). Fire-then-collect: (a) FIRE omniseek_search(query, sources=[walled], wait_s=12), (b) COLLECT omniseek_search(query, sources=[walled], staleness="cache_only") reads whatever warmed (never re-fires, poll-safe). Use the SAME limit both times. USE THE SAME PATTERN FOR ORDINARY BROAD SEARCH, it is the better default: FIRE omniseek_search(query, wait_s=3) for first results in ~3s, then COLLECT omniseek_search(query, staleness="cache_only") ~20s later. Measured 2026-07-25: ~296 docs vs ~223 for the blocking ~16s call, so it is 5x faster to first result AND ~33% more complete (deadline-cut sources keep running detached and warm the cache unbounded). Plateaus at ~+20s. Zhihu CDP returns FULL bodies; omniseek_read on a xiaohongshu note URL returns full note + comment thread. xiaohongshu cards and notes carry their author in metadata.author / author_id / author_url (a rednote.com /user/profile/<id> link); omniseek_read on such a profile link (rednote.com or xiaohongshu.com) returns "<nickname> 的小红书主页": bio, metadata.following / followers / likes_and_collects (ints, the page's own text in counts_as_shown) and the posted notes one per line (title, the counts the page gives, publish time when given, link), scrolled until the platform says there are no more or 200 notes; metadata.note_count, notes (structured), notes_stop / notes_complete say where the list stopped. Many other walled sources return only titles/snippets (often sufficient). If top results miss, RE-QUERY with sharper terms (OmniSeek returns raw; you refine). kind=stream sources (nowcoder, the org_watch family, ...) are FEEDS: a query FILTERS the recent feed (or, for nowcoder, adds a site search) rather than searching the venue's archive; read `kind` in omniseek_sources before expecting archive search.
 
 (8) INVESTIGATION PROMPT: one parameterized recipe, investigate(target, shape=person|lab|field|product|chase) (call prompts/list to discover). Every shape returns the same two-wave rhythm: WAVE 1 casts broad via omniseek_gather, then you read Phase A signals, handles, and _meta (sections 3-5 above) to decide what WAVE 2 zooms on.
 
@@ -72,12 +80,17 @@ sweep; a reason containing "shared paced backend" means the source draws on the 
 of section (10) in the server instructions.
 
 Returns: {"count": N, "backend_count": M, "backend_breakdown": {...}, and EITHER
-- a BARE ORIENT: "source_names": [...] + "note" + available_domains + available_regions + capabilities; OR
+- a BARE ORIENT: "source_names": [...] + "note" + available_domains + available_regions + capabilities
+  + toolset_note? (this server lists a smaller set of tools: which are left out, how to run them)
+  + failed_to_load? ({source module: why}: sources that could not be imported in this process, so they
+  are missing from every list here); OR
 - a NARROWED (domain/region/query) or verbose call: "sources": [{name, backend, (description when
   narrowed/verbose), needs_credentials, explicit_only, explicit_only_reason? (present only when
   excluded; the full catalog of why-strings search's _meta.excluded_count no longer re-ships),
   param_hint? (the structured query a VERTICAL source wants: a stock code / ticker / author name;
   present only when the source declares one, so a named call is filled right the first try),
+  no_key? (this source answers nothing without a key and none is here, so it is not asked: how to add
+  one, and where to get it),
   stability, access_tier, health, health_as_of, kind?, domains?, regions?, modes?, (healthy, status
   if check_health)}].
 `health` is the watchdog's last word: ok (verified working) | down (failing across runs) |
@@ -129,7 +142,9 @@ DISPATCH (deterministic):
   with no shared words, fused with the lexical + live results by the SAME transparent ranker (the
   eye still only retrieves + scores mechanically; you judge). ``semantic=False`` forces exact-token
   lexical-only (an arXiv id / exact title); ``semantic=True`` biases toward the vector recall.
-  _meta.index reports {lexical, vector, mode}. Empty query ranks by recency (browse mode).
+  _meta.index reports {lexical, vector, mode}; vector_skipped says why the vectors are missing when they
+  should be there: "late" (the model was still loading or busy at the deadline, so the lexical hits came
+  alone; ask again) or "warming" (the service has just started). Empty query ranks by recency (browse mode).
 • raw=True + EXACTLY ONE source name (the DRILL idiom, replaces the old omniseek_fetch): fetch that ONE
   source UNBOUNDED (with wait_s=None the generous single-source backstop; set wait_s to bound it).
   limit is taken as asked: each request asks min(limit, the upstream's largest page) and the source
@@ -148,8 +163,9 @@ DISPATCH (deterministic):
   upstream: {status, url (no query string), retry_after, head (start of the error text), helper,
   method?}, that request's record is in captures, and an otherwise unexplained empty's note says what
   the upstream answered instead of "fetch returned nothing": a 429 (or an error text naming a rate
-  limit) reads "上游限流：HTTP 429 (<url>, Retry-After <n>)", another error "上游出错：HTTP <status>",
-  no answer at all "请求没有拿到上游的回答". A rate-limited empty says nothing about the topic.
+  limit) reads "rate-limited by the upstream: HTTP 429 (<url>, Retry-After <n>)", another error "the
+  upstream answered with an error: HTTP <status>", no answer at all "no answer from the upstream". A
+  rate-limited empty says nothing about the topic.
 • raw=True otherwise (broad buckets): search many sources in parallel → PER-SOURCE buckets,
   uncollapsed (each source's raw take separately, a tight content preview per doc). limit acts
   PER SOURCE here. Drill a chosen doc with omniseek_read (whole content), or drop raw for the ranked list.
@@ -165,9 +181,11 @@ arXiv at most two (3 s apart), so they rarely need that budget; Chinese, Japanes
 not sent to either (their titles and abstracts are English). A source one of OmniSeek's OWN gates held back is listed in
 _meta.held {source: {why, detail, n, partial}}, never in _meta.empty, and one whose fetch failed (a
 timeout, a 403, a 5xx) in _meta.failed {source: reason}: _meta.empty means the upstream answered and
-had nothing. held's why = 时限不够 (a declared gate
-is a line, and your deadline came before its turn), 闸满 (the source's own in-process cap or breaker
-turned it away), 主机断路 (its host stopped answering and is cut off for a while); partial = some documents came back anyway. Its absence says nothing about the
+had nothing. A source that needs a key and has none here is not asked: named, it is in _meta.failed (in a
+one-source drill, _meta.diagnostic.note) with what to put where; in the broad sweep its name is in
+_meta.no_key, it is not counted in searched, and its omniseek_sources row says the same. held's why = "no time left" (a declared gate
+is a line, and your deadline came before its turn), "own limit" (the source's own in-process cap or breaker
+turned it away), "host down" (its host stopped answering and is left alone for a while); partial = some documents came back anyway. Its absence says nothing about the
 topic: re-run later or name it with a longer wait_s. explicit_only sources (login or shared-browser CDP, paid or small daily quota, exact-name lookups, measured-slow) are excluded from
 the broad sweep → _meta.excluded_count (the size; the full name->reason map is in omniseek_sources) +
 _meta.excluded_relevant (the query-AWARE subset: walled/slow sources whose facets thematically
@@ -192,12 +210,16 @@ retried on the next tick; its result carries the same ``omniseek_busy``.
 
 TIME + STALENESS: ``wait_s`` = patience budget (None = sensible default; the engine's deadline).
 ``staleness`` ∈ {"fresh","cached_ok","cache_only"} (default cached_ok): "fresh" bypasses the cache
-(live data); "cache_only" is the fire-then-collect PICKUP half (ranked shape): with NO live work it
-reads only what has already SELF-WARMED for the NAMED sources and NEVER re-fires a still-cold walled
-source (zero extra CDP / account traffic, poll-safe). Fire-then-collect: FIRE
+(live data; a whole file its publisher renews monthly or yearly, as for cihr_grants, cordis_eu and
+sshrc_awards, is downloaded again at most once a day); "cache_only" is the fire-then-collect PICKUP half (ranked shape): with NO live work it
+reads only what has already SELF-WARMED and sends nothing to anyone, walled or not (no page opened, no
+quota spent, poll-safe). Fire-then-collect: FIRE
 omniseek_search(query, sources=[walled...], wait_s=12), then COLLECT
 omniseek_search(query, sources=[walled...], staleness="cache_only"); use the SAME limit both times
-(the cache key includes it; a different limit silently misses). _meta.empty = sources not yet warm.
+(the cache key includes it; a different limit silently misses). _meta.not_kept = sources nothing is kept
+for yet (still on their way, or never asked): collect again while it names one you want. A source whose live
+try failed in the last five minutes is in _meta.failed with that reason, and _meta.empty means it answered and
+had nothing, as in any search.
 
 FIRE-THEN-COLLECT IS NOT JUST FOR WALLED SOURCES: it is the BEST way to run an ORDINARY broad
 search, and it is both faster AND more complete than waiting. A plain broad call blocks ~16s for
@@ -315,7 +337,9 @@ For an openalex omniseek_search result pass metadata.paper_id (or metadata.doi),
 OpenAlex W-id is a graph id the paper tools do not accept.
 
 Returns: {"seeds", "n", "papers": [{id, title, year, date, cited_by, first_author, doi, url}]}
-(ordered by S2 relevance; YOU re-judge). Citation neighborhood instead → omniseek_field_skeleton;
+(ordered by S2 relevance; YOU re-judge). ``note`` says why a list is empty, or that S2 had nothing
+recent close to the seed and these are papers of any year; ``degraded`` says that S2 did not answer.
+Citation neighborhood instead → omniseek_field_skeleton;
 keyword search → omniseek_search.
 ```
 
@@ -522,7 +546,7 @@ THE IMAGE HALF (be honest about it): a figure deck or scanned doc carries its me
 text extraction alone is NOT the document. Two ways to read it: omniseek_view delivers the figures to
 your OWN vision in-band (judging the figure is yours); ocr=True here runs OCR over every embedded
 image and folds the recognized text-in-pixels (scanned page body, chart labels, palette HEX/RGB
-codes) into the body under a '图中文字 (OCR)' section: mechanical text transcription, NOT figure
+codes) into the body under a 'Text in the images (OCR)' section: mechanical text transcription, NOT figure
 interpretation, and labeled as possibly imperfect. Use ocr for text-bearing images (scans, labels);
 use omniseek_view to SEE the figure.
 Document branch returns: {source, total_chars, returned_chars, start_char, truncated, next_start_char?, cached,
@@ -559,7 +583,7 @@ LAYERED READING (both branches): look at the structure first, then read only the
   max_chars=end_char-start_char returns exactly that section. How sections are cut: a PDF paper by
   its numbered headings (1, 2.1, ..., A, B for appendices) plus Abstract / References; a web page
   or docx / md by its h1 to h3 headings; a SEC filing by PART and Item; slides / sheets / pdf pages
-  by the document outline. When no structure is found, ONE section titled "全文" comes back and
+  by the document outline. When no structure is found, ONE section titled "Full text" comes back and
   ``note`` says why. est_tokens is an ESTIMATE (characters / 4, see token_rule), not a tokenizer.
 • level="section", section=<title or index> -> {section: {...}, text, returned_chars, truncated,
   next_start_char?}: only that section's text. A title matches case-insensitively, a prefix is
@@ -733,7 +757,10 @@ the action with ``verb``; each verb's REQUIRED args (see the /curator protocol):
 • submit  (name, urls, mode, domain, family; optional kind, regions, rationale, draft) -> add a
   CANDIDATE source to the admission backlog. mode ∈ STRUCTURE/UNWALL/TRANSCRIBE/RECALL/MONITOR.
   draft (foundry-grade) is a WORKING artifact ({"row", "fixture", "probe_summary"}) surfaced in
-  the packet and preferred as stage_commit's ready-to-paste block.
+  the packet and preferred as stage_commit's ready-to-paste block. Its row is also the packet's
+  proposed_config_row (without a draft, a thin row is built from urls), and the probe parses the fetched
+  page with proposed_config_row through the family's own parse code (rss, news_scraper, page_watch), so
+  stage4_live.parsed_doc_count is what the source would yield.
 • probe   (candidate_id) -> run the MECHANICAL evidence-gatherers, persist + return the packet.
 • wall_probe (candidate_id) -> phase 2 re-probe: RENDER the candidate in the network-isolated jail
   (egress only via the SSRF-pin proxy) so a source whose real content the plain-HTTP probe MISSED
@@ -891,11 +918,11 @@ The agent decides WHAT to monitor (judgment); the sensor diffs mechanically (a (
 source_id) fingerprint diff against baseline). Each action's REQUIRED args:
 
 • action="create" (query; optional sources, schedule, notify) -> register a standing query that
-  detects NEW results over time. The live service runs sensors automatically on their own
-  ``schedule`` (hourly | daily | weekly; unknown = daily); a deployment that schedules sensors
-  from your resident-task registry runs one only once that registry lists it, at the time
-  the entry gives, and then the reply's ``schedule_note`` names the entry to add. Use action="run" to
-  trigger one manually. Returns the created sensor with its id. notify=True means the scheduler alerts when a scheduled run finds
+  detects NEW results over time. A server that keeps running (over HTTP) runs sensors on their own
+  ``schedule`` (hourly | daily | weekly; unknown = daily). A server an app starts over stdio lives only
+  while that app is open and runs none by itself: use action="run", once after creating (it takes in
+  what already exists) and again whenever you want what is new; the reply's ``schedule_note`` says so.
+  Returns the created sensor with its id. notify=True means the scheduler alerts when a scheduled run finds
   new results; optional notify_if=[keywords] narrows that alert to ONLY new results whose
   title/content match (notify_if_match="any" default, or "all"), so a broad standing query alerts
   on the sliver you care about instead of every new item. Optional detect_absence=True ALSO alerts
@@ -913,7 +940,11 @@ source_id) fingerprint diff against baseline). Each action's REQUIRED args:
   {deleted: true/false}.
 • action="run" (sensor_id) -> manually trigger one sensor NOW (the manual path beside the
   automatic scheduler): runs its query, diffs against baseline, updates state, returns a summary
-  with new_count + new_titles. Tests a sensor on demand without waiting for its schedule.
+  with new_count and ``new``: [{title, url, source}], every one of them, since a later run does not tell
+  them again (new_titles: the first five). The first run returns what was there already, and its
+  ``note`` says so. Tests a sensor on demand without waiting for its schedule. When not
+  one of its sources answered (all errored, timed out or held back) the run fails and says so, and the
+  sensor is left as it was; a scheduled run that fails this way is asked again at the next tick.
 
 Unknown action, or a missing required arg, returns {"error": ...}.
 ```
