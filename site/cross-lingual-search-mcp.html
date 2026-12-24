@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cross-lingual search MCP server: let your AI agent search Chinese sources from an English question</title>
-<meta name="description" content="Ask in English, and your agent writes the Chinese query. OmniSeek searches Bilibili and Chinese podcasts, checks recent V2EX threads, and searches Zhihu when your agent asks for it. Your agent answers in English, with links to the original posts.">
+<meta name="description" content="Ask in English, and your agent writes the Chinese query. OmniSeek searches Bilibili, Tieba, Juejin and Chinese podcasts, and checks recent V2EX threads. Your agent answers in English, with links to the original posts.">
 <meta property="og:title" content="Cross-lingual search MCP server: let your AI agent search Chinese sources from an English question">
-<meta property="og:description" content="Ask in English, and your agent writes the Chinese query. OmniSeek searches Bilibili and Chinese podcasts, checks recent V2EX threads, and searches Zhihu when your agent asks for it. Your agent answers in English, with links to the original posts.">
+<meta property="og:description" content="Ask in English, and your agent writes the Chinese query. OmniSeek searches Bilibili, Tieba, Juejin and Chinese podcasts, and checks recent V2EX threads. Your agent answers in English, with links to the original posts.">
 <meta property="og:image" content="https://raw.githubusercontent.com/Battam1111/omniseek/main/assets/social-preview.png?v=2026-10-11">
 <meta property="og:type" content="website">
 <meta name="twitter:card" content="summary_large_image">
@@ -24,7 +24,7 @@
     </svg>
   <h1>Let your AI agent search Chinese sources from an English question</h1>
   <p class="sub">An MCP server: works with Claude Code, Cursor, and Codex.</p>
-  <p class="lede">Ask in English, and your agent writes the Chinese query. OmniSeek searches Bilibili and Chinese podcasts, checks recent V2EX threads, and searches Zhihu when your agent asks for it. Your agent answers in English, with links to the original posts.</p>
+  <p class="lede">Ask in English, and your agent writes the Chinese query. OmniSeek searches Bilibili, Tieba, Juejin and Chinese podcasts, and checks recent V2EX threads. Your agent answers in English, with links to the original posts.</p>
 
   <h2>Try it</h2>
   <div class="box">
@@ -43,7 +43,7 @@
     </ul>
     <p class="small">Three of the six results from a real run on 2026-10-10. Your agent reads the posts it picks and answers in English, with these links.</p>
   </div>
-  <p class="small">Bilibili and Chinese podcasts are searched by default, and recent V2EX threads are checked. No account, no API key. Zhihu results come from public search engines, which limit how often anyone can ask. So Zhihu is searched when your agent asks for it by name (<code>zhihu_search</code>), not on every search.</p>
+  <p class="small">All of these are searched by default, with no account and no API key. Add a Brave Search key (<code>omniseek key brave</code>) and your agent can search Zhihu too, when it asks for it by name (<code>zhihu_search</code>).</p>
   <h2>Install</h2>
   <div class="install">
     <div class="lbl">TWO COMMANDS</div>
@@ -55,8 +55,10 @@ omniseek setup</pre>
   <h2>Where it looks</h2>
   <ul class="plain">
       <li><a href="https://github.com/Battam1111/omniseek/blob/main/docs/sources.md"><code>bilibili</code></a>: videos and their top comments</li>
+      <li><a href="https://github.com/Battam1111/omniseek/blob/main/docs/sources.md"><code>tieba</code></a>: Baidu Tieba threads</li>
+      <li><a href="https://github.com/Battam1111/omniseek/blob/main/docs/sources.md"><code>juejin</code></a>: developers' articles on Juejin</li>
       <li><a href="https://github.com/Battam1111/omniseek/blob/main/docs/sources.md"><code>v2ex</code></a>: developer and career threads</li>
-      <li><a href="https://github.com/Battam1111/omniseek/blob/main/docs/sources.md"><code>zhihu_search</code></a>: Zhihu questions and articles through public search-engine results</li>
+      <li><a href="https://github.com/Battam1111/omniseek/blob/main/docs/sources.md"><code>zhihu_search</code></a>: Zhihu questions and articles, with a Brave Search key</li>
       <li><a href="https://github.com/Battam1111/omniseek/blob/main/docs/sources.md"><code>chinese_podcasts</code></a>: Chinese tech and research podcast feeds</li>
       <li><a href="https://github.com/Battam1111/omniseek/blob/main/docs/sources.md"><code>xiaoyuzhou</code></a>: Xiaoyuzhou podcast episodes</li>
   </ul>

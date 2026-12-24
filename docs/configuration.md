@@ -36,6 +36,7 @@ These make a difference in ordinary searches:
 |---|---|---|
 | `openalex` | Ten times as many paper searches and citation maps a day, and the AI labs' papers in every broad search | <https://openalex.org/settings/api-key> |
 | `semantic_scholar` | No more refusals at busy hours | <https://www.semanticscholar.org/product/api#api-key-form> |
+| `brave` | LinkedIn posts, X, Quora, Glassdoor, Blind, Zhihu, Xiaohongshu, 1Point3Acres, HardwareZone, Maimai and Nowcoder, found through Brave's web search when you name them, and all of Reddit | <https://api-dashboard.search.brave.com/app/keys> (the first $5 of each month are free, about 1,000 searches; it asks for a card) |
 | `github` | Code search, your own stars, and higher limits | <https://github.com/settings/tokens> (no permission needed) |
 | `bluesky` | Posts on Bluesky | <https://bsky.app/settings/app-passwords> |
 | `core` | Full texts of open-access papers | <https://core.ac.uk/services/api> |
