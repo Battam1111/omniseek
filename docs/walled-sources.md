@@ -3,7 +3,7 @@
 <sub>[OmniSeek](../README.md)&nbsp;·&nbsp;[Configuration](configuration.md)&nbsp;·&nbsp;[Tools](TOOLS.md)&nbsp;·&nbsp;[Patterns](patterns.md)&nbsp;·&nbsp;**Sites behind a login**&nbsp;·&nbsp;[Brand](BRAND.md)</sub>
 
 Some of the richest corners of the web sit behind a **login**: Xiaohongshu, Zhihu,
-WeChat, and other platforms that no search engine indexes and no public API exposes. OmniSeek can
+Douban's groups, and other platforms that no search engine indexes and no public API exposes. OmniSeek can
 reach them, but only on **your** behalf, through **your** logged-in browser. This guide explains the
 model and the setup.
 
@@ -28,6 +28,9 @@ ever enters OmniSeek's process, its cache, or this repository. If you close the 
 OmniSeek simply can't reach that source until you log back in. This is the same posture as a person
 opening a tab: OmniSeek reaches only what you, the account holder, are already entitled to see.
 
+**Until you allow it, no browser is touched**, not even one that already listens on a port OmniSeek knows. Once
+you do, OmniSeek opens tabs of its own and closes those; yours stay as they are.
+
 ---
 
 ## How it works
@@ -48,51 +51,65 @@ activity never bleeds into another's, and so per-account anti-ban pacing stays i
 
 ## Setup
 
-### 1. Install the optional dependency
+### 1. Add the `walled` extra
 
-These sites need the stealth browser engine. Install the `[walled]` extra:
+It brings the library that talks to your Chrome, and no browser of its own:
 
 ```bash
-pip install -e ".[walled]"        # or "[all]"
-python -m playwright install chromium
+uv tool install "omniseek[walled]"
 ```
+
+Name every other extra you use as well, for example `"omniseek[pdf,walled]"`: a second `uv tool install` replaces
+the first. You need Google Chrome (or Chromium) on the same computer.
 
 ### 2. Know which port a source uses
 
-| Source(s) | Port | Browser profile | Why isolated |
-|-----------|------|-----------------|--------------|
-| The shared majority (Zhihu, Yipin Sanfendi, CN forums, …) | **9222** | default | one login you reuse across these sources |
-| Xiaohongshu (log in at rednote.com) | **9223** | isolated | account-rate-sensitive, strictly serial |
-| Xiaohongshu (mainland) | **9224** | isolated | a second, independent login if you hold one |
+| Source(s) | Port | Why |
+|-----------|------|-----|
+| Zhihu, Yipin Sanfendi, Douban groups, Xianyu | **9222** | one browser holds all of these logins |
+| Xiaohongshu (log in at rednote.com) | **9223** | a browser of its own: this site is the quickest to notice too many visits, so it is read strictly one page at a time |
 
-Sources that are NOT CDP browsers: **Discord** uses a bot token (see its adapter), and **WeChat**
-public accounts are read through a self-hosted RSS bridge (see [wewe-rss-self-host.md](wewe-rss-self-host.md)).
+YouTube, WeChat articles and the job pages of ByteDance and Feishu need no login and no browser. **Discord** uses a
+bot token (see [Configuration](configuration.md#sources-that-need-an-api-key)). To follow WeChat accounts beyond
+the well-known ones, see [wewe-rss-self-host.md](wewe-rss-self-host.md).
 
-### 3. Launch a browser on that port
+### 3. Open a browser on that port
 
-Use the helper (it detects Chrome/Chromium on macOS and Linux):
+This is a Chrome of its own, with nothing of your everyday one in it. (Chrome does not open the port for your
+everyday profile, so the folder in `--user-data-dir` has to be a different one. Keep it the same each time: your
+login lives there.)
 
-```bash
-./scripts/launch_cdp.sh 9222                                  # the shared Chrome
-./scripts/launch_cdp.sh 9223 ~/.omniseek/chrome-xhs https://www.rednote.com
+Windows (PowerShell):
+
+```powershell
+& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="$env:USERPROFILE\.omniseek\chrome-9222" https://www.zhihu.com
 ```
 
-Xiaohongshu is read through rednote.com, its international site (the same account works there). Log in on
-rednote.com: OmniSeek searches there and opens every note there, xiaohongshu.com links included, so a
-session on xiaohongshu.com alone is not used.
+macOS:
 
-Arguments: `launch_cdp.sh <port> [profile-dir] [url-to-open]`. The profile dir defaults to
-`~/.omniseek/chrome-<port>`; keeping it stable is what preserves your login across restarts.
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9222 --user-data-dir="$HOME/.omniseek/chrome-9222" https://www.zhihu.com
+```
+
+Linux:
+
+```bash
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.omniseek/chrome-9222" https://www.zhihu.com
+```
+
+For Xiaohongshu use `9223`, the folder `chrome-9223`, and `https://www.rednote.com`. It is read through
+rednote.com, its international site (the same account works there): OmniSeek searches there and opens every note
+there, xiaohongshu.com links included, so a login on xiaohongshu.com alone is not used.
 
 ### 4. Log in, once
 
 In the window that opens, log into the platform by hand (scan the QR code, enter your credentials,
-solve any challenge). Leave the browser **running**. Because the profile is persistent, you only do
-this again when the platform expires your session (typically rare).
+solve any challenge). Leave the browser **running**. Your login stays in that folder, so you only do
+this again when the platform ends your session.
 
 ### 5. Enable the source
 
-These sites are off until you opt in. In `~/.omniseek/profile.json`:
+These sites are off until you opt in. In `~/.omniseek/profile.json` (make the file if it is not there):
 
 ```json
 {
@@ -106,16 +123,17 @@ These sites are off until you opt in. In `~/.omniseek/profile.json`:
 }
 ```
 
-`enabled: true` is your explicit acknowledgment that you accept operator responsibility for these
-sources (see [SECURITY.md](../.github/SECURITY.md)). List under `bring_your_own` the sources you have logged
-in for; the rest stay dark. If you have logged in for all of them and want them all, write
-`"bring_your_own": true` instead of the map.
+Both parts are needed. `enabled: true` is your explicit acknowledgment that you accept operator responsibility
+for these sources (see [SECURITY.md](../.github/SECURITY.md)). List under `bring_your_own` the sources you have
+logged in for; the rest stay off. If you have logged in for all of them and want them all, write
+`"bring_your_own": true` instead of the map. Then restart your AI app.
 
 **Where "off by default" is enforced.** Not by this document: by
 `profile.is_source_enabled()` in `src/omniseek/core/profile.py`, which denies any source whose
 stability is `walled` unless it finds both `walled.enabled` and a `bring_your_own` opt-in. The deny
-applies **with or without a profile file**, so a fresh clone that has configured nothing reaches
-no site behind a login at all.
+applies **with or without a profile file**, so a fresh install that has configured nothing reaches
+no site behind a login at all. A source that is off is not asked by any way in: named alone, named among
+others, or through the address of a page. The answer says so, and how to switch it on.
 
 ### 6. Use it
 
@@ -142,9 +160,8 @@ Platforms watch for automation. OmniSeek is conservative by design, and you shou
   account from many machines at once.
 - **Keep it human-paced.** The defaults already insert human-like delays. Don't lower them to chase
   throughput on a sensitive account.
-- **Session expiry.** If a source starts returning empty, your login probably expired: bring the
-  browser to the foreground and log back in. `omniseek_sources(check_health=True)` reports CDP reachability per
-  source.
+- **When your login ends.** The search says so: the source is listed under `failed` with the reason (a login
+  page, a robot check, no browser on the port). Bring that browser to the front and log in again.
 
 Advanced: set `OMNISEEK_CDP_POOL=1` to keep a persistent CDP connection per browser (lower per-call
 latency, at the cost of a held connection). Off by default.
@@ -168,14 +185,19 @@ when named, for deployers who choose to build or enable them; the legal judgment
 
 ## Troubleshooting
 
-| Symptom | Likely cause | Fix |
-|---------|--------------|-----|
-| Source returns empty | session expired, or browser not running | re-launch + log in; check the port |
-| `cdp_health` fails | no Chrome on that port | run `launch_cdp.sh <port>` |
-| `cdp_health` fails though Chrome is up | Chrome started without `--remote-allow-origins=*` (Chrome 111+ rejects the CDP connection) | use `launch_cdp.sh` (it sets the flag), or add `--remote-allow-origins=*` to your own launch command |
-| `launch_cdp.sh` seems to do nothing, or `cdp_health` still fails after it | a previous Chrome already held this profile+port, so the new launch forwarded to it and exited | the launcher now kills a stale CDP instance on that port for you; if you had opened Chrome by hand on this profile, quit it and re-run |
-| Works once, then empties | parallel calls tripping flood-control | calls are serial by design; reduce concurrency |
-| Login challenge every time | profile dir not persistent | pass a STABLE `profile-dir` to `launch_cdp.sh` |
+The answer of a search names each source that could not be read, and why. The usual reasons:
+
+| What it says | What to do |
+|---------|-----|
+| The source is not switched on | Both `enabled` and an entry under `bring_your_own` are needed (step 5), then a restart of your AI app |
+| No browser on the port | Open one with the command in step 3, and leave it open |
+| The page asks for a login, or shows a robot check | Go to that browser window, log in or pass the check by hand, and search again |
+
+| Something else | Cause and fix |
+|---------|-----|
+| The command in step 3 opens a window, but the port stays closed | A Chrome with the same folder was already running, and the new command only opened a tab in it. Close that Chrome completely, then run the command again |
+| It works a few times and then stops | The site noticed too many visits. Leave it alone for a few hours |
+| It asks you to log in every time | The folder in `--user-data-dir` changes between runs. Use the same one each time |
 
 ---
 

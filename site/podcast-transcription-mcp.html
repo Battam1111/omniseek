@@ -50,9 +50,9 @@ omniseek_transcribe(url=&quot;https://www.buzzsprout.com/2529712/episodes/187948
   <h2>Install</h2>
   <div class="install">
     <div class="lbl">TWO COMMANDS</div>
-    <pre>uv tool install &quot;omniseek[asr]&quot; --with torch --with torchaudio
-claude mcp add omniseek -- omniseek</pre>
-    <div class="note">Turning speech into text needs this optional add-on (the <code>asr</code> extra and PyTorch). Details and disk sizes: <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md#podcast-and-video-transcription">Podcast and video transcription</a>.</div>
+    <pre>uv tool install --python 3.12 &quot;omniseek[asr]&quot; --with torch --with torchaudio
+omniseek setup</pre>
+    <div class="note">Turning speech into text needs this optional add-on (the <code>asr</code> extra and PyTorch). The second line connects Claude Code, Codex and Cursor, whichever of them you have. Details and disk sizes: <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md#podcast-and-video-transcription">Podcast and video transcription</a>.</div>
     <details class="more"><summary>Linux</summary><div class="note">Without an NVIDIA GPU, add <code>--torch-backend cpu</code> to the first command, or PyTorch downloads several GB of CUDA libraries you will not use.</div></details>
   </div>
 

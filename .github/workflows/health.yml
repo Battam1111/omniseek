@@ -31,15 +31,15 @@ jobs:
           cache: pip
       - name: Install package
         run: pip install .
-      - name: Run source health sweep
+      - name: Ask every source
         env:
           HEALTH_LIMIT: ${{ github.event.inputs.limit || '' }}
         run: |
-          args=(--out "$RUNNER_TEMP/health-latest.json" --vantage github-actions --budget-seconds 2700)
+          args=(--json --vantage github-actions --budget 2700)
           if [[ -n "$HEALTH_LIMIT" ]]; then
             args+=(--limit "$HEALTH_LIMIT")
           fi
-          python scripts/health_sweep.py "${args[@]}"
+          omniseek doctor --sources "${args[@]}" > "$RUNNER_TEMP/health-latest.json"
       - name: Generate health page
         run: |
           python scripts/gen_health_page.py \

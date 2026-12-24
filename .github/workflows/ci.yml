@@ -8,21 +8,22 @@ on:
 jobs:
   # The stranger's first ten minutes, on machines that are not ours: install the package the
   # way a fresh user does, boot MCP over stdio, handshake, list tools, and make one cache-only
-  # search call. The only assertion is that every call RETURNS. The 0.1.1 first-search deadlock
-  # (a lazy import racing the startup probe's imports on the event-loop thread) was invisible
+  # search call. The only assertion of that probe is that every call RETURNS. The 0.1.1 first-search
+  # deadlock (a lazy import racing the startup probe's imports on the event-loop thread) was invisible
   # to every engine test and fatal exactly here, Windows-flavored, which is why this job has a
-  # Windows leg.
+  # Windows leg. The newest Python is here because `uv tool install` picks the newest one there is.
   stranger:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest ]
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        python: [ "3.11", "3.x" ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
           cache: pip
       - name: Install like a stranger (real install, not editable)
         run: pip install .
@@ -31,6 +32,11 @@ jobs:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: python scripts/stdio_stranger_probe.py
+      # No PYTHONUTF8 here: a stranger's terminal does not set it either.
+      - name: The two commands of the README
+        run: |
+          omniseek setup other
+          omniseek doctor
       # Real MCP handshakes with the official Python client, not a /healthz ping: stdio, then the
       # HTTP service on the loopback address reached once as 127.0.0.1 and once as localhost.
       # /healthz stayed green through the 0.2.1 bug where every real HTTP client got 421.
@@ -45,8 +51,7 @@ jobs:
   # without local Docker still gets the image built + booted + smoke-tested on every push to main
   # (and on demand via workflow_dispatch). It builds THIS checkout through the compose `build`
   # profile (docs/install.md), so a Dockerfile change is tested before the release workflow ships it; the
-  # default compose service only pulls the published image. Skipped on PRs to avoid the
-  # chromium-layer build cost on every review.
+  # default compose service only pulls the published image. Skipped on PRs to keep a review quick.
   docker:
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request'

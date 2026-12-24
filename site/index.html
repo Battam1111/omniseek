@@ -87,21 +87,9 @@
   <div class="install" id="install">
     <h2 class="lbl-h">Get started</h2>
     <pre>uv tool install omniseek
-claude mcp add omniseek -- omniseek</pre>
-    <div class="note">Python 3.11 or newer; <a href="https://docs.astral.sh/uv/">uv</a> installs it if you don't have it.</div>
-    <div class="clients">
-      <details open><summary>Claude Code</summary>
-        <pre>claude mcp add omniseek -- omniseek</pre>
-      </details>
-      <details><summary>Cursor</summary>
-        <div class="note"><a href="cursor://anysphere.cursor-deeplink/mcp/install?name=omniseek&amp;config=eyJjb21tYW5kIjoib21uaXNlZWsifQ==">Add to Cursor</a> (opens Cursor), or add this to <code>~/.cursor/mcp.json</code>:</div>
-        <pre>{"mcpServers": {"omniseek": {"command": "omniseek"}}}</pre>
-      </details>
-      <details><summary>Codex</summary>
-        <pre>codex mcp add omniseek -- omniseek</pre>
-      </details>
-    </div>
-    <div class="note"><a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md">Other setups</a></div>
+omniseek setup</pre>
+    <div class="note">The first line installs it (no <code>uv</code> yet? <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md#quick-install">One line gets it</a>). The second connects Claude Code, Codex and Cursor, whichever of them you have, and reads a web page through the new connection to prove that it works. Then restart the app.</div>
+    <div class="note">Something not working? <code>omniseek doctor</code> tries every part and says what to do. <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md#connect-your-app">Other apps</a> &middot; <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md">other setups</a></div>
   </div>
 
   <ul class="data">

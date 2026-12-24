@@ -6,10 +6,47 @@ All notable changes to OmniSeek are documented here. The format follows
 Entries below the rename note predate it and use the project's former name, penumbra; they are
 history and are kept as written.
 
-## [Unreleased]
+## [0.4.0] - unreleased
+
+One command connects your AI app, and one says what is wrong. This release was tried from nothing on
+Windows, macOS and Linux, and what went wrong there is what changed here.
+
+### Added
+
+- **`omniseek setup`** finds Claude Code, Codex and Cursor on the computer, connects OmniSeek to each,
+  and starts it once to prove that it works. For any other app, `omniseek setup other` prints the block
+  to paste. `--dry-run` shows what it would write.
+- **`omniseek doctor`** tries every part (the install, the keys, the proxy, the extras, each app's
+  connection, a page read and a search), and says for everything that fails which command or which page
+  puts it right. `omniseek doctor --sources` asks every source, one by one, whether it answers from
+  where you are.
+- **`omniseek key`** lists the keys there are: what each is for, where to get it, whether you have it.
+  `omniseek key openalex` saves one and tries it at once; `omniseek key --check` tries them all.
+- **`omniseek serve`** runs the HTTP service. It makes its own token at the first start and prints the
+  line that connects an app.
+- **Fewer tools to begin with.** A new connection lists the seven everyday tools, so the other eleven
+  do not take room in every conversation; `--toolset research` or `--toolset full` lists more.
+  Connections that are already there keep all eighteen.
+- **Proxies.** OmniSeek uses the proxy your app or your system already has, and `omniseek doctor` says
+  which one that is.
 
 ### Changed
 
+- **An empty answer means that the sources looked and found nothing.** A missing key, a refused key, a
+  page that asks for a login, a robot check, a used-up free budget (and when it comes back) and a site
+  that is down are told apart, and each source that could not answer is named with its reason.
+- **No browser is touched until you allow it.** Sites behind a login are off by default as before, and
+  that now holds for every way in: a source named alone, named among others, or reached through the
+  address of a page. OmniSeek opens tabs of its own and closes those; yours stay as they are.
+- **YouTube, WeChat articles, Discord and the job pages of ByteDance and Feishu** were filed with the
+  sites behind a login, and refused when you named them. They need none, and answer.
+- **No browser in the package or the image.** There is no Chromium to install any more, and the image is
+  about 150 MB to download instead of about 600 MB. The few sources that need a browser use your own
+  Chrome, when you allow it.
+- **Without an OpenAlex key**, the AI labs' papers stay out of the broad search, so that the free daily
+  budget lasts for the paper searches you ask for.
+- **The weekly page of source health** says in plain words what answered, what refused GitHub's
+  machines, and what was not asked.
 - The figure under "See the difference" (README in each language, and the site home page) is
   redrawn on the video's own timeline: the 87 minutes as one line whose height is how densely he
   speaks, web search's two answers as a shaded stretch at minutes 1 to 8, and OmniSeek's find as
@@ -23,6 +60,24 @@ history and are kept as written.
   1,271), the papers that cite both as one dot each where the two seed papers overlap. The 38-second
   side-by-side video gives way to a 23-second one told on the same timeline
   (`assets/demo/seek-{en,zh}-dark.mp4`, `seek-en-light.mp4`).
+
+### Fixed
+
+- **Windows.** It installs and runs from folders with any name (spaces, Chinese characters, `&`); every
+  language prints in PowerShell; key files and settings saved by PowerShell or Notepad are read in the
+  encoding they were saved in; the database of AI incidents can be built.
+- **The newest Python.** `uv tool install` picks it, and some extras have no build for it yet: asking for
+  one then made uv remove OmniSeek altogether. Now the rest installs, and `omniseek doctor` prints the
+  command that gets the extra.
+- **A page that sends you to its login page** is reported as such. The login page used to come back as if
+  it were the content.
+- **Your own GitHub stars** are listed from the account of the key, whoever's key it is.
+
+### Removed
+
+- `scripts/bootstrap.sh`, `launch_cdp.sh`, `creds_doctor.py`, `health_sweep.py` and `prewarm.py`:
+  `omniseek setup`, `doctor`, `key` and `serve` do their work.
+- Two old work reports, `REPORT.md` and `FINDINGS.md`.
 
 ## [0.3.0] - 2026-11-11
 

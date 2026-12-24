@@ -1,4 +1,4 @@
-"""Render a Markdown source health page from one sweep JSON document."""
+"""The page "Which sources answer today", from one JSON document of `omniseek doctor --sources --json`."""
 
 from __future__ import annotations
 
@@ -9,21 +9,29 @@ from pathlib import Path
 from typing import Optional
 
 
-STATUSES = ("up", "degraded", "rate_limited", "blocked", "down", "skipped")
-VANTAGE_SENTENCE = (
-    "Checked from GitHub Actions runners; a residential or maintainer deployment "
-    "typically reaches more. One probe per source per run; this is a health signal, "
-    "not an availability guarantee."
-)
-_SKIPPED_POLICY_DETAILS = {
-    "explicit-only",
-    "requires operator credentials",
+# What the document says, and what a reader is told.
+STATUSES = {
+    "up": "answers",
+    "degraded": "answers in part",
+    "blocked": "refuses this machine",
+    "rate_limited": "too many requests",
+    "down": "no answer",
+    "skipped": "not asked",
 }
-_SKIPPED_BREAKDOWN_FIELDS = {
-    "policy": "skipped_policy",
-    "capability": "skipped_capability",
-    "budget": "skipped_budget",
+NAMED, NEEDS_KEY, OUT_OF_TIME = "explicit-only", "requires operator credentials", "sweep budget exhausted"
+NOT_ASKED = {
+    NAMED: "read only when you name it",
+    NEEDS_KEY: "needs a key, which the checking machine does not have",
+    OUT_OF_TIME: "not reached in the time this run had",
 }
+ACCESS = {"free": "free", "keyed": "needs a key", "walled": "needs your login"}
+
+INTRO = """\
+Once a week a GitHub machine asks each of OmniSeek's sources one small question. This is what came back. One
+question a week is a sign of life, not a promise.
+
+Some sites refuse GitHub's machines and answer a home computer, so yours usually reaches more.
+`omniseek doctor --sources` asks the same questions from where you are."""
 
 
 def _number(value: object, label: str) -> int | float:
@@ -44,14 +52,6 @@ def _text(value: object, label: str) -> str:
     return value
 
 
-def _skipped_category(detail: str) -> str:
-    if detail in _SKIPPED_POLICY_DETAILS:
-        return "policy"
-    if detail == "sweep budget exhausted":
-        return "budget"
-    return "capability"
-
-
 def _markdown(value: object) -> str:
     return (
         str(value)
@@ -64,131 +64,88 @@ def _markdown(value: object) -> str:
 
 def _validate(payload: dict) -> None:
     if not isinstance(payload, dict):
-        raise ValueError("sweep JSON must be an object")
-    _text(payload.get("generated_utc"), "generated_utc")
-    _text(payload.get("vantage"), "vantage")
-    _text(payload.get("omniseek_version"), "omniseek_version")
+        raise ValueError("the document must be a JSON object")
+    for field in ("generated_utc", "vantage", "omniseek_version"):
+        _text(payload.get(field), field)
     _number(payload.get("sweep_seconds"), "sweep_seconds")
 
     sources = payload.get("sources")
     if not isinstance(sources, list):
         raise ValueError("sources must be a JSON array")
     seen: set[str] = set()
-    actual = Counter()
     for index, row in enumerate(sources):
         if not isinstance(row, dict):
             raise ValueError(f"sources[{index}] must be an object")
-        name = _text(row.get("name"), f"sources[{index}].name")
-        if name in seen:
-            raise ValueError(f"duplicate source name: {name}")
-        seen.add(name)
-        _text(row.get("domain"), f"sources[{index}].domain")
-        _text(row.get("tier"), f"sources[{index}].tier")
-        status = _text(row.get("status"), f"sources[{index}].status")
-        if status not in STATUSES:
-            raise ValueError(f"unknown source status: {status}")
-        actual[status] += 1
-        latency = row.get("latency_ms")
-        if latency is not None:
-            _number(latency, f"sources[{index}].latency_ms")
-        if status == "skipped" and latency is not None:
-            raise ValueError("skipped sources must have null latency_ms")
-        _text(row.get("detail"), f"sources[{index}].detail")
+        for field in ("name", "domain", "tier", "status", "detail"):
+            _text(row.get(field), f"sources[{index}].{field}")
+        if row["name"] in seen:
+            raise ValueError(f"duplicate source name: {row['name']}")
+        seen.add(row["name"])
+        if row["status"] not in STATUSES:
+            raise ValueError(f"unknown source status: {row['status']}")
+        if row.get("latency_ms") is not None:
+            _number(row["latency_ms"], f"sources[{index}].latency_ms")
+            if row["status"] == "skipped":
+                raise ValueError("skipped sources must have null latency_ms")
 
     summary = payload.get("summary")
     if not isinstance(summary, dict):
         raise ValueError("summary must be a JSON object")
-    for status in STATUSES:
-        count = _count(summary.get(status), f"summary.{status}")
-        if count != actual[status]:
-            raise ValueError(f"summary.{status} does not match sources")
-    total = _count(summary.get("total"), "summary.total")
-    if total != len(sources):
-        raise ValueError("summary.total does not match sources")
-    skipped_actual = Counter(
-        _skipped_category(row["detail"])
-        for row in sources
-        if row["status"] == "skipped"
-    )
-    for category, field in _SKIPPED_BREAKDOWN_FIELDS.items():
-        count = _count(summary.get(field), f"summary.{field}")
-        if count != skipped_actual[category]:
+    why = Counter(row["detail"] for row in sources if row["status"] == "skipped")
+    expected = {status: sum(row["status"] == status for row in sources) for status in STATUSES}
+    expected["skipped_policy"] = why[NAMED] + why[NEEDS_KEY]
+    expected["skipped_budget"] = why[OUT_OF_TIME]
+    expected["skipped_capability"] = expected["skipped"] - expected["skipped_policy"] - expected["skipped_budget"]
+    expected["total"] = len(sources)
+    for field, count in expected.items():
+        if _count(summary.get(field), f"summary.{field}") != count:
             raise ValueError(f"summary.{field} does not match sources")
 
 
 def render_page(payload: dict) -> str:
     _validate(payload)
-    summary = payload["summary"]
+    rows = payload["sources"]
+    asked = [row for row in rows if row["status"] != "skipped"]
+    count = Counter(row["status"] for row in rows)
+    why = Counter(NOT_ASKED.get(row["detail"], "for a reason of its own") for row in rows if row["status"] == "skipped")
+    answered = count["up"] + count["degraded"]
     lines = [
-        "# OmniSeek source health",
+        "# Which sources answer today",
         "",
-        (
-            f"Up: {summary['up']} | Degraded: {summary['degraded']} | "
-            f"Rate limited: {summary['rate_limited']} | Blocked: {summary['blocked']} | "
-            f"Down: {summary['down']} | "
-            f"Skipped: {summary['skipped']} | Total: {summary['total']}"
-        ),
-        (
-            "Blocked means the source answered but refused this vantage or credential; "
-            "it is not counted as Down."
-        ),
-        (
-            f"Skipped breakdown: policy={summary['skipped_policy']} | "
-            f"capability absent={summary['skipped_capability']} | "
-            f"sweep budget={summary['skipped_budget']}"
-        ),
+        INTRO,
         "",
-        f"Generated UTC: {_markdown(payload['generated_utc'])}",
-        f"Vantage: {_markdown(payload['vantage'])}",
-        f"OmniSeek version: {_markdown(payload['omniseek_version'])}",
-        f"Sweep duration: {_markdown(payload['sweep_seconds'])} seconds",
+        f"Checked {_markdown(payload['generated_utc'])} from {_markdown(payload['vantage'])}, with OmniSeek "
+        f"{_markdown(payload['omniseek_version'])}, in {payload['sweep_seconds']:.0f} seconds.",
         "",
-        VANTAGE_SENTENCE,
+        f"**{answered} of the {len(asked)} sources asked answered.**",
         "",
+        "| Result | Sources |",
+        "| --- | --- |",
     ]
+    lines += [f"| {word} | {count[status]} |" for status, word in STATUSES.items() if status != "skipped"]
+    lines += [f"| not asked: {reason} | {n} |" for reason, n in why.most_common()]
+    lines.append("")
 
     by_domain: dict[str, list[dict]] = {}
-    for row in payload["sources"]:
+    for row in rows:
         by_domain.setdefault(row["domain"], []).append(row)
-
     for domain in sorted(by_domain):
-        lines.extend([
-            f"## {_markdown(domain)}",
-            "",
-            "| Source | Tier | Status | Latency | Detail |",
-            "| --- | --- | --- | --- | --- |",
-        ])
+        lines += [f"## {_markdown(domain)}", "", "| Source | Access | Result | Took | Why |", "| --- | --- | --- | --- | --- |"]
         for row in sorted(by_domain[domain], key=lambda item: item["name"]):
-            latency = (
-                "n/a"
-                if row["latency_ms"] is None
-                else f"{row['latency_ms']} ms"
-            )
-            detail = "" if row["status"] == "up" else _markdown(row["detail"])
-            lines.append(
-                f"| {_markdown(row['name'])} | {_markdown(row['tier'])} | "
-                f"{_markdown(row['status'])} | {latency} | {detail} |"
-            )
+            took = "" if row["latency_ms"] is None else f"{row['latency_ms'] / 1000:.1f} s"
+            reason = "" if row["status"] == "up" else NOT_ASKED.get(row["detail"], row["detail"])
+            lines.append(f"| {_markdown(row['name'])} | {_markdown(ACCESS.get(row['tier'], row['tier']))} | "
+                         f"{STATUSES[row['status']]} | {took} | {_markdown(reason)} |")
         lines.append("")
-
-    page = "\n".join(lines)
-    if "\N{EM DASH}" in page:
-        raise ValueError("generated page contains an em dash")
-    return page
-
-
-def _parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sweep_json")
-    parser.add_argument("--out", default="README.md")
-    return parser.parse_args(argv)
+    return "\n".join(lines)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    args = _parse_args(argv)
-    source = Path(args.sweep_json)
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    page = render_page(payload)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sweep_json")
+    parser.add_argument("--out", default="README.md")
+    args = parser.parse_args(argv)
+    page = render_page(json.loads(Path(args.sweep_json).read_text(encoding="utf-8")))
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(page, encoding="utf-8", newline="\n")
