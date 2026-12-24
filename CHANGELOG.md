@@ -35,6 +35,10 @@ Windows, macOS and Linux, and what went wrong there is what changed here.
 - **An empty answer means that the sources looked and found nothing.** A missing key, a refused key, a
   page that asks for a login, a robot check, a used-up free budget (and when it comes back) and a site
   that is down are told apart, and each source that could not answer is named with its reason.
+- **Collecting an answer sends nothing.** You can ask with a short wait and ask again a little later for
+  the rest (`staleness="cache_only"`). For some sources the second call used to send requests of its
+  own. Now it only reads what the first one brought in, and `_meta.not_kept` names the sources that have
+  nothing to read yet.
 - **No browser is touched until you allow it.** Sites behind a login are off by default as before, and
   that now holds for every way in: a source named alone, named among others, or reached through the
   address of a page. OmniSeek opens tabs of its own and closes those; yours stay as they are.
@@ -71,6 +75,8 @@ Windows, macOS and Linux, and what went wrong there is what changed here.
   command that gets the extra.
 - **A page that sends you to its login page** is reported as such. The login page used to come back as if
   it were the content.
+- **A search that ran out of time** no longer leaves an empty answer behind for the next one to read, and
+  an empty answer that is kept for a few minutes keeps its reason.
 - **Your own GitHub stars** are listed from the account of the key, whoever's key it is.
 
 ### Removed
