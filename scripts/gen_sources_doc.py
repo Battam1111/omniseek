@@ -78,8 +78,6 @@ def main() -> int:
         lines.append("")
         for s in rows:
             tags = [f"`{s.get('access_tier', 'free')}`"]
-            if s.get("needs_credentials"):
-                tags.append("`bring-your-own-login`")
             if s.get("explicit_only"):
                 tags.append("`by-name-only`")
             if s.get("kind"):
