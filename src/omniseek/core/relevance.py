@@ -20,6 +20,8 @@ This is BM25-shaped math over weighted fields, computed within the candidate set
              token matches by itself; a CJK run matches when the doc holds MORE THAN A THIRD of
              the run's distinct bigrams. Without this, one 2-char fragment of a typed phrase
              ("模型" of "奖励模型", the cross-word "化学" of "强化学习") admitted any doc.
+  together   only where a caller asks for it (``passage``): the score times the share of the query
+             that ONE passage of the doc holds (see _together).
 
 It is judgment-free: no owner preferences, no learned weights, nothing tunable
 per source. The agent still re-ranks; this layer only stops the funnel from
@@ -176,9 +178,27 @@ def corpus_stats(items: list[list[tuple[str, float]]]) -> dict:
     return {"n": n, "df": df, "avgdl": (total / n if n else 0.0) or 1.0}
 
 
+def _together(units: list[tuple[str, ...]], title: list[str], body: list[str], width: int) -> float:
+    """The largest share of the query that the title and ONE passage of ``body`` hold together, over
+    0 up to 1: a word unit counts whole, a run by the share of its bigrams. A passage is ``width``
+    tokens long and one starts every ``width // 2``."""
+    wanted = {t for u in units for t in u}
+    head = wanted.intersection(title)
+    step = width // 2
+    blocks: dict[int, set] = {}   # the query's tokens in each half passage; a passage is two in a row
+    for i, t in enumerate(body):
+        if t in wanted:
+            blocks.setdefault(i // step, set()).add(t)
+
+    def share(have: set) -> float:
+        return sum(sum(1 for t in u if t in have) / len(u) for u in units) / len(units)
+
+    return max([share(head)] + [share(head | have | blocks.get(k + 1, set())) for k, have in blocks.items()])
+
+
 def field_scores(items: list[list[tuple]], query: str,
                  corpus: dict | None = None, extra_len: list[float] | None = None,
-                 pair_weight: float = 0.0, tokenized: bool = False) -> list[float]:
+                 pair_weight: float = 0.0, tokenized: bool = False, passage: int = 0) -> list[float]:
     """BM25-lite score of each item against ``query``.
 
     Each item is a list of (text, weight) fields, e.g. [(title, 3.0), (body, 1.0)].
@@ -192,7 +212,9 @@ def field_scores(items: list[list[tuple]], query: str,
     and its contribution times ``pair_weight`` (see doc_scores). Pairs never decide WHETHER an item
     matches (that is still the word units) and add nothing to an item's length. Not with ``corpus``
     (its statistics hold no pairs). ``tokenized``: each field's text is given as its token list
-    (see _weighted_tf); the scores are the same as for the texts.
+    (see _weighted_tf); the scores are the same as for the texts. ``passage`` > 0: each score is
+    multiplied by the share of the query that the first field and one passage of that many tokens of
+    the other fields hold together (_together); which items match is unchanged.
     """
     terms = query_terms(query)
     n = len(items)
@@ -223,7 +245,7 @@ def field_scores(items: list[list[tuple]], query: str,
     idf = {t: math.log(1.0 + (n_all - dfs[t] + 0.5) / (dfs[t] + 0.5)) for t in weight}
 
     out: list[float] = []
-    for tf, dl in zip(tfs, lens):
+    for fields, tf, dl in zip(items, tfs, lens):
         if not any(_unit_hit(u, tf) for u in units):
             out.append(0.0)
             continue
@@ -233,6 +255,9 @@ def field_scores(items: list[list[tuple]], query: str,
             f = tf.get(t, 0.0)
             if f > 0.0:
                 s += wt * idf[t] * (f * (_K1 + 1.0)) / (f + _K1 * norm)
+        if passage:
+            first, *rest = (text if tokenized else tokenize(text) for text, _w in fields)
+            s *= _together(units, first, [t for toks in rest for t in toks], passage)
         out.append(s)
     return out
 
@@ -260,22 +285,24 @@ def doc_scores(docs, query: str, *, empty_body_unknown: bool = False,
 
 
 def doc_scores_tokens(docs: list[tuple[list[str], list[str]]], query: str, *,
-                      empty_body_unknown: bool = False, pair_weight: float = 0.0) -> list[float]:
+                      empty_body_unknown: bool = False, pair_weight: float = 0.0,
+                      passage: int = 0) -> list[float]:
     """doc_scores over documents given as (title tokens, content tokens), i.e. tokenize(title or "")
-    and tokenize(content or ""); the same scores, for a caller that already holds the tokens."""
+    and tokenize(content or ""); the same scores, for a caller that already holds the tokens.
+    ``passage`` (merge_rank, rank.PASSAGE_TOKENS): see field_scores; 0 leaves the scores as they are."""
     items = [[(tt, 3.0), (tc, 1.0)] for tt, tc in docs]
-    return _doc_scores(items, query, empty_body_unknown, pair_weight, True)
+    return _doc_scores(items, query, empty_body_unknown, pair_weight, True, passage)
 
 
 def _doc_scores(items: list, query: str, empty_body_unknown: bool, pair_weight: float,
-                tokenized: bool) -> list[float]:
+                tokenized: bool, passage: int = 0) -> list[float]:
     if not empty_body_unknown:
-        return field_scores(items, query, pair_weight=pair_weight, tokenized=tokenized)
+        return field_scores(items, query, pair_weight=pair_weight, tokenized=tokenized, passage=passage)
     body = [_weighted_tf([it[1]], tokenized=tokenized)[1] for it in items]
     known = [b for b in body if b > 0]
     avg = sum(known) / len(known) if known else 0.0
     return field_scores(items, query, extra_len=[avg if b == 0 else 0.0 for b in body],
-                        pair_weight=pair_weight, tokenized=tokenized)
+                        pair_weight=pair_weight, tokenized=tokenized, passage=passage)
 
 
 def filter_rank(docs, query: str):

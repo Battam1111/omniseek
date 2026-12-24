@@ -1128,7 +1128,7 @@ def _build_diagnostic(adapter: "SourceAdapter", *, docs: list, captures: list,
         if up is not None and isinstance(rec, dict) and rec not in (captures or []):
             captures = [*(captures or []), rec]   # a tap-only record (the direct layer) joins the evidence
         # Captures whose helper ALREADY explains the empty (a search-index venue's engine_empty /
-        # filtered_all / backend, nowcoder's no_match, a filtered search's out_of_coverage). The generic line below reads as "no evidence
+        # filtered_all, nowcoder's no_match, a filtered search's out_of_coverage). The generic line below reads as "no evidence
         # was captured", so writing it OVER a captured explanation is what sent one WORKING source to
         # the repair loop twice. When such a capture is present, point AT it.
         explained = sorted({h for h in ((c or {}).get("helper") for c in (captures or [])
@@ -1860,7 +1860,7 @@ def build_search_plan(catalog: dict, policy: PolicySnapshot, query: str,
 
 # The helpers of captures that EXPLAIN an empty answer (a search-index venue's, nowcoder's, a filtered
 # search's): not a failure. _build_diagnostic points at them.
-_EXPLAINED_EMPTY = ("engine_empty", "filtered_all", "backend", "no_match", "out_of_coverage")
+_EXPLAINED_EMPTY = ("engine_empty", "filtered_all", "no_match", "out_of_coverage")
 # The helpers of captures that hold words only (no status, no exception) and still say that the question was
 # not answered: a login page, a bot check, a refusal, an answer nobody could read. Without this list a source
 # that was logged out read as one that had found nothing.

@@ -48,7 +48,8 @@ or by hand (``python -m omniseek.core.exit_node <source> ...`` from the release 
      A host that failed on every node read, the one in use included (``_down_everywhere``: the site
      turns everybody away, as export.arxiv.org's API did from 2026-12-02), cannot be fixed by a switch:
      when no node passes everything, such hosts are left out and the first node passing the rest wins;
-     the notice names them.
+     the notice names them. When the rest answer on the node in use as well, that was a blip as in 2:
+     nothing is switched (2026-12-25: a dead site beside hosts that were fine moved OmniSeek to another node).
   4. A winner: switch the selector to it (only the selection; no rule, no config file), fetch the
      addresses again on the default route (less the hosts left out in 3); every fetch answering keeps it, anything else switches back. No winner: no
      switch. Every sweep ends with one notice through the push outlet saying what it did and why.
@@ -645,6 +646,11 @@ def _sweep_locked(failed: dict, deadline: float, why: str, L: float, tail: float
         if not passing:
             everywhere = _down_everywhere(urls, res.get("pre"), readings)
             if everywhere and everywhere != set(by_host):
+                if res.get("pre") and _all_ok(_without(res["pre"], everywhere)):
+                    res["outcome"], res["down_everywhere"] = "blip", sorted(everywhere)
+                    log.warning("exit-node: %s fail on every node and the rest answer on %s: nothing to switch for, no notice",
+                                ", ".join(sorted(everywhere)), original)
+                    return res
                 passing = [n for n, r in readings.items() if _all_ok(_without(r, everywhere))]
             else:
                 everywhere = set()

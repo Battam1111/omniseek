@@ -11,20 +11,16 @@ Three halves, tried in this order:
     (where.relay_device_key) and the relay's address (SERVICES.tsv 服务/search-relay) are both
     readable; ``site:`` / ``-site:`` become the tool's allowed / blocked domains. Up to 8 at once,
     no pacing; 3 failures in a row cool it for 120 s. Any failure falls through to the next half.
-  * Brave Search API (robust) when ``<credentials>/brave.json`` has ``api_key``;
-  * else DuckDuckGo HTML (keyless, fragile — soft-rate-limits with HTTP 202, so we
-    pace, retry, then break the circuit). Drop a Brave key any time to upgrade with
-    zero code change.
-  * The fallback's declaration (upstreams.json "duckduckgo_html") can switch it off with a
-    "disabled" entry (the generic switch: reason + source live there, this module only
-    reads it). It is in service: the host it posts to, html.duckduckgo.com, allows / in its
-    robots.txt (checked 2026-09-29, see that entry's notes).
+  * Brave Search API when ``<credentials>/brave.json`` has ``api_key``: the only half an ordinary
+    install has, so its key is one of those ``omniseek key`` knows;
+  * DuckDuckGo HTML (keyless), switched off since 2026-12-25: it meets a program with a human check.
+    Its declaration (upstreams.json "duckduckgo_html") holds the "disabled" entry with the reason; this
+    module only reads it, and serves the half again when the entry is gone.
 
 All halves are circuit-broken over ONE module-global ledger (Brave and DDG paced too); ``backend_state()`` is the pure read of it, and when no half can
 serve, ``search_web`` raises instead of sending (a request into a cooling backend buys
-no information and only re-arms the limiter). With the fallback disabled that error is
-``WebSearchUnavailable``: the callers answer it with an EMPTY result whose diagnostic is
-the error's message (the relay's and Brave's state + the declared reason), and nothing reaches DuckDuckGo.
+no information and only re-arms the limiter). The error says what would serve: the missing key, or when a half
+opens again. A caller passes it on; it never becomes an empty answer.
 """
 
 from __future__ import annotations
@@ -46,12 +42,18 @@ import anyio
 import httpx
 from bs4 import BeautifulSoup
 
-from omniseek.core import _guard, _probe, diag, http, portal, upstreams
+from omniseek.core import _guard, _probe, auth, diag, http, portal, upstreams
 from omniseek import where
 
 logger = logging.getLogger(__name__)
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0 Safari/537.36"
+auth.register_template("brave", {
+    "api_key": "YOUR_BRAVE_SEARCH_API_KEY",
+    "_help": "Posts on LinkedIn, X, Quora, Glassdoor, Zhihu and six more sites, found through Brave's web search, and "
+             "all of Reddit. The first $5 of each month are free, about 1,000 searches, once a card is on file: "
+             "https://api-dashboard.search.brave.com/app/keys",
+})
 _BRAVE_CRED = where.credentials() / "brave.json"
 
 # Brave resilience: a circuit-breaker + a ~1-req/s rate gate (free tier ≈ 1 qps). Without
@@ -108,6 +110,7 @@ _RELAY_RETRY_DEFAULT_S = 5.0      # wait before the one resend when the answer c
 _RELAY_RETRY_MAX_S = 20.0         # a longer Retry-After is not waited for: the call falls to Brave / DDG
 _RELAY_BREAK_AFTER = 3
 _RELAY_COOLDOWN = 120.0
+_RELAY_OFF_S = 3600.0             # the relay says its search channel is switched off: a person changes that, not a wait
 _RELAY_SNIPPET_MAX = 900          # a result may be quoted several times, about 150 characters each
 _RELAY_BASE_RETRY_S = 300.0       # an unreadable relay address is looked up again after this long
 # Search-tool error codes that are about this query, not the relay: they fall through but do not count
@@ -134,11 +137,13 @@ _relay_sem_loop = None
 
 
 class _RelayFailed(Exception):
-    """The relay half could not answer this call; ``counts`` says whether it counts toward its breaker."""
+    """The relay half could not answer this call; ``counts`` says whether it counts toward its breaker,
+    ``off`` that the relay has its search switched off: the next call would get the same answer."""
 
-    def __init__(self, msg: str, counts: bool = True) -> None:
+    def __init__(self, msg: str, counts: bool = True, off: bool = False) -> None:
         super().__init__(msg)
         self.counts = counts
+        self.off = off
 
 
 def _services_reader():
@@ -337,17 +342,18 @@ def _relay_failed(exc: BaseException) -> str:
     record it for backend_state, and return the one-line reason."""
     global _relay_cooldown_until, _relay_consecutive_failures
     msg = str(exc) if isinstance(exc, _RelayFailed) else f"{type(exc).__name__}: {exc}"
+    off = getattr(exc, "off", False)
     tripped = False
     with _relay_lock:
-        if getattr(exc, "counts", True):
+        if off or getattr(exc, "counts", True):
             _relay_consecutive_failures += 1
-            if _relay_consecutive_failures >= _RELAY_BREAK_AFTER:
-                _relay_cooldown_until = time.time() + _RELAY_COOLDOWN
+            if off or _relay_consecutive_failures >= _RELAY_BREAK_AFTER:
+                _relay_cooldown_until = time.time() + (_RELAY_OFF_S if off else _RELAY_COOLDOWN)
                 _relay_consecutive_failures = 0
                 tripped = True
         until = _relay_cooldown_until
     if tripped:
-        msg += f"; {_RELAY_BREAK_AFTER} in a row, cooling {_RELAY_COOLDOWN:.0f}s until {_clock(until)}"
+        msg += ("; " if off else f"; {_RELAY_BREAK_AFTER} in a row, ") + f"asked again after {_clock(until)}"
     _fail(f"relay: {msg}")
     return msg
 
@@ -372,29 +378,14 @@ class _BraveUnavailable(Exception):
         self.cooldown = cooldown
 
 
-class WebSearchUnavailable(RuntimeError):
-    """No half may serve this call and the fallback is disabled by its declaration: Brave is unkeyed,
-    cooling or just failed, and nothing was sent to the fallback. The search-index venues and
-    nowcoder's site search answer it with an EMPTY result whose diagnostic is this message, never
-    with a silent empty."""
-
-
 # The upstream the keyless fallback belongs to (upstreams.json). A "disabled" entry there switches the
 # fallback off (upstreams.disabled_reason); the declaration holds the reason, this module only reads it.
 _FALLBACK_UID = "duckduckgo_html"
 
 
 def _ddg_off() -> Optional[str]:
-    """The declared reason the fallback is out of service, or None when it serves (the usual case)."""
+    """The declared reason the fallback is out of service, or None when it serves."""
     return upstreams.disabled_reason(_FALLBACK_UID)
-
-
-def _ddg_refused(off: str) -> "WebSearchUnavailable":
-    """The error ``_ddg`` / ``_addg`` raise when the fallback is disabled: whoever the caller is,
-    nothing is sent."""
-    global _last_error
-    _last_error = f"{off} (upstreams.json {_FALLBACK_UID}.disabled); nothing sent to DuckDuckGo"
-    return WebSearchUnavailable(_last_error)
 
 
 def _brave_key():
@@ -488,26 +479,20 @@ def _no_backend(key: Optional[str], ddg_off: Optional[str],
                 brave_error: Optional[str] = None, relay: str = "relay unkeyed",
                 relay_sent: bool = False) -> RuntimeError:
     """The error for a call no half may serve. With the fallback in service it is the all-halves-
-    cooling error above; with the fallback disabled by its declaration it is ``WebSearchUnavailable``,
-    naming the relay's and Brave's state (unkeyed / cooling / this call's failure) and the declared reason."""
-    global _last_error
+    cooling error above; without it, the relay's and Brave's state (unkeyed / cooling / this call's failure).
+    An ordinary install has Brave alone: there it is what Brave said, or how to get its key."""
     if not ddg_off:
         sent = ("nothing sent to DuckDuckGo" if (brave_error or relay_sent) else "no request sent")
         return _both_cooling(key, relay, brave_error, sent)
     left = _brave_cooldown_until - time.time()
-    cooling = (f"cooling {math.ceil(left)}s until {_clock(_brave_cooldown_until)}"
-               if key and left > 0 else "")
-    if not key:
-        brave = "brave unkeyed"
-    elif brave_error:
-        brave = f"brave failed ({brave_error[:200]})" + (f", {cooling}" if cooling else "")
-    else:
-        brave = f"brave {cooling or 'unavailable'}"
-    sent = "nothing sent to DuckDuckGo" if (brave_error or relay_sent) else "no request sent"
-    # the declared reason first: a diagnostic capture keeps only the head of a long message
-    _last_error = (f"web-search backend unavailable: {ddg_off} "
-                   f"(upstreams.json {_FALLBACK_UID}.disabled); {relay}; {brave}; {sent}")
-    return WebSearchUnavailable(_last_error)
+    again = f"; asked again after {_clock(_brave_cooldown_until)} ({math.ceil(left)}s)" if key and left > 0 else ""
+    if not _relay_expected():
+        return _fail("this is looked up in Brave's web search, " + (
+            f"which did not answer: {brave_error[:200]}{again}" if brave_error
+            else f"which failed a while ago{again}" if key else f"and there is {auth.no_key('brave')}"))
+    brave = f"brave failed ({brave_error[:200]})" if brave_error else "brave unavailable" if key else "brave unkeyed"
+    return _fail(f"web-search backend unavailable: {relay}; {brave}{again}"
+                 f"{'' if (brave_error or relay_sent) else '; no request sent'}")
 
 
 def search_web(query: str, n: int = 8) -> list[dict]:
@@ -564,7 +549,7 @@ async def _abrave(query: str, n: int, key: str) -> list[dict]:
         timeout=15,
     )
     upstreams.observe_response("brave_search", r, defer_on_429=False)  # upstreams.SELF_BACKOFF
-    if r.status_code in (401, 403):
+    if r.status_code in (401, 403) or (r.status_code == 422 and "SUBSCRIPTION_TOKEN" in r.text):   # 422: a wrong key
         raise _BraveUnavailable(f"brave key rejected ({r.status_code})", 3600)
     if r.status_code == 402:  # opens again with the next billing month; asking sooner only gets another 402
         raise _BraveUnavailable("brave's monthly credit is used up (402)", 3600)
@@ -578,12 +563,12 @@ async def _abrave(query: str, n: int, key: str) -> list[dict]:
 
 def _relay_error_code(resp: httpx.Response) -> str:
     """The relay's error code ({"type":"error","error":{"message":<code>}}), only the characters a code
-    has (the same reading as relay_watch.error_code); never the body text."""
+    has, a blank for anything else; never the body text."""
     try:
         m = (resp.json().get("error") or {}).get("message")
     except Exception:  # noqa: BLE001
         return ""
-    return re.sub(r"[^a-z0-9_.]", "", str(m or "").lower())[:80]
+    return re.sub(r"[^a-z0-9_.]+", " ", str(m or "").lower()).strip()[:80]
 
 
 async def _arelay(query: str, n: int, base: str, key: str) -> list[dict]:
@@ -618,7 +603,8 @@ async def _arelay(query: str, n: int, base: str, key: str) -> list[dict]:
         code = _relay_error_code(r)
         # a 400 / 404 / 410 / 422 is an answer about this request, not the relay's health (_guard's rule)
         raise _RelayFailed(f"HTTP {r.status_code}" + (f" {code}" if code else ""),
-                           counts=_guard.counts_against_upstream(status=r.status_code))
+                           counts=_guard.counts_against_upstream(status=r.status_code),
+                           off=code.startswith("channel_disabled"))
     try:
         data = r.json()
     except ValueError as exc:
@@ -651,7 +637,7 @@ async def _addg_gate() -> None:
 async def _addg(query: str, n: int) -> list[dict]:
     off = _ddg_off()
     if off:  # disabled by its declaration: refuse here too, whoever called
-        raise _ddg_refused(off)
+        raise _fail(f"{off}; nothing sent to DuckDuckGo")
     _ddg_guard()  # cooling → raise WITHOUT sending anything
     soft = 0       # consecutive HTTP 202 soft rate-limits this call
     transient = 0  # transient network faults this call
@@ -702,8 +688,7 @@ async def asearch_web(query: str, n: int = 8) -> list[dict]:
     All halves are circuit-broken, so the FIRST thing this does is read the breakers: when none can
     serve it raises WITHOUT sending anything (a request into a cooling backend buys no information and
     re-arms the limiter). ``backend_state()`` is the pure read of the same ledger. With the fallback
-    disabled, "none can serve" means the relay and Brave are unkeyed, cooling or failing, and the error
-    is ``WebSearchUnavailable`` carrying the declared reason.
+    disabled, "none can serve" means the relay and Brave are unkeyed, cooling or failing.
 
     (CN-engine backends rejected 2026-06-03: cn.bing.com IGNORES the ``site:`` operator
     → returns general web junk; Baidu blocks the bot; Sogou's xhs index is sparse. Brave
@@ -724,7 +709,7 @@ async def asearch_web(query: str, n: int = 8) -> list[dict]:
             _relay_ok()
             _last_served = "relay"
             return hits
-    relay_part = _relay_part(bool(relay), relay_error)
+    relay_part = "relay does not search this site" if refused else _relay_part(bool(relay), relay_error)
     key = _brave_key()
     now = time.time()
     brave_ok = bool(key) and now >= _brave_cooldown_until
@@ -868,7 +853,7 @@ async def _aping() -> tuple[Optional[bool], str]:
             await asearch_web("site:example.com test", n=1)  # reachable if no exception (empty is fine)
             ok, msg = True, f"OK ({_last_served or backend} backend)"
         except Exception as exc:  # noqa: BLE001
-            ok, msg = False, f"{backend}: {type(exc).__name__}: {exc}"
+            ok, msg = False, str(exc) if type(exc) is RuntimeError else f"{backend}: {type(exc).__name__}: {exc}"
             if _probe.says_rate_limited(str(exc)):
                 # The engine's own rate-limit signal (DuckDuckGo's 202 soft limit, Brave's 429):
                 # it answered, but not whether search serves: not verified. Cached like any probe

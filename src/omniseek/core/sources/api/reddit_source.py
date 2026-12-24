@@ -48,9 +48,10 @@ routes to no subreddit at all gets one reddit-wide search, marked ``sitewide``; 
 does one whose routed subreddits all refused or matched nothing (those hits also carry
 ``metadata.sitewide_reason`` and ``routed_subreddits``). The reddit-wide search is
 ``site:reddit.com <query>`` through OmniSeek's shared web-search backend, the posts it names read from
-Arctic's ``/posts/ids`` (reddit 403s its own search.json in the browser); see _SITEWIDE_SITE. A
+Arctic's ``/posts/ids`` (reddit 403s its own search.json in the browser); see _SITEWIDE_SITE. A post
+Arctic could not give comes back as the search engine's title and excerpt, with ``metadata.why_excerpt``. A
 search that was blocked or failed is noted as such (``reddit.cdp_search_blocked`` / ``_error``,
-``reddit.sitewide_web_search`` with when the backend opens again, ``reddit.sitewide_arctic_failed``)
+``reddit.sitewide_web_search`` with what is missing or when an engine opens again)
 and its empty answer is not cached; only a search that was answered can say "nothing found". A hit counts only when it carries one of the
 query's content terms that name no routed subreddit, if the query has any (_on_topic): a word naming a
 sub ("teacher" -> r/Teachers) matches that sub's every post, which says nothing about the topic.
@@ -78,7 +79,7 @@ from tenacity import AsyncRetrying, RetryCallState, retry_if_result, stop_after_
 from omniseek.core import _probe, cache, diag, fetcher, http, portal, upstreams
 from omniseek.core._guard import GateBusy, answered, bounded_async_slot, in_broad_sweep
 from omniseek.core.fetcher import register_adapter
-from omniseek.core.normalize import Document, mk_signal
+from omniseek.core.normalize import Document, jsonsafe, mk_signal
 from omniseek.core.sources._base import SourceBase
 
 logger = logging.getLogger(__name__)
@@ -776,10 +777,12 @@ def _sitewide_eligible(q: str, override_subs: Optional[list[str]]) -> bool:
 # "sim2real"). So OmniSeek's shared web-search backend
 # (_search_backend.asearch_web: its pacing, breakers and cooldowns, no request path of our own) runs
 # `site:reddit.com <query>`, the post ids come out of the result URLs, and Arctic's /posts/ids (the
-# lookup that keeps working while its search sheds load) returns the posts themselves.
+# lookup that keeps working while its search sheds load) returns the posts themselves. A post Arctic
+# cannot give (it is down, or has no copy: it took in nothing after 2026-12-17) comes back as the search
+# engine shows it, its title and excerpt, and says so.
 _SITEWIDE_SITE = "reddit.com"
 # /r/<sub>/comments/<id>/<slug>/[<comment id>/] or /comments/<id>: the post id is the base36 segment.
-_POST_PATH_RE = re.compile(r"^/(?:r/[^/]+/)?comments/([a-z0-9]{3,12})(?:/|$)", re.IGNORECASE)
+_POST_PATH_RE = re.compile(r"^/(?:r/([^/]+)/)?comments/([a-z0-9]{3,12})(?:/|$)", re.IGNORECASE)
 
 
 # Results asked of the engine: the most one Brave call returns. It bills per query, not per result,
@@ -787,82 +790,57 @@ _POST_PATH_RE = re.compile(r"^/(?:r/[^/]+/)?comments/([a-z0-9]{3,12})(?:/|$)", r
 _SITEWIDE_ENGINE_N = 20
 
 
-def _post_ids_from_urls(urls) -> list[str]:
-    """Distinct reddit post ids in engine order (pure). A comment permalink names its post."""
-    ids: list[str] = []
-    for u in urls:
-        try:
-            p = urlparse(u or "")
-        except ValueError:
-            continue
-        host = (p.hostname or "").lower()
-        if host != _SITEWIDE_SITE and not host.endswith("." + _SITEWIDE_SITE):
-            continue
-        m = _POST_PATH_RE.match(p.path or "")
-        if m and m.group(1).lower() not in ids:
-            ids.append(m.group(1).lower())
-    return ids
+def _post_of(url: Optional[str]) -> Optional[tuple[str, str]]:
+    """``(post id, subreddit or "")`` of a reddit post address, else None (pure). A comment permalink
+    names its post."""
+    try:
+        p = urlparse(url or "")
+    except ValueError:
+        return None
+    host = (p.hostname or "").lower()
+    if host != _SITEWIDE_SITE and not host.endswith("." + _SITEWIDE_SITE):
+        return None
+    m = _POST_PATH_RE.match(p.path or "")
+    return (m.group(2).lower(), m.group(1) or "") if m else None
 
 
-def _sitewide_docs(items: list[dict], limit: int, sent: str) -> list[Document]:
+def _excerpt_doc(pid: str, hit: dict, why: str) -> Document:
+    """A post as the search engine shows it: its title and excerpt, marked the way the search-index
+    sources mark theirs, with the reason the post itself is missing."""
+    sub = _post_of(hit.get("url"))[1]
+    return Document(
+        source="reddit",
+        source_id=pid,
+        url=hit["url"],
+        title=hit.get("title") or "(untitled)",
+        content=hit.get("snippet") or "",
+        tags=[*([f"r/{sub}"] if sub else []), "search-index"],
+        metadata={"subreddit": sub, "via": "search-index", "read_depth": "search-index-snippet",
+                  "body_needs_read": True,
+                  "why_excerpt": f"{why}; this is the search engine's excerpt, not the post",
+                  "raw": jsonsafe(hit)},
+    )
+
+
+def _sitewide_docs(posts: dict[str, dict], items: Optional[list], limit: int, sent: str) -> list[Document]:
+    """The posts the web search named, in its order: whole where Arctic gave them (``items``, None when it
+    did not answer), else the engine's excerpt."""
+    held = {it.get("id"): it for it in items or [] if isinstance(it, dict)}
+    why = ("reddit's archive (Arctic Shift) did not answer" if items is None
+           else "reddit's archive (Arctic Shift) has no copy of this post")
     docs = []
-    for it in items[:limit]:
-        doc = RedditAdapter._submission_to_document(it)
-        doc.metadata["search_via"] = "web_search_arctic_ids"
+    for pid, hit in list(posts.items())[:limit]:
+        if pid in held:
+            doc = RedditAdapter._submission_to_document(held[pid])
+            doc.metadata["search_via"] = "web_search_arctic_ids"
+        else:
+            doc = _excerpt_doc(pid, hit, why)
+            doc.metadata["search_via"] = "web_search"
         doc.metadata["search_scope"] = "sitewide"
         doc.metadata["query_sent"] = sent
         doc.tags.append("sitewide")
         docs.append(doc)
     return docs
-
-
-def _note_sitewide_empty(sent: str, engine_n: int, ids: list[str]) -> None:
-    """The engine answered and nothing came of it: no result was a reddit post, or Arctic holds none of
-    the posts it named. An index miss, not a failure."""
-    if not ids:
-        body = (f"web search for {sent!r} returned {engine_n} results, none of them a reddit post; "
-                "the reddit-wide search found nothing for this query either")
-    else:
-        body = (f"web search for {sent!r} named {len(ids)} reddit posts ({', '.join(ids)}); "
-                "Arctic Shift returned none of them (deleted, or not mirrored)")
-    diag.note("reddit.sitewide_empty", body=body)
-
-
-def _web_search_reopens() -> str:
-    """When the shared web-search backend serves again, read off its ledger (sends nothing)."""
-    from omniseek.core.sources.api._search_backend import backend_state
-    state = backend_state()
-    if state["active"] != "none":
-        return f"the backend serves again now ({state['active']})"
-    halves = []
-    if state["relay"]["keyed"] and state["relay"]["cooling_until"]:
-        halves.append((state["relay"]["cooling_s"], "relay", state["relay"]["cooling_until"]))
-    if state["brave"]["keyed"] and state["brave"]["cooling_until"]:
-        halves.append((state["brave"]["cooling_s"], "brave", state["brave"]["cooling_until"]))
-    if not state["ddg"]["disabled"] and state["ddg"]["cooling_until"]:
-        halves.append((state["ddg"]["cooling_s"], "ddg", state["ddg"]["cooling_until"]))
-    if not halves:
-        return "no half of the backend reopens by itself (the relay and Brave unkeyed, the fallback disabled)"
-    secs, half, until = min(halves)
-    return f"it reopens at {until} ({half}, in {secs}s)"
-
-
-def _note_sitewide_unsent(sent: str, exc: BaseException) -> None:
-    """The web-search backend refused (cooling, disabled) or failed: reddit was not searched. Its own
-    message says whether a request went out; this adds when the backend opens again."""
-    diag.note("reddit.sitewide_web_search", url=sent, exc=exc,
-              body=f"the reddit-wide search did not run: {exc}; {_web_search_reopens()}; "
-                   "this says nothing about whether reddit has posts")
-
-
-def _note_sitewide_arctic_failed(ids: list[str]) -> None:
-    """Web search named posts but Arctic's id lookup failed (refused, gate busy, host down). The lookup
-    is sent even while the breaker is open (see _asearch_sitewide), so this is its own failure."""
-    why = "the Arctic Shift /posts/ids lookup failed" + (
-        f" (the breaker is open for {_arctic_open_s():.0f}s more)" if _arctic_guard.is_open() else "")
-    diag.note("reddit.sitewide_arctic_failed",
-              body=f"web search named {len(ids)} reddit posts but {why}, so none were read; "
-                   "post URLs: " + " ".join(f"https://www.reddit.com/comments/{i}/" for i in ids))
 
 
 def _cache_only_skip() -> bool:
@@ -1210,7 +1188,8 @@ async def _aarctic_get(path: str, params: dict, *, retries: int = 1, timeout: in
     timeout as the finite queue budget, so no cancellation can separate the acquire from the release.
 
     ``through_open`` sends the request while the breaker is open (one try, no retry: _arctic_again
-    stops on an open breaker). Only the reddit-wide /posts/ids read uses it: what opens the breaker is
+    stops on an open breaker). Only the /posts/ids reads use it (the reddit-wide search, and one post read by
+    its address): what opens the breaker is
     the title-search fan-out (its slow-down 422s), and the id lookup keeps answering while the search
     sheds load (probed 2026-07-11); on 11-18 the routed fan-out opened the breaker first and the 20 post
     ids the web search had found were never read.
@@ -1363,7 +1342,8 @@ class RedditAdapter(SourceBase):
         "(如 'Universal Studios Singapore tickets', 'Montreal apartment rent'). "
         "没有话题组对得上时找与查询词同名的子版 (如 'pour over coffee'→r/Coffee); 点名搜 reddit (sources=['reddit']) 时, 什么子版都对不上或都没取到就改搜 "
         "reddit 全站 (大搜不做这一步, 它花每月限量的网页搜索额度; 共用网页搜索 site:reddit.com, 再经 Arctic 按帖子编号取正文), 结果带 'sitewide' tag + "
-        "metadata.search_scope='sitewide'; 网页搜索冷却时照实报没发出去与何时再开. "
+        "metadata.search_scope='sitewide'; 存档站没答或没收这一帖时, 给的是搜索引擎的标题与摘要 ('search-index' tag, 原因在 metadata.why_excerpt); "
+        "网页搜索冷却时照实报没发出去与何时再开. "
         "Arctic 搜不动的大子版 (如 r/singapore) 记名 24 小时, 改走浏览器按子版搜索, 结果带 'cdp-fallback' tag. "
         "查询语义=标题全词 AND、无 OR (按帖子标题匹配): 1-3 个词且含一个生僻词最准 (如 'COMPASS rejected'); "
         "多词 0 命中时自动放宽 (最长 2 词→1 词), 放宽结果带 metadata.query_sent + 'relaxed' tag. "
@@ -1381,8 +1361,12 @@ class RedditAdapter(SourceBase):
     }
     coverage = {"since": None, "until": None, "gaps": [
                     "title search only (Arctic Shift refuses its full-text query parameter)",
-                    "very active subreddits may refuse title search; those go through the browser"],
-                "note": "Arctic Shift community mirror of Reddit, near real time (lag measured 6 to 46 min)"}
+                    "very active subreddits may refuse title search; those go through the browser",
+                    "Arctic Shift took in nothing after 2026-12-17 and went down on 2026-12-21, with no date for its "
+                    "return (as of 2026-12-25, github.com/ArthurHeitmann/arctic_shift/issues/99); until then a search "
+                    "that names reddit gets a search engine's titles and excerpts",
+                    "Reddit has announced the end of public access to its Data API for March 2027"],
+                "note": "Arctic Shift community mirror of Reddit, near real time while it runs (lag measured 6 to 46 min)"}
     license = ("Reddit user content (rights stay with each poster under the Reddit User Agreement), "
                "read through the Arctic Shift mirror: see upstreams:arctic_shift")
     samples = [{"query": "advisor", "filters": {"subreddit": "PhD"}},
@@ -1438,9 +1422,9 @@ class RedditAdapter(SourceBase):
 
     async def _asearch_sitewide(self, q: str, limit: int) -> list[Document]:
         """All of reddit: ``site:reddit.com <q>`` through the shared web-search backend, then the posts
-        it names read from Arctic by id (see _SITEWIDE_SITE). A backend that refused or failed, or an
-        Arctic lookup that failed, is noted and its empty answer is not cached; only an answered
-        search says "nothing found"."""
+        it names read from Arctic by id, or the engine's excerpt of those Arctic could not give (see
+        _SITEWIDE_SITE). A backend that refused or failed is noted and its empty answer is not cached;
+        only an answered search says "nothing found"."""
         from omniseek.core.sources.api._search_backend import asearch_web
         key = _sitewide_key(q, limit)
         cached = await anyio.to_thread.run_sync(cache.get_docs, key, limiter=portal.IO_LANE)
@@ -1460,23 +1444,23 @@ class RedditAdapter(SourceBase):
         sent = f"site:{_SITEWIDE_SITE} {q}"
         try:
             hits = await asearch_web(sent, n=_SITEWIDE_ENGINE_N)
-        except RuntimeError as exc:  # WebSearchUnavailable included: cooling, disabled or failed
-            _note_sitewide_unsent(sent, exc)
+        except RuntimeError as exc:  # no engine, or it failed: its message says what is missing or when it opens
+            diag.note("reddit.sitewide_web_search", url=sent, exc=exc,
+                      body=f"the reddit-wide search did not run, which says nothing about whether reddit has posts: {exc}")
             return []
-        ids = _post_ids_from_urls(h.get("url") for h in hits)
-        if not ids:
-            _note_sitewide_empty(sent, len(hits), ids)
+        posts: dict[str, dict] = {}   # post id -> its first result, in the engine's order
+        for hit in hits:
+            found = _post_of(hit.get("url"))
+            if found:
+                posts.setdefault(found[0], hit)
+        if not posts:   # an index miss, not a failure
+            diag.note("reddit.sitewide_empty",
+                      body=f"web search for {sent!r} returned {len(hits)} results, none of them a reddit post; "
+                           "the reddit-wide search found nothing for this query either")
             return []
-        items = await _aarctic_get("/posts/ids", {"ids": ",".join(ids)}, through_open=True)
-        if items is None:
-            _note_sitewide_arctic_failed(ids)
-            return []
-        by_id = {it.get("id"): it for it in items if isinstance(it, dict)}
-        docs = _sitewide_docs([by_id[i] for i in ids if i in by_id], limit, sent)
-        if docs:
-            await anyio.to_thread.run_sync(functools.partial(cache.set_docs, key, docs, ttl=_SEARCH_TTL), limiter=portal.IO_LANE)
-        else:
-            _note_sitewide_empty(sent, len(hits), ids)
+        items = await _aarctic_get("/posts/ids", {"ids": ",".join(posts)}, through_open=True)
+        docs = _sitewide_docs(posts, items, limit, sent)
+        await anyio.to_thread.run_sync(functools.partial(cache.set_docs, key, docs, ttl=_SEARCH_TTL), limiter=portal.IO_LANE)
         return docs
 
     async def asearch(self, query: str, limit: int = 10) -> list[Document]:
@@ -1766,15 +1750,17 @@ class RedditAdapter(SourceBase):
         return docs
 
     async def afetch_url(self, url: str) -> Optional[Document]:
-        if "reddit.com" not in (urlparse(url).hostname or ""):
+        found = _post_of(url)
+        if not found:
             return None
-        parts = urlparse(url).path.strip("/").split("/")
-        # /r/<sub>/comments/<ID>/<slug>
-        if len(parts) >= 4 and parts[0] == "r" and parts[2] == "comments":
-            pid = parts[3]
-            items = await _aarctic_get("/posts/ids", {"ids": pid})
-            if items:
-                return self._submission_to_document(items[0])
+        items = await _aarctic_get("/posts/ids", {"ids": found[0]}, through_open=True)
+        if items:
+            return self._submission_to_document(items[0])
+        # url: this read's own, so the reason stays with it when the web read then fails too (reddit.com
+        # answers a program 403)
+        diag.note("reddit.fetch_url", url=url,
+                  body="reddit's archive (Arctic Shift), the only place its posts can be read from here, "
+                       + ("has no copy of this post" if items is not None else "did not answer"))
         return None
 
     async def ahealth_check(self) -> tuple[Optional[bool], str]:

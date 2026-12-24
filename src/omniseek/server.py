@@ -616,7 +616,7 @@ async def omniseek_search(query: str, sources: Optional[list[str]] = None, limit
       query: search words; empty browses by recency.
       sources: source names (None = every non-explicit_only source); take names from omniseek_sources.
       limit: max documents (per source in buckets).
-      semantic: None = lexical plus vector recall; False = exact tokens only; True = lean on vectors.
+      semantic: False = exact tokens only; None or True = also stored documents alike in meaning.
       raw: see shapes.
       full: whole content per document.
       wait_s: patience budget in seconds (None = default deadline).

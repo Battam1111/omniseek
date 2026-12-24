@@ -1017,10 +1017,11 @@ def _ensure_chunk_matrix(con):
         return M, ids
 
 
-def vector_search(qvec, k: int = 60, sources: "Optional[frozenset[str]]" = None) -> list:
-    """Cosine top-k over the cached matrix. PURE RECALL — the cosine is never surfaced; the caller
-    re-scores via rank.merge_rank. NEVER raises: disabled / no numpy / no matrix / dim-mismatch
-    (model swap mid-flight) / any failure → [].
+def vector_search(qvec, k: int = 60, sources: "Optional[frozenset[str]]" = None,
+                  floor: float = float("-inf")) -> list:
+    """Cosine top-k over the cached matrix, those at least ``floor`` alike. PURE RECALL — the cosine is
+    never surfaced; the caller re-scores via rank.merge_rank. NEVER raises: disabled / no numpy / no
+    matrix / dim-mismatch (model swap mid-flight) / any failure → [].
 
     ``sources`` (Wave 2, audit 1.1): when a NON-empty set, off-scope rows are masked to -inf BEFORE
     the argpartition top-k (using ``_vec_srcs``, the source array cached in lockstep with the matrix),
@@ -1115,8 +1116,8 @@ def vector_search(qvec, k: int = 60, sources: "Optional[frozenset[str]]" = None)
         seen: set = set()
         rowids: list = []
         for i in top:
-            if all_sims[i] == -_np.inf:  # drop masked-out survivors
-                continue
+            if all_sims[i] == -_np.inf or all_sims[i] < floor:  # masked out, or not alike enough: the rest are further still
+                break
             rid = int(all_ids[i])
             if rid in seen:
                 continue

@@ -242,9 +242,11 @@ def _rrf_fuse(lex: list, vec: list, c: int = RRF_C) -> list:
 
 def hybrid(query: str, k: int = 60, sources: "frozenset[str] | None" = None,
            early: "dict | None" = None) -> tuple:
-    """Lexical + vector recall, RRF-fused. Returns ``(docs, info)``. When the vector arm yields
-    nothing (embedder disabled / empty query), returns the PLAIN lexical recall with NO rrf stamp,
-    so downstream merge_rank is byte-identical to Phase 1. ``info`` = {lexical, vector, mode}.
+    """Lexical + vector recall, RRF-fused. Returns ``(docs, info)``. The vector arm brings only what is
+    at least ``embed.ALIKE`` like the query; when that is nothing (or the embedder is disabled, or the
+    query empty), returns the PLAIN lexical recall with NO rrf stamp, so downstream merge_rank is
+    byte-identical to Phase 1. ``info`` = {lexical, vector, mode}: mode "hybrid" with vector 0 = looked
+    by meaning, nothing in the index is alike enough.
 
     ``sources`` (Wave 2, audit 1.1): the source scope is passed through to BOTH arms (the FTS predicate
     and the pre-top-k vector mask). ``sources=None`` keeps today's behavior exactly for every caller.
@@ -267,9 +269,10 @@ def hybrid(query: str, k: int = 60, sources: "frozenset[str] | None" = None,
         qv = _query_vector(query)
         _v1 = time.perf_counter()
         _emb = dict(embed.LAST_TIMING) if getattr(embed, "LAST_TIMING", None) else {}
-        vec = vector_search(qv, k, sources=sources) if qv is not None else []
+        vec = vector_search(qv, k, sources=sources, floor=embed.ALIKE) if qv is not None else []
         _v2 = time.perf_counter()
         vec_box["vec"] = vec
+        vec_box["looked"] = qv is not None
         vec_box["embed_ms"] = round((_v1 - _v0) * 1000, 1)
         vec_box["ann_ms"] = round((_v2 - _v1) * 1000, 1)
         vec_box["emb"] = _emb
@@ -296,7 +299,7 @@ def hybrid(query: str, k: int = 60, sources: "frozenset[str] | None" = None,
         _phases["embed_fwd_ms"] = _emb.get("fwd_ms")
         _phases["embed_batch"] = _emb.get("n")
     if not vec:
-        return lex, {"lexical": len(lex), "vector": 0, "mode": "lexical", **_phases}
+        return lex, {"lexical": len(lex), "vector": 0, "mode": "hybrid" if vec_box.get("looked") else "lexical", **_phases}
     _fused = _rrf_fuse(lex, vec)
     _phases["fuse_ms"] = round((time.perf_counter() - _t_fuse0) * 1000, 1)
     return _fused, {"lexical": len(lex), "vector": len(vec), "mode": "hybrid", **_phases}

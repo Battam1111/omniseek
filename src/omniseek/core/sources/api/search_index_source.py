@@ -25,7 +25,7 @@ import anyio
 
 from omniseek.core import diag, portal
 from omniseek.core.normalize import Document, jsonsafe
-from omniseek.core.sources.api._search_backend import (WebSearchUnavailable, asearch_web, abackend_ping,
+from omniseek.core.sources.api._search_backend import (_relay_expected, asearch_web, abackend_ping,
                                                      backend_state, page_date)
 from omniseek.core.sources._base import SourceBase
 
@@ -81,7 +81,9 @@ def _is_tombstone(content: str) -> bool:
 class _SearchVenue(SourceBase):
     """A walled venue reached via site:-scoped web search (configured from a data row)."""
 
-    needs_credentials = False
+    # Without our relay only Brave's search serves these, so they wait for its key (`omniseek key brave`).
+    key_file = None if _relay_expected() else "brave"
+    needs_credentials = key_file is not None
     kind = "proxy"
     fetch_url_class = "search-index"
 
@@ -151,12 +153,9 @@ class _SearchVenue(SourceBase):
         sample_dropped: list[str] = []
         try:
             hits = await asearch_web(q, n=n)  # async egress; parse below is pure CPU, on the loop
-        except WebSearchUnavailable as exc:
-            self._note_backend(q, exc)  # same as the sync twin: empty, captured, never cached
-            return []
         except RuntimeError as exc:
             self._note_backend(q, exc)
-            raise  # the error contract is unchanged: an empty is never published as "nothing exists"
+            raise  # an empty would be read as "nothing there"
         raw_n = len(hits)
         for r in hits:
             url = r.get("url")

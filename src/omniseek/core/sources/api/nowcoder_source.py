@@ -44,7 +44,7 @@ class NowcoderAdapter:
     # alongside the feed whenever a query is given (it is also the whole answer when CDP is down).
     # explicit_only keeps it OUT of the broad fan-out (the 9222 Chrome is a serial shared resource).
     explicit_only = ("native JSON via shared 9222 CDP Chrome (WAF is fingerprint-gated); a query also "
-                     "fires the site search on the shared paced backend (brave->ddg)")
+                     "fires the site search on the shared web-search backend")
     description = (
         "牛客网 面经 + 内推：中文 AI/ML 真实面试 bar (八股 vs 重思维 / 全流程时间线 / 内推码), "
         "成于面试后数天. 两条路: 无 query = 拉最近面经流 (默认岗位 tag 645 算法工程师, 可配 "
@@ -161,15 +161,9 @@ class NowcoderAdapter:
             feed.extend(self._fetch_job(jid))
         scanned = len(feed)
         q = (query or "").strip()
-        from omniseek.core.sources.api._search_backend import WebSearchUnavailable
         if not q:
             if not feed:  # gateway yielded nothing (CDP down) → the site search still serves
-                try:
-                    return self._search_fallback("", limit)
-                except WebSearchUnavailable as exc:  # no engine may serve it: empty, and say why
-                    diag.note("nowcoder.backend", url=API, exc=exc,
-                              body="native feed empty and the site search has no engine it may use")
-                    return []
+                return self._search_fallback("", limit)
             feed.sort(key=lambda d: d.date or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
             out = feed[:limit]
             for d in out:
@@ -180,17 +174,8 @@ class NowcoderAdapter:
         for d in native:
             d.metadata["via"] = "native-feed-filter"
             d.metadata["feed_scanned"] = scanned
-        site_unavailable = False
         try:
             site = self._search_fallback(q, limit)
-        except WebSearchUnavailable as exc:
-            # No engine may serve the site search (Brave unkeyed / cooling / failing, and the fallback
-            # switched off by its declaration): keep the feed matches, otherwise return empty, and say
-            # why either way.
-            diag.note("nowcoder.backend", url=API, exc=exc,
-                      body=("site search unavailable; returning the native-feed matches only" if native
-                            else "site search unavailable and no native-feed match; nothing to return"))
-            site, site_unavailable = [], True
         except RuntimeError as exc:
             # The site search now runs on EVERY query, which puts the SHARED backend's cooldown in
             # front of the feed path too. Re-raise when there is nothing else to hand
@@ -219,8 +204,8 @@ class NowcoderAdapter:
         ranked = keyword_score_filter(pool, q)
         ranked_ids = {id(d) for d in ranked}
         docs = (ranked + [d for d in pool if id(d) not in ranked_ids])[:limit]
-        # failure branch only, per diag.note's contract (an unavailable site search is captured above)
-        if not docs and not site_unavailable:
+        # failure branch only, per diag.note's contract
+        if not docs:
             diag.note("nowcoder.no_match", url=API,
                       body=f"feed scanned {scanned} recent posts (job tags {self._job_ids()}), "
                            f"none matched {q!r}; site search returned 0")
