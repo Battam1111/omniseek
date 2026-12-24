@@ -26,6 +26,12 @@ the host, the process, the cache, the logs, and the data. There is no hosted ser
 no account with this project. Whatever OmniSeek stores, it stores on the operator's host, under the
 operator's control.
 
+What it stores is what it found. `~/.omniseek/state/index.db` holds the texts of the feeds it reads and the
+titles and links of the rest, so that later searches start from them. What came from behind a login is left
+out unless the operator says otherwise (`"walled": {"remember_retrievals": true}` in
+`~/.omniseek/profile.json`). Answers are also cached, for minutes to weeks, in the system's cache folder.
+Delete either, and OmniSeek has forgotten it and starts a new one.
+
 ## 3. Credentials
 
 API keys and login sessions stay on the host. Specifically:

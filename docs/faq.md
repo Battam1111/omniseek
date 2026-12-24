@@ -40,8 +40,8 @@ model. OmniSeek never writes the answer; your agent does, from the sources OmniS
 GraphRAG extracts a knowledge graph from your corpus with a model at index time, which freezes
 one model's reading of the text: re-run it with a better model and you re-extract and re-pay,
 and an extraction mistake becomes a "fact" in the graph. OmniSeek stores mechanical facts and
-your agent's attributed judgments; the embeddings are computed at query time, so a model
-upgrade makes the whole memory smarter for free and nothing stored ever rots. Relations are
+your agent's attributed judgments; the texts themselves are kept, and a better embedding model
+reads them all again, so nothing stored ever rots. Relations are
 judged by your agent, with a note and a source, and are reversible and re-judgeable, never
 batch-extracted and frozen. The tradeoff is honest: GraphRAG will summarize a private corpus
 out of the box; OmniSeek will not summarize anything (it never generates), and it reaches the

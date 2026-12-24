@@ -67,6 +67,16 @@ Windows, macOS and Linux, and what went wrong there is what changed here.
 
 ### Fixed
 
+- **What it finds is kept.** The local index was only written by the HTTP service, so an OmniSeek that your
+  app starts itself, which is the usual way, kept nothing for later searches. Now it does, several apps at
+  the same time too, and answers say which of the finds were `seen_before`.
+- **Finding by meaning on any computer** (the `recall` extra). It only knew Apple's GPU; anywhere else it held
+  all the cores for a long time and the words' own hits were lost with it. It uses an Nvidia GPU where there
+  is one and otherwise a quarter of the processor, behind everything else, and the hits by words always come.
+- **The cache no longer grows for ever.** Answers whose time was up stayed on the disk unless the HTTP
+  service ran; every start now clears them away.
+- **Reddit.** When its archive is down, the answer says so, and no longer names the search that was tried
+  after it.
 - **Windows.** It installs and runs from folders with any name (spaces, Chinese characters, `&`); every
   language prints in PowerShell; key files and settings saved by PowerShell or Notepad are read in the
   encoding they were saved in; the database of AI incidents can be built.
