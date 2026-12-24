@@ -154,9 +154,10 @@ razor, judged per server. The row schema is documented in `core/sources/_declara
 <br>
 
 What a search brings in is always searchable by its words. With the `recall` extra it is also found by meaning,
-across languages. It needs a model on your computer: install the extra (see [Install](install.md#optional-extras))
-and download `Qwen/Qwen3-Embedding-0.6B` from Hugging Face or ModelScope into
-`~/.omniseek/models/qwen3-embedding-0.6b`. Without either, search by words goes on as before.
+across languages. It needs a model on your computer: install the extra (see [Install](install.md#optional-extras)),
+then run `omniseek doctor`, which prints the command that fetches the model (`Qwen/Qwen3-Embedding-0.6B`, 1.2 GB)
+into `~/.omniseek/models/qwen3-embedding-0.6b`. It is the same model on ModelScope, should Hugging Face be out of
+reach. Without the extra or the model, search by words goes on as before.
 
 The extra is meant for a computer with an Apple chip or an Nvidia GPU. Without one the processor does the work,
 in the background, behind everything else you run, with about 3 GB of memory: the newest finds come first, and
