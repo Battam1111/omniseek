@@ -12,10 +12,16 @@ OmniSeek 是给 Claude Code、Cursor、Codex 这类 AI 编程助手和 Agent 装
 
 ```bash
 uv tool install omniseek
-claude mcp add omniseek -- omniseek
+omniseek setup
 ```
 
-在你自己的电脑上运行。它通过 MCP 接进去（MCP 是 Claude Code、Cursor 这类 AI 应用加装工具的通用接口）。Cursor 和 Codex 各一行命令，见[安装说明](../install.zh.md#接到客户端)。
+第一行把它装上（还没有 `uv`？[一行命令装好](../install.zh.md#快速安装)）。第二行把它接到 Claude Code、Codex、Cursor，你有哪个就接哪个，再经接好的连接真读一个网页，确认能用。然后重启应用，问它，例如：
+
+- 中文论坛上大家怎么评价 Steam Deck？附帖子链接。
+- 找一个讲达芬奇调色的 YouTube 教程，照视频里说的把步骤写出来。
+- 帮我盯着 Hacker News 上讲本地大模型的帖子。我下次再问时，只告诉我新的。
+
+在你自己的电脑上运行，Windows、macOS、Linux 都可以。它通过 MCP 接进去（MCP 是 AI 应用加装工具的通用接口），[别的支持 MCP 的应用](../install.zh.md#接到你的应用)也能用。
 
 [![CI](https://github.com/Battam1111/omniseek/actions/workflows/ci.yml/badge.svg)](https://github.com/Battam1111/omniseek/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/omniseek?color=3B82F6&style=flat-square)](https://pypi.org/project/omniseek/) [![License](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](../../LICENSE) ![Python](https://img.shields.io/badge/Python_3.11+-3B82F6?style=flat-square) ![Built for MCP](https://img.shields.io/badge/built_for-MCP-3B82F6?style=flat-square)
 **Languages:** [English](../../README.md) · 中文 · [日本語](README_ja.md)
@@ -61,7 +67,9 @@ claude mcp add omniseek -- omniseek
 
 上面两条命令就够了，需要 Python 3.11 以上（没有的话 [uv](https://docs.astral.sh/uv/) 会自己下载）。你的 AI 应用要用时会自己启动 OmniSeek，不用一直开着，也不用开端口。
 
-Cursor、Codex、pipx、Docker 的装法，以及几个可选组件（把播客说的话转成文字、读 PDF、读要登录的网站），都在 **[安装说明](../install.zh.md)**。
+哪里不对劲？`omniseek doctor` 把这次安装的每一部分都真跑一遍（包括每个应用的连接），哪一项不行，就告诉你该怎么办。
+
+别的装法、Docker，以及几个可选组件（读 PDF、把播客说的话转成文字、读要登录的网站），都在 **[安装说明](../install.zh.md)**。
 
 ---
 
@@ -75,7 +83,7 @@ OmniSeek 自己不带 AI 模型，也不往我们的服务器发任何东西。�
 
 ## 工具
 
-你的 Agent 从 `omniseek_search` 开始。其余的，从画论文地图、存搜索，到 Agent 记下的判断（`omniseek_ruling`、`omniseek_statement`），都在 **[TOOLS.md（英文）](../TOOLS.md)**。
+`omniseek setup` 只给你的应用装日常用的七个工具：搜索、读网页和文档、看图、转写音视频、列来源、几件事一次办、存一个搜索以后只看新的。另外十一个不占每次对话的地方。做研究的加上 `omniseek setup --toolset research`，多出画论文地图、找合作者、找相似论文等七个；`--toolset full` 是全部十八个。每个工具的用法见 **[TOOLS.md（英文）](../TOOLS.md)**。
 
 ---
 

@@ -15,10 +15,16 @@ OmniSeek is an add-on for AI assistants and agents like Claude Code, Cursor, and
 
 ```bash
 uv tool install omniseek
-claude mcp add omniseek -- omniseek
+omniseek setup
 ```
 
-Runs on your own computer. It plugs in through MCP, the standard way AI apps like Claude Code and Cursor add tools. Cursor and Codex: one line each, see [Install](https://github.com/Battam1111/omniseek/blob/main/docs/install.md#connect-your-client).
+The first line installs it (no `uv` yet? [One line gets it](https://github.com/Battam1111/omniseek/blob/main/docs/install.md#quick-install)). The second connects Claude Code, Codex and Cursor, whichever of them you have, and reads a web page through the new connection to prove that it works. Then restart the app and ask it, for example:
+
+- What are people on Chinese forums saying about the Steam Deck? Link the posts.
+- Find a YouTube tutorial on color grading in DaVinci Resolve and write down its steps from what is said in it.
+- Watch Hacker News for posts about local LLMs. When I ask again, tell me only what is new.
+
+Runs on your own computer, on Windows, macOS and Linux. It plugs in through MCP, the standard way AI apps add tools; [any other app that takes MCP servers](https://github.com/Battam1111/omniseek/blob/main/docs/install.md#connect-your-app) works too.
 
 [![CI](https://github.com/Battam1111/omniseek/actions/workflows/ci.yml/badge.svg)](https://github.com/Battam1111/omniseek/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/omniseek?color=3B82F6&style=flat-square)](https://pypi.org/project/omniseek/) [![License](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](https://github.com/Battam1111/omniseek/blob/main/LICENSE) ![Python](https://img.shields.io/badge/Python_3.11+-3B82F6?style=flat-square) ![Built for MCP](https://img.shields.io/badge/built_for-MCP-3B82F6?style=flat-square)
 **Languages:** English · [中文](https://github.com/Battam1111/omniseek/blob/main/docs/i18n/README_zh.md) · [日本語](https://github.com/Battam1111/omniseek/blob/main/docs/i18n/README_ja.md)
