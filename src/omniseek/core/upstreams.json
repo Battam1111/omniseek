@@ -1161,7 +1161,12 @@
     "url": "https://duckduckgo.com/terms",
     "checked": "2026-09-28",
     "where_checked": "no API and no published rate. duckduckgo.com/terms and /acceptable-use forbid unauthorised access or interference; robots.txt of both hosts: see notes",
-    "notes": "robots.txt, checked 2026-09-29: duckduckgo.com/robots.txt has User-agent: * with Disallow: /lite and Disallow: /html; html.duckduckgo.com/robots.txt has User-agent: * with Allow: /. The fallback requests html.duckduckgo.com (POST /html/), and robots.txt applies per host (RFC 9309), so the fallback complies with robots.txt (design decision, 2026-09-29, withdrawing that day's decision to disable it)."
+    "notes": "robots.txt, checked 2026-09-29: duckduckgo.com/robots.txt has User-agent: * with Disallow: /lite and Disallow: /html; html.duckduckgo.com/robots.txt has User-agent: * with Allow: /. The fallback requests html.duckduckgo.com (POST /html/), and robots.txt applies per host (RFC 9309), so the fallback complies with robots.txt (design decision, 2026-09-29, withdrawing that day's decision to disable it). Switched off again on 2026-12-25 for another reason, the human check below: this program's own client met it on the first request from each of two home lines, under three names on one of them (curl under a browser's name was served there, and refused on the other), and the log of 2026-12-16 to 12-25 has 139 lines of it. To put it back, ask it with this client first and see results."
+   },
+   "disabled": {
+    "reason": "DuckDuckGo meets a program with a human check (an image puzzle, HTTP 202), and nothing here tries to get past one",
+    "source": "https://html.duckduckgo.com/html/",
+    "checked": "2026-12-25"
    },
    "gate": {
     "max_inflight": 1,

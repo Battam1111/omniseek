@@ -16,13 +16,26 @@ sources lands on the SAME key:
   5. source:source_id (last resort — never merges across sources)
 
 Ranking is intentionally simple + explainable (no opaque learned weights):
-  query present →  0.60·relevance + 0.25·recency + 0.15·heat
+  query present →  relevance · (0.60 + 0.25·recency + 0.15·heat)
   query absent  →  0.70·recency + 0.30·heat      (browse/digest mode)
 then a light cross-source corroboration nudge (×up to ~1.15 when several sources
 independently surface the same work) — a SIGNAL, not truth; the agent re-judges.
 The chosen item's score is stamped into ``metadata._rank``; the corroborating
 sources into ``metadata.also_in`` + their count into ``metadata.corroboration`` —
 so the ranking is auditable, never a black box.
+
+Recency and heat MULTIPLY the relevance (2026-12-25); until then the same three weights were summed.
+Two faults of the sum: a document off the topic but new and popular earned up to 0.40 on its own and
+stood above an old one on the topic; and since relevance is a share of the batch's best, how much
+recency weighed depended on how strong that one best document happened to be. In a product a document
+without relevance gets nothing, and dividing every relevance by the same best changes no order.
+Search engines combine the two this way by default (Elasticsearch function_score: boost_mode
+"multiply"). Measured on 60 recorded searches of the live sources, the top tens graded without knowing
+which way chose them: documents on the topic among the first ten 0.717 before, 0.767 after (95% of the
+difference: 0.020 to 0.083), nDCG@10 0.751 and 0.803. The last 28 searches were recorded after the
+choice was made and agree with it. With PASSAGE_TOKENS and the two changes to the local index's part
+(recall.embed.ALIKE, the prior's fixed scale), the same 60 searches run end to end, index included:
+0.680 before, 0.793 after (0.072 to 0.158), nDCG@10 0.650 and 0.760; the Chinese ones 0.597 and 0.756.
 
 The three terms (2026-10-20; measured on the recording):
   relevance  BM25 (relevance.doc_scores, title 3x body) divided by the batch's best. A source with no
@@ -32,7 +45,10 @@ The three terms (2026-10-20; measured on the recording):
              can match. (Sorting empty bodies after all others measured worse on the paper queries.)
              The query's adjacent word pairs are extra BM25 terms at ``PHRASE_WEIGHT``: words of the query that stand apart in a document ("Point-Based Distributed
              Zeroth-Order" for "distributed point function") count less than the query's phrase.
-             The vector-recall prior (``recall_rrf``, perception-memory docs only) may stand in for
+             For a query that holds Chinese, Japanese or Korean, the score is multiplied by the share
+             of the query that one passage of the document holds (``PASSAGE_TOKENS``).
+             The vector-recall prior (``recall_rrf``, perception-memory docs only; the vector half
+             brings only what is at least recall.embed.ALIKE like the query) may stand in for
              relevance when it is higher; for a document that matches lexically only above what one
              stored copy can earn (``_prior_counts``), since below that it is only a rank inside the
              index, whose first hit would otherwise score like the batch's best literal match.
@@ -513,6 +529,21 @@ _ATTENTION = ("engagement", "citation")
 # re-running the replay with other pair weights on a newer recording (pw:<x>).
 PHRASE_WEIGHT = 0.10 / 0.85
 
+# How much of a question stands together (2026-12-25; relevance.field_scores ``passage``), for queries
+# that hold Chinese, Japanese or Korean. The fault it mends: "Rust 后端 实际体验" (Rust, backend, what it
+# is like in practice) had a top ten with one page about Rust. How rare a word is gets counted among the
+# candidates, and the sources had already chosen those by "Rust", so the word the question is about
+# weighed least (0.7) and "际体", the slice across two other words, weighed most (3.8). Someone who writes
+# "Rust 后端 实际体验" set three ideas apart by spaces, and a page that answers has them together, which
+# a long page that holds each one somewhere does not show; so the score is multiplied by the share of
+# the query that one passage holds. Documents are cut the way Dai and Callan cut them for ranking
+# (SIGIR 2019: a passage every half passage, the title with each).
+# PROVISIONAL 60 tokens, about two sentences of Chinese: on 18 recorded searches nDCG@10 was 0.748 at 60,
+# 0.723 at 150 and 0.715 at 300; on all 34 Chinese searches, 16 of them recorded after 60 was chosen,
+# 0.779 with it and 0.725 without (95% of the difference: 0.002 to 0.114). The same step on an English
+# query made it worse (0.90 to 0.77): there every small word is set apart by spaces, "how" and "to" too.
+PASSAGE_TOKENS = 60
+
 # The text scoring's stand-in when it runs out of its budget (fetcher._RANK_BUDGET_S; in a burst of
 # broad searches that is the wait for a slot of the process lane, 12-09 14:16: three searches in a row):
 # the same scoring and blend (text_scores, _merge_finish) over each document's title and the first
@@ -624,7 +655,8 @@ def text_scores(texts: list[tuple[str, str, str]], survivors: list[int],
     hit_sources = {texts[i][0] for i, (tt, tc) in enumerate(toks) if tset & (set(tt) | set(tc))}
     inset = [texts[i][0] in hit_sources for i in survivors]
     sub_rels = iter(relevance.doc_scores_tokens([toks[i] for i, k in zip(survivors, inset) if k], query,
-                                                empty_body_unknown=True, pair_weight=PHRASE_WEIGHT))
+                                                empty_body_unknown=True, pair_weight=PHRASE_WEIGHT,
+                                                passage=PASSAGE_TOKENS if relevance.has_continua(query) else 0))
     return inset, [next(sub_rels) if k else 0.0 for k in inset]
 
 
@@ -699,27 +731,29 @@ def _merge_finish(docs: list[Document], inset: list[bool], rels: list[float], qu
               for d, rel, h in zip(docs, rels, heats)]
     max_rel = max((s[1] for s in scored), default=0.0) or 1.0
     # The Phase-2 vector-recall prior (RRF). Only the perception-memory hybrid path stamps it; live
-    # docs never carry it, so max_rrf=0 ⇒ rel_term below is EXACTLY today's rel/max_rel (Phase-1
-    # byte-identical). It exists to stop merge_rank from burying a doc whose relevance is SEMANTIC
-    # (cross-lingual / paraphrase) rather than LEXICAL — the only thing the vector layer must earn.
-    max_rrf = max((s[5] for s in scored), default=0.0) or 1.0
+    # docs never carry it. It exists to stop merge_rank from burying a doc whose relevance is SEMANTIC
+    # (cross-lingual / paraphrase) rather than LEXICAL — the only thing the vector layer must earn. Its
+    # scale is FIXED (2026-12-25): 1.0 is what one stored copy gets when both halves of the recall rank
+    # it first. Divided by the batch's best prior, as it used to be, a document found by meaning alone
+    # counted twice as much exactly when the two halves agreed on nothing.
 
     def composite(rel: float, rec: float, eng: float, corrob: int, rrf: float) -> float:
         # A vector-only hit has rel≈0 (that's WHY lexical missed it); lift it by its normalized RRF
         # rank-prior instead of flooring it. A strong lexical doc (rel/max_rel≈1) is unchanged — the
         # max() picks lexical. Mechanical (a max of two 0-1 normalized values); coefficients untouched.
         # A doc that DOES match lexically keeps the prior only when it is more than one stored copy
-        # can earn (_prior_counts): the prior is a rank inside the index, divided by the batch's best,
-        # so the index's top hit scored as high as the batch's best literal match on every query.
-        rel_term = (max(rel / max_rel, rrf / max_rrf) if rrf > 0.0 and _prior_counts(rel, rrf)
+        # can earn (_prior_counts): the prior is a rank inside the index, so the index's top hit
+        # scored as high as the batch's best literal match on every query.
+        rel_term = (max(rel / max_rel, min(1.0, rrf / _RRF_ONE_COPY)) if rrf > 0.0 and _prior_counts(rel, rrf)
                     else (rel / max_rel))
-        base = (0.60 * rel_term + 0.25 * rec + 0.15 * eng) if terms else (0.70 * rec + 0.30 * eng)
+        base = rel_term * (0.60 + 0.25 * rec + 0.15 * eng) if terms else (0.70 * rec + 0.30 * eng)
         # Cross-source corroboration is a SIGNAL, not truth: a light multiplicative nudge (max
         # ~+15% at 4+ distinct sources) so a work several sources independently surface floats up,
         # while the transparent base blend still decides. The agent re-judges via .corroboration.
         return base * (1.0 + 0.15 * min(1.0, (corrob - 1) / 3.0))
 
-    scored.sort(key=lambda s: composite(s[1], s[2], s[3], s[4], s[5]), reverse=True)
+    # the documents without any relevance all score 0: recency and heat order those among themselves
+    scored.sort(key=lambda s: (composite(s[1], s[2], s[3], s[4], s[5]), 0.25 * s[2] + 0.15 * s[3]), reverse=True)
     out: list[Document] = []
     for d, rel, rec, eng, corrob, rrf in scored[:limit]:
         d.metadata = {**(d.metadata or {}), "_rank": round(composite(rel, rec, eng, corrob, rrf), 3)}

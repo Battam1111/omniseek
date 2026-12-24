@@ -44,6 +44,15 @@ _QUERY_PREFIX = "Instruct: Given a query, retrieve relevant documents.\nQuery: "
 # Stamps every stored vector AND gates the live matrix. Bump on ANY model/dim/prefix change → the
 # old-version vectors drop out of the matrix until re-embedded (fail-open), never a mixed space.
 MODEL_VERSION = "qwen3-emb-0.6b/d1024/qprefix-v1"
+# How alike (cosine, THIS model's) a query and a stored document must be to be found by meaning
+# (recall.hybrid). An index always has fifty nearest documents, however far from the question they
+# are, and ranks alone cannot say so: "智能插座 计量 远程重启 服务器" (a smart plug with a meter) had nine
+# software packages in its top ten, the nearest of them at 0.50. Measured 2026-12-25 on 60 recorded
+# searches whose top tens were graded: documents on the topic among the first ten 0.720 without a
+# floor, 0.758 at 0.45, 0.787 at 0.50, 0.797 at 0.55, 0.802 at 0.60, 0.800 at 0.65, and 0.798 with
+# nothing found by meaning at all: the floor takes the harm away, and what is left still brings an
+# English paper to a Chinese question. 0.60 is the middle of the flat part; measure again with a new model.
+ALIKE = 0.60
 
 # Re-exported pure helpers/constants so existing callers/tests/docs keep the same surface.
 _LEN_LADDER = _worker._LEN_LADDER
