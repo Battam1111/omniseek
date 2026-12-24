@@ -75,8 +75,14 @@ Windows, macOS and Linux, and what went wrong there is what changed here.
   is one and otherwise a quarter of the processor, behind everything else, and the hits by words always come.
 - **The cache no longer grows for ever.** Answers whose time was up stayed on the disk unless the HTTP
   service ran; every start now clears them away.
-- **Reddit.** When its archive is down, the answer says so, and no longer names the search that was tried
-  after it.
+- **LinkedIn, X, Quora, Glassdoor, Zhihu and six more sites** are found through a web search engine, and the
+  one that asked for no key, DuckDuckGo, now meets every program with a puzzle for humans. OmniSeek does not
+  try to get past it. These sites came back empty as if there were nothing; now they are not asked without a
+  Brave Search key, the answer says so, and `omniseek key brave` saves one (the first $5 of each month are
+  free, about 1,000 searches).
+- **Reddit.** Its archive took in nothing after December 17 and has been down since December 21, and the one
+  who runs it cannot say when it will be back. The answer says so. With a Brave Search key, a search that
+  names Reddit gives the titles and excerpts the search engine has until the posts can be read again.
 - **Windows.** It installs and runs from folders with any name (spaces, Chinese characters, `&`); every
   language prints in PowerShell; key files and settings saved by PowerShell or Notepad are read in the
   encoding they were saved in; the database of AI incidents can be built.

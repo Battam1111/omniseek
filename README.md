@@ -8,7 +8,7 @@
 
 OmniSeek is an add-on for AI assistants and agents like Claude Code, Cursor, and Codex that lets them search where web search stops.
 
-- Ask in English, get what people actually said on Bilibili, and Zhihu when you ask for it, with links to the original posts.
+- Ask in English, get what people actually said on Bilibili and on Chinese forums such as Tieba, with links to the original posts.
 - Get the papers a research field is built on, and the recent ones building on them, in one answer.
 - Have your agent watch a topic and tell you only what is new since last time.
 
@@ -54,7 +54,7 @@ One real question, asked in Chinese: in Mu Li's 87-minute Bilibili walkthrough o
 
 ## What your agent can reach
 
-- **Chinese communities**: Bilibili videos and comments, Zhihu answers when you ask for them, recent V2EX threads, all with links to the posts. More: [Bilibili](https://battam1111.github.io/omniseek/bilibili-mcp.html), [Zhihu](https://battam1111.github.io/omniseek/zhihu-mcp.html)
+- **Chinese communities**: Bilibili videos and comments, Tieba, recent V2EX threads, and Zhihu answers once you add a search key, all with links to the posts. More: [Bilibili](https://battam1111.github.io/omniseek/bilibili-mcp.html), [Zhihu](https://battam1111.github.io/omniseek/zhihu-mcp.html)
 - **Across languages**: ask in English, search in Chinese, answer in English. And the reverse. [More](https://battam1111.github.io/omniseek/cross-lingual-search-mcp.html)
 - **Podcasts and videos**: turns speech into text on your own computer and quotes it with the minute (optional add-on). [More](https://battam1111.github.io/omniseek/podcast-transcription-mcp.html)
 - **Research papers**: which papers a field is built on and which recent ones cite them. [More](https://battam1111.github.io/omniseek/citation-graph-mcp.html)

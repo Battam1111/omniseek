@@ -9,7 +9,7 @@
 
 OmniSeek is an add-on for AI assistants and agents like Claude Code, Cursor, and Codex that lets them search where web search stops.
 
-- Ask in English, get what people actually said on Bilibili, and Zhihu when you ask for it, with links to the original posts.
+- Ask in English, get what people actually said on Bilibili and on Chinese forums such as Tieba, with links to the original posts.
 - Get the papers a research field is built on, and the recent ones building on them, in one answer.
 - Have your agent watch a topic and tell you only what is new since last time.
 

@@ -6,8 +6,8 @@
 
 OmniSeek 是给 Claude Code、Cursor、Codex 这类 AI 编程助手和 Agent 装的一个扩展，让它们能接着搜网页搜索停下的地方。
 
-- B 站视频和评论区里真人的经验，知乎在你点名时也搜，每条附原帖链接。
-- 用中文问，也能拿到 Reddit、Hacker News 和英文论文里的答案。
+- B 站视频和评论区、贴吧里真人的经验，每条附原帖链接。
+- 用中文问，也能拿到 YouTube、Hacker News 和英文论文里的答案。
 - 一个研究方向的奠基论文，和最近在它们之上做的新论文，一次给全。
 
 ```bash
@@ -52,7 +52,7 @@ omniseek setup
 
 ## 你的 Agent 能去哪
 
-- **中文社区**：B 站视频和评论区、知乎回答（点名才搜）、V2EX 近期帖子，附原帖链接。详见 [B 站](https://battam1111.github.io/omniseek/bilibili-mcp.html)、[知乎](https://battam1111.github.io/omniseek/zhihu-mcp.html)（英文页）
+- **中文社区**：B 站视频和评论区、贴吧、V2EX 近期帖子，加一把搜索 key 还能搜知乎，附原帖链接。详见 [B 站](https://battam1111.github.io/omniseek/bilibili-mcp.html)、[知乎](https://battam1111.github.io/omniseek/zhihu-mcp.html)（英文页）
 - **跨语言**：用中文问，它去搜英文的；反过来也行，再用你的语言回答。[详见](https://battam1111.github.io/omniseek/cross-lingual-search-mcp.html)
 - **播客和视频**：在你自己的电脑上把说的话转成文字，引原话时带上第几分钟（需装一个可选组件）。[详见](https://battam1111.github.io/omniseek/podcast-transcription-mcp.html)
 - **论文**：一个方向立在哪几篇论文上，最近又有哪些新论文引了它们。[详见](https://battam1111.github.io/omniseek/citation-graph-mcp.html)

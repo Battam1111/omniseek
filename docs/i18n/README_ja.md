@@ -6,7 +6,7 @@
 
 OmniSeek は、Claude Code、Cursor、Codex のような AI アシスタントやエージェントに追加する拡張機能です。ウェブ検索が止まるところから先を、エージェントが探せるようになります。
 
-- 日本語で聞くだけで、Bilibili で実際に語られていること（Zhihu は名前を挙げたときに検索）を、元の投稿へのリンクつきで。
+- 日本語で聞くだけで、Bilibili や Tieba（百度貼吧）などの中国語フォーラムで実際に語られていることを、元の投稿へのリンクつきで。
 - ある研究分野の土台になった論文と、それを踏まえた最近の論文を、ひとつの答えで。
 - テーマを見張らせておけば、前回から新しく出たものだけを知らせます。
 
@@ -52,7 +52,7 @@ omniseek setup
 
 ## エージェントが届く場所
 
-- **中国語コミュニティ**：Bilibili の動画とコメント、Zhihu の回答（名前を挙げたとき）、V2EX の最近のスレッド。どれも元の投稿へのリンクつき。詳しく：[Bilibili](https://battam1111.github.io/omniseek/bilibili-mcp.html)、[Zhihu](https://battam1111.github.io/omniseek/zhihu-mcp.html)（英語）
+- **中国語コミュニティ**：Bilibili の動画とコメント、Tieba（百度貼吧）、V2EX の最近のスレッド。検索用の API キーを足せば Zhihu の回答も。どれも元の投稿へのリンクつき。詳しく：[Bilibili](https://battam1111.github.io/omniseek/bilibili-mcp.html)、[Zhihu](https://battam1111.github.io/omniseek/zhihu-mcp.html)（英語）
 - **言語をまたいで**：日本語や英語で聞けば、中国語で検索して、あなたの言語で答えます。その逆も。[詳しく](https://battam1111.github.io/omniseek/cross-lingual-search-mcp.html)
 - **ポッドキャストと動画**：話された言葉をあなたのコンピューター上で文字にし、何分目の発言かを添えて引用します（オプションの追加機能）。[詳しく](https://battam1111.github.io/omniseek/podcast-transcription-mcp.html)
 - **研究論文**：ある分野がどの論文の上に立っていて、最近どの論文がそれを引用しているか。[詳しく](https://battam1111.github.io/omniseek/citation-graph-mcp.html)
