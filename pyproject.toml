@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omniseek"
-version = "0.3.0"
+version = "0.4.0"
 description = "Give your AI agent the parts of the internet web search doesn't reach: podcasts and videos, Chinese communities, and research papers. An MCP server for Claude Code, Cursor, and Codex."
 requires-python = ">=3.11"
 readme = {file = "docs/pypi.md", content-type = "text/markdown"}
@@ -41,9 +41,8 @@ dependencies = [
     "praw>=7.7.0",
     "atproto>=0.0.55",
 
-    # Source adapters (web/scraping): all permissive
-    "playwright>=1.40",            # chromium for the render/scrape path (Apache-2.0)
-    "httpx>=0.27",
+    # Source adapters (web/scraping): all permissive. No browser: nothing in the default pack needs one.
+    "httpx[socks]>=0.27",          # [socks]: with a SOCKS proxy in the environment, httpx without it raises on every request
     "beautifulsoup4>=4.12",
     "lxml>=5.0",
     "feedparser>=6.0",
@@ -79,7 +78,7 @@ dependencies = [
 # keeps only permissive licenses. With it absent, PDF reading (omniseek_read on a .pdf, the pdf source)
 # degrades with a clear message; everything else works. (Follow-up: a permissive swap to
 # pypdfium2 / pdfminer would fold PDF back into core.)
-pdf = ["pymupdf>=1.24"]
+pdf = ["pymupdf>=1.24.3"]      # 1.24.3 is the first that is imported as pymupdf
 
 # Audio/video transcription (omniseek_transcribe). funasr does NOT pull torch, and torch is
 # deliberately not listed here: the default Linux torch wheel bundles CUDA and is about ten times
@@ -97,17 +96,15 @@ recall = ["sentence-transformers>=3.0"]
 # while the rest of document reading works.
 ocr = ["rapidocr-onnxruntime>=1.2"]
 
-# Sites behind a login + anti-bot-signed sources (the deployer brings their own account/session).
-# patchright = a stealth Playwright fork for the CDP path. xhshow = the xiaohongshu_cn request
-# SIGNER (anti-bot circumvention); OPT-IN ONLY and excluded from the default source pack, see
-# SECURITY.md (the circumvention/access-tier posture).
-walled = ["patchright>=1.40", "xhshow>=0.1.0"]
+# Sites behind a login: patchright (a Playwright fork) connects to the Chrome you run and log in to
+# yourself. It downloads no browser of its own.
+walled = ["patchright>=1.40"]
 
-all = ["pymupdf>=1.24", "funasr>=1.0", "imageio-ffmpeg>=0.5", "patchright>=1.40", "xhshow>=0.1.0",
+all = ["pymupdf>=1.24.3", "funasr>=1.0", "imageio-ffmpeg>=0.5", "patchright>=1.40",
        "sentence-transformers>=3.0", "rapidocr-onnxruntime>=1.2"]
 
 [project.scripts]
-omniseek = "omniseek.server:main"
+omniseek = "omniseek.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Battam1111/omniseek"

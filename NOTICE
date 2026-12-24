@@ -9,9 +9,8 @@ Third-party dependency licenses
 
 The CORE install (`pip install -e .`) depends only on permissively-licensed
 packages (Apache-2.0 / MIT / BSD / PSF / Unlicense), e.g. mcp, httpx,
-beautifulsoup4, lxml, feedparser, playwright, curl_cffi, pydantic, numpy,
-sentence-transformers, yt-dlp, python-pptx/docx, openpyxl, pillow,
-rapidocr-onnxruntime.
+beautifulsoup4, lxml, feedparser, curl_cffi, pydantic, numpy, yt-dlp,
+python-pptx/docx, openpyxl, pillow.
 
 OPTIONAL extras pull in heavier or differently-licensed packages; install them
 only if you accept their terms:
@@ -26,10 +25,14 @@ only if you accept their terms:
     PyTorch (large). imageio-ffmpeg vendors an ffmpeg binary; ffmpeg components
     carry their own (LGPL/GPL) terms depending on build.
 
-  - omniseek[walled] -> patchright (stealth Playwright fork) + xhshow (an
-    anti-bot request signer). The xhshow-backed source is OPT-IN and is NOT in
-    the default source pack; see SECURITY.md (access-tier posture)
-    and the per-source legal notes before enabling any walled/grey source.
+  - omniseek[recall] -> sentence-transformers (Apache-2.0), which pulls PyTorch
+    (large). omniseek[ocr] -> rapidocr-onnxruntime (Apache-2.0), which pulls
+    onnxruntime.
+
+  - omniseek[walled] -> patchright (a Playwright fork, Apache-2.0), used to read
+    sites through a browser you log in to yourself. Those sources are OFF by
+    default; see SECURITY.md (access-tier posture) and the per-source legal
+    notes before enabling any of them.
 
 ------------------------------------------------------------------------------
 Operator responsibility

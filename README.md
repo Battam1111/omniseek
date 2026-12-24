@@ -14,10 +14,16 @@ OmniSeek is an add-on for AI assistants and agents like Claude Code, Cursor, and
 
 ```bash
 uv tool install omniseek
-claude mcp add omniseek -- omniseek
+omniseek setup
 ```
 
-Runs on your own computer. It plugs in through MCP, the standard way AI apps like Claude Code and Cursor add tools. Cursor and Codex: one line each, see [Install](https://github.com/Battam1111/omniseek/blob/main/docs/install.md#connect-your-client).
+The first line installs it (no `uv` yet? [One line gets it](https://github.com/Battam1111/omniseek/blob/main/docs/install.md#quick-install)). The second connects Claude Code, Codex and Cursor, whichever of them you have, and reads a web page through the new connection to prove that it works. Then restart the app and ask it, for example:
+
+- What are people on Chinese forums saying about the Steam Deck? Link the posts.
+- Find a YouTube tutorial on color grading in DaVinci Resolve and write down its steps from what is said in it.
+- Watch Hacker News for posts about local LLMs. When I ask again, tell me only what is new.
+
+Runs on your own computer, on Windows, macOS and Linux. It plugs in through MCP, the standard way AI apps add tools; [any other app that takes MCP servers](https://github.com/Battam1111/omniseek/blob/main/docs/install.md#connect-your-app) works too.
 
 [![CI](https://github.com/Battam1111/omniseek/actions/workflows/ci.yml/badge.svg)](https://github.com/Battam1111/omniseek/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/omniseek?color=3B82F6&style=flat-square)](https://pypi.org/project/omniseek/) [![License](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](https://github.com/Battam1111/omniseek/blob/main/LICENSE) ![Python](https://img.shields.io/badge/Python_3.11+-3B82F6?style=flat-square) ![Built for MCP](https://img.shields.io/badge/built_for-MCP-3B82F6?style=flat-square)
 **Languages:** English · [中文](https://github.com/Battam1111/omniseek/blob/main/docs/i18n/README_zh.md) · [日本語](https://github.com/Battam1111/omniseek/blob/main/docs/i18n/README_ja.md)
@@ -63,7 +69,9 @@ It also keeps what it finds in a local index on your computer, so later searches
 
 The two commands above are all you need, with Python 3.11 or newer ([uv](https://docs.astral.sh/uv/) installs it if you don't have it). Your AI app starts OmniSeek when it needs it. Nothing to keep running, no port to open.
 
-Cursor, Codex, pipx, Docker, and the optional add-ons (podcast transcription, PDF reading, sites you log in to) are in **[Install](https://github.com/Battam1111/omniseek/blob/main/docs/install.md)**.
+Something not working? `omniseek doctor` tries every part of the install, the connection of each app included, and says what to do about whatever fails.
+
+Other ways to install, Docker, and the optional add-ons (PDF reading, podcast transcription, sites you log in to) are in **[Install](https://github.com/Battam1111/omniseek/blob/main/docs/install.md)**.
 
 ---
 
@@ -77,14 +85,20 @@ OmniSeek has no AI model of its own and sends nothing to a server of ours. Your 
 
 ## Tools
 
-Your agent starts with `omniseek_search`; `omniseek_sources` shows what is available. The rest, from paper maps to saved searches and the notes your agent keeps (`omniseek_ruling`, `omniseek_statement`):
+`omniseek setup` gives your app the seven everyday tools, so the other eleven do not take room in every conversation. `omniseek setup --toolset research` adds the next seven, `--toolset full` all eighteen; the read-only ones run through `omniseek_gather` either way.
 
-| Tool | What it does |
+| Everyday tools | What it does |
 |------|-------------|
 | `omniseek_search` | Search the whole catalog at once, remove duplicates, rank. Works across languages. |
 | `omniseek_read` | Turn any URL or document (web page, PDF, arXiv) into clean text. |
 | `omniseek_view` | Look at images, document figures, and video frames. |
 | `omniseek_transcribe` | Transcribe audio or video locally, English and Chinese, from any timestamp. |
+| `omniseek_sources` | List sources by domain, region, capability, and health. |
+| `omniseek_gather` | Run several tools in parallel, one response. |
+| `omniseek_sensor` | Save a search once; every later run returns only what is new. |
+
+| For research (`research`) | What it does |
+|------|-------------|
 | `omniseek_field_skeleton` | Map a research field's citations: the papers it is built on and the recent ones. |
 | `omniseek_resolve_identity` | Match a person's name to candidate author IDs across databases. |
 | `omniseek_coauthors` | Map a researcher's collaborators by number of joint papers. |
@@ -92,13 +106,13 @@ Your agent starts with `omniseek_search`; `omniseek_sources` shows what is avail
 | `omniseek_paper_enrich` | Open-access PDF, retraction status, and citation count for a paper. |
 | `omniseek_paper_recommend` | Similar papers (SPECTER embeddings) that keyword search misses. |
 | `omniseek_graph` | Query the local graph of what OmniSeek has found: find, neighborhood, between, since, similar. |
-| `omniseek_sensor` | Saved searches that rerun on a schedule and report only what is new. |
+
+| The rest (`full`) | What it does |
+|------|-------------|
 | `omniseek_ruling` | Record that two entries are (or are not) the same person or thing. |
 | `omniseek_statement` | Record a directed relation between two entries. |
 | `omniseek_curator_act` | Propose, test, add, or retire a source. |
 | `omniseek_curator_view` | Read the queue of proposed sources or one source's report. |
-| `omniseek_gather` | Run several tools in parallel, one response. |
-| `omniseek_sources` | List sources by domain, region, capability, and health. |
 
 One MCP prompt comes with them: `investigate(target, shape, context)`, a ready-made investigation recipe, where `shape` is `person`, `lab`, `field`, `product` or `chase` and the optional `context` narrows the angle.
 

@@ -12,10 +12,16 @@ OmniSeek は、Claude Code、Cursor、Codex のような AI アシスタント�
 
 ```bash
 uv tool install omniseek
-claude mcp add omniseek -- omniseek
+omniseek setup
 ```
 
-あなた自身のコンピューターで動きます。接続には MCP を使います（MCP は Claude Code や Cursor のような AI アプリがツールを追加するための共通の仕組みです）。Cursor と Codex もそれぞれ 1 行で追加できます。[インストール（英語）](../install.md#connect-your-client)を参照してください。
+1 行目でインストールします（`uv` がまだなければ、[こちらの 1 行](../install.md#quick-install)で入ります）。2 行目は、Claude Code、Codex、Cursor のうちお使いのものに接続し、その接続で実際にウェブページを 1 つ読んで、動くことを確かめます。アプリを再起動したら、たとえばこう聞いてみてください。
+
+- 中国語のフォーラムで Steam Deck はどう言われている？投稿へのリンクもつけて。
+- DaVinci Resolve のカラーグレーディングを教える YouTube 動画を探して、話している内容から手順を書き出して。
+- Hacker News でローカル LLM の投稿を見張って。次に聞いたときは、新しいものだけ教えて。
+
+あなた自身のコンピューターで動きます（Windows、macOS、Linux）。接続には MCP を使います（MCP は AI アプリがツールを追加するための共通の仕組みです）。[MCP に対応するほかのアプリ（英語）](../install.md#connect-your-app)でも使えます。
 
 [![CI](https://github.com/Battam1111/omniseek/actions/workflows/ci.yml/badge.svg)](https://github.com/Battam1111/omniseek/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/omniseek?color=3B82F6&style=flat-square)](https://pypi.org/project/omniseek/) [![License](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](../../LICENSE) ![Python](https://img.shields.io/badge/Python_3.11+-3B82F6?style=flat-square) ![Built for MCP](https://img.shields.io/badge/built_for-MCP-3B82F6?style=flat-square)
 **Languages:** [English](../../README.md) · [中文](README_zh.md) · 日本語
@@ -61,7 +67,9 @@ claude mcp add omniseek -- omniseek
 
 必要なのは上の 2 つのコマンドだけです。Python 3.11 以上が必要ですが、なければ [uv](https://docs.astral.sh/uv/) が入れてくれます。OmniSeek は AI アプリが必要なときに自分で起動するので、常に動かしておく必要も、ポートを開ける必要もありません。
 
-Cursor、Codex、pipx、Docker での導入と、オプションの追加機能（ポッドキャストの書き起こし、PDF の読み取り、ログインして使うサイト）は **[インストール（英語）](../install.md)** にあります。
+うまく動かないときは `omniseek doctor` を実行してください。各アプリの接続も含めて、すべての部分を実際に動かして確かめ、だめだったところの直し方を教えます。
+
+ほかの導入方法、Docker、オプションの追加機能（PDF の読み取り、ポッドキャストの書き起こし、ログインして使うサイト）は **[インストール（英語）](../install.md)** にあります。
 
 ---
 
@@ -75,7 +83,7 @@ OmniSeek は自前の AI モデルを持たず、私たちのサーバーに何�
 
 ## ツール
 
-エージェントはまず `omniseek_search` を使います。論文の地図づくり、保存した検索、エージェントが残す判断の記録（`omniseek_ruling`、`omniseek_statement`）など、ほかのツールは **[TOOLS.md（英語）](../TOOLS.md)** にあります。
+`omniseek setup` がアプリに渡すのは、ふだん使う 7 つのツールだけです（検索、ページや文書の読み取り、画像、書き起こし、ソース一覧、まとめて実行、保存した検索の新着）。残りの 11 個は会話ごとの場所をとりません。研究用には `omniseek setup --toolset research` で論文の地図づくりや共著者探しなど 7 つが加わり、`--toolset full` で 18 個すべてになります。使い方は **[TOOLS.md（英語）](../TOOLS.md)** にあります。
 
 ---
 
