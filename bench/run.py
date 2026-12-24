@@ -48,9 +48,9 @@ REQUIRED_CREDENTIALS = {
 EXTRA_IMPORTS = {
     "asr": ("funasr", "imageio_ffmpeg"),
     "ocr": ("rapidocr_onnxruntime",),
-    "pdf": ("fitz",),
+    "pdf": ("pymupdf",),
     "recall": ("sentence_transformers",),
-    "walled": ("patchright", "xhshow"),
+    "walled": ("patchright",),
 }
 
 

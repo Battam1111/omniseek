@@ -8,12 +8,13 @@ purpose (see below); the bar for fixing a decayed one is low (please do).
 
 ```bash
 python -m venv .venv && . .venv/bin/activate    # Windows: .venv\Scripts\activate
-scripts/bootstrap.sh                             # install + chromium + token + profile
-python -m omniseek.serve_http                      # run it; curl http://127.0.0.1:8765/healthz
+pip install -e .
+omniseek doctor                                  # tries every part, and says what to do about what fails
+omniseek serve                                   # runs it over HTTP; curl http://127.0.0.1:8765/healthz
 ```
 
-Core install is Apache-clean. Optional extras carry their own licenses (see [NOTICE](../NOTICE)):
-`pip install -e '.[pdf,asr,walled]'`.
+Everything in the core install has a permissive license. The optional extras carry their own (see
+[NOTICE](../NOTICE)): `pip install -e '.[pdf,asr,walled]'`.
 
 ## The admission razor (for a NEW source)
 
@@ -54,7 +55,7 @@ Never fabricate fields or signals: a field the source doesn't provide is absent,
 
 ## Pull requests
 
-- `python -m compileall src` is clean.
+- `python -m compileall src` is clean, and `omniseek doctor --sources --only <name>` says your source answers.
 - No em-dash in human-facing text (use colon, comma, period, or parens).
 - One source (or one fix) per PR where practical; explain the mode edge in the description.
 
@@ -62,6 +63,7 @@ Never fabricate fields or signals: a field the source doesn't provide is absent,
 
 ```
 src/omniseek/
+  cli.py               the `omniseek` command: setup (clients.py) · doctor.py · keys.py · serve
   server.py            MCP tool surface (omniseek_* tools)
   serve_http.py        HTTP transport (token-gated, loopback-default)
   core/                retrieval engine: fetcher · rank · normalize · cache

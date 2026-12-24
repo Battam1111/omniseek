@@ -7,14 +7,14 @@
     "url": "https://github.com/Battam1111/omniseek",
     "source": "github"
   },
-  "version": "0.3.0",
+  "version": "0.4.0",
   "websiteUrl": "https://battam1111.github.io/omniseek",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "omniseek",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -22,7 +22,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/battam1111/omniseek:v0.3.0",
+      "identifier": "ghcr.io/battam1111/omniseek:v0.4.0",
       "runtimeHint": "docker",
       "runtimeArguments": [
         {

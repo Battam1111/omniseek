@@ -44,13 +44,13 @@ omniseek_sensor(action=&quot;run&quot;, sensor_id=&quot;sensor_167bd6000124&quot
     </ul>
     <p class="small">The first three of 15 results from a real first run on 2026-10-10. The first run remembers what is there now; every later run returns only results that were not in it, and lists any that disappeared if you ask it to.</p>
   </div>
-  <p class="small">One saved search can cover several places at once, for example <code>sources=["arxiv", "reddit", "apple_podcasts"]</code>. With the two-command setup, your agent reruns the search whenever you ask. To have it rerun on a schedule by itself, run OmniSeek as a background service: see <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md">Install</a>.</p>
+  <p class="small">One saved search can cover several places at once, for example <code>sources=["arxiv", "reddit", "apple_podcasts"]</code>. With the two-command setup, your agent reruns the search whenever you ask. To have it rerun on a schedule by itself, run OmniSeek as a background service: see <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md#advanced-http-service">HTTP service</a>.</p>
   <h2>Install</h2>
   <div class="install">
     <div class="lbl">TWO COMMANDS</div>
     <pre>uv tool install omniseek
-claude mcp add omniseek -- omniseek</pre>
-    <div class="note">Python 3.11 or newer; <a href="https://docs.astral.sh/uv/">uv</a> installs it if you don't have it. Using Cursor, Codex, or another setup? See <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md#connect-your-client">Install</a>.</div>
+omniseek setup</pre>
+    <div class="note">Installs OmniSeek with <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md#quick-install">uv</a>, then connects Claude Code, Codex and Cursor, whichever of them you have. Another app? See <a href="https://github.com/Battam1111/omniseek/blob/main/docs/install.md#connect-your-app">Connect your app</a>.</div>
   </div>
 
   <h2>Where it looks</h2>

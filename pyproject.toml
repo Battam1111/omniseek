@@ -87,21 +87,26 @@ pdf = ["pymupdf>=1.24.3"]      # 1.24.3 is the first that is imported as pymupdf
 # vendors an ffmpeg binary.
 asr = ["funasr>=1.0", "imageio-ffmpeg>=0.5"]
 
+# The Python bounds in `recall` and `ocr` are the versions that torch and onnxruntime have builds for
+# (checked 2026-12-24). Without them, `uv tool install "omniseek[ocr]"` on a newer Python finds no
+# version that fits, walks back to the oldest release, which has no such extra and no command, and
+# removes the installed tool. With them the extra adds nothing there, and `omniseek doctor` names the
+# command with an older Python. Raise a bound once the builds exist.
+
 # Recall VECTOR layer (cross-lingual semantic search). sentence-transformers pulls torch (large);
 # absent it, recall fail-opens to the stdlib FTS5 lexical index, so this is opt-in.
-recall = ["sentence-transformers>=3.0"]
+recall = ["sentence-transformers>=3.0; python_version < '3.15' or sys_platform != 'darwin'"]
 
 # OCR for omniseek_read(ocr=True): text-in-pixels (scanned pages, baked-in labels, CJK+Latin,
 # CPU/keyless). rapidocr-onnxruntime pulls onnxruntime; absent it, OCR degrades with a clear message
 # while the rest of document reading works.
-ocr = ["rapidocr-onnxruntime>=1.2"]
+ocr = ["rapidocr-onnxruntime>=1.2; python_version < '3.14' or (python_version < '3.15' and sys_platform != 'darwin')"]
 
 # Sites behind a login: patchright (a Playwright fork) connects to the Chrome you run and log in to
 # yourself. It downloads no browser of its own.
 walled = ["patchright>=1.40"]
 
-all = ["pymupdf>=1.24.3", "funasr>=1.0", "imageio-ffmpeg>=0.5", "patchright>=1.40",
-       "sentence-transformers>=3.0", "rapidocr-onnxruntime>=1.2"]
+all = ["omniseek[pdf,asr,recall,ocr,walled]"]
 
 [project.scripts]
 omniseek = "omniseek.cli:main"

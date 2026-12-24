@@ -81,8 +81,8 @@ so you can check it.
 
 ## What does it cost / how do I run it?
 
-Free and open source (Apache-2.0). Two commands install it: `uv tool install omniseek`, then
-`claude mcp add omniseek -- omniseek` (Cursor, Codex, Docker, and the HTTP service are in
+Free and open source (Apache-2.0). Two commands: `uv tool install omniseek` installs it, and
+`omniseek setup` connects Claude Code, Codex and Cursor (other apps, Docker, and the HTTP service are in
 [Install](install.md)). It runs on your machine; the only costs are API keys for any sources you
 choose to add (most keys are free) and your own compute.
 
