@@ -1,55 +1,55 @@
 {
-  "generated_utc": "2026-11-09T11:48:15Z",
+  "generated_utc": "2026-12-25T03:30:54Z",
   "vantage": "github-actions",
-  "omniseek_version": "0.2.1",
-  "sweep_seconds": 32.773,
+  "omniseek_version": "0.4.0",
+  "sweep_seconds": 16.351,
   "sources": [
     {
       "name": "a_happy_phd",
       "domain": "methodology",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1200,
+      "latency_ms": 274,
       "detail": ""
     },
     {
       "name": "aaip_draws",
       "domain": "immigration",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 301,
+      "detail": ""
     },
     {
       "name": "academia_se",
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 901,
+      "latency_ms": 303,
       "detail": ""
     },
     {
       "name": "academic_ai_labs",
       "domain": "news",
       "tier": "free",
-      "status": "degraded",
-      "latency_ms": 1178,
-      "detail": "2/3 feeds OK (degraded; dead: news.mit.edu: HTTP 403)"
+      "status": "up",
+      "latency_ms": 1225,
+      "detail": ""
     },
     {
       "name": "academic_job_boards",
       "domain": "jobs",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "timeout (>25s): health_check did not return"
+      "status": "up",
+      "latency_ms": 1873,
+      "detail": ""
     },
     {
       "name": "academic_jobs",
       "domain": "jobs",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1276,
+      "latency_ms": 918,
       "detail": ""
     },
     {
@@ -57,7 +57,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1262,
+      "latency_ms": 773,
       "detail": ""
     },
     {
@@ -72,9 +72,9 @@
       "name": "agent_tooling_radar",
       "domain": "tooling",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 2423,
+      "detail": ""
     },
     {
       "name": "ai2",
@@ -97,23 +97,23 @@
       "domain": "news",
       "tier": "free",
       "status": "degraded",
-      "latency_ms": 3219,
+      "latency_ms": 1240,
       "detail": "4/5 feeds OK (degraded; dead: thesequence.substack.com: HTTP 403)"
     },
     {
       "name": "ai_residencies",
       "domain": "funding",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "timeout (>25s): health_check did not return"
+      "status": "up",
+      "latency_ms": 623,
+      "detail": ""
     },
     {
       "name": "ai_se",
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 895,
+      "latency_ms": 303,
       "detail": ""
     },
     {
@@ -121,7 +121,7 @@
       "domain": "jobs",
       "tier": "free",
       "status": "up",
-      "latency_ms": 16401,
+      "latency_ms": 709,
       "detail": ""
     },
     {
@@ -129,7 +129,7 @@
       "domain": "safety",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1144,
+      "latency_ms": 758,
       "detail": ""
     },
     {
@@ -137,7 +137,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 953,
+      "latency_ms": 301,
       "detail": ""
     },
     {
@@ -161,7 +161,7 @@
       "domain": "podcast",
       "tier": "free",
       "status": "up",
-      "latency_ms": 308,
+      "latency_ms": 122,
       "detail": ""
     },
     {
@@ -169,7 +169,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1254,
+      "latency_ms": 172,
       "detail": ""
     },
     {
@@ -200,33 +200,33 @@
       "name": "bcpnp_invitations",
       "domain": "immigration",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 500,
+      "detail": ""
     },
     {
       "name": "bilibili",
       "domain": "video",
       "tier": "free",
       "status": "up",
-      "latency_ms": 2690,
+      "latency_ms": 2618,
       "detail": ""
     },
     {
       "name": "biorxiv",
       "domain": "papers",
       "tier": "free",
-      "status": "degraded",
-      "latency_ms": 17592,
-      "detail": "1/2 feeds OK (degraded; dead: connect.biorxiv.org)"
+      "status": "up",
+      "latency_ms": 10634,
+      "detail": ""
     },
     {
       "name": "blind",
       "domain": "insider",
-      "tier": "free",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
-      "detail": "explicit-only"
+      "detail": "requires operator credentials"
     },
     {
       "name": "bluesky",
@@ -241,7 +241,7 @@
       "domain": "books",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1291,
+      "latency_ms": 641,
       "detail": ""
     },
     {
@@ -255,26 +255,26 @@
     {
       "name": "bytedance_seed",
       "domain": "jobs",
-      "tier": "walled",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "tier": "free",
+      "status": "up",
+      "latency_ms": 1357,
+      "detail": ""
     },
     {
       "name": "canada_ai_research",
       "domain": "news",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "timeout (>25s): health_check did not return"
+      "status": "up",
+      "latency_ms": 1789,
+      "detail": ""
     },
     {
       "name": "canada_immigration",
       "domain": "immigration",
       "tier": "free",
-      "status": "degraded",
-      "latency_ms": 17492,
-      "detail": "3/4 feeds OK (degraded; dead: www.immigration.ca: HTTP 403)"
+      "status": "up",
+      "latency_ms": 3985,
+      "detail": ""
     },
     {
       "name": "canada_jobbank_wages",
@@ -297,7 +297,7 @@
       "domain": "media",
       "tier": "free",
       "status": "up",
-      "latency_ms": 6663,
+      "latency_ms": 1943,
       "detail": ""
     },
     {
@@ -305,32 +305,32 @@
       "domain": "podcast",
       "tier": "free",
       "status": "up",
-      "latency_ms": 19298,
+      "latency_ms": 3299,
       "detail": ""
     },
     {
       "name": "cihr_grants",
       "domain": "funding",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 637,
+      "detail": ""
     },
     {
       "name": "clinicaltrials",
       "domain": "clinical",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 174,
+      "detail": ""
     },
     {
       "name": "cninfo",
       "domain": "finance",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 2628,
+      "detail": ""
     },
     {
       "name": "cohere",
@@ -345,7 +345,7 @@
       "domain": "deadlines",
       "tier": "free",
       "status": "up",
-      "latency_ms": 20222,
+      "latency_ms": 2254,
       "detail": ""
     },
     {
@@ -368,9 +368,9 @@
       "name": "cordis_eu",
       "domain": "funding",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 765,
+      "detail": ""
     },
     {
       "name": "core",
@@ -385,7 +385,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1882,
+      "latency_ms": 4656,
       "detail": ""
     },
     {
@@ -401,7 +401,7 @@
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 933,
+      "latency_ms": 5,
       "detail": ""
     },
     {
@@ -409,23 +409,23 @@
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 632,
+      "latency_ms": 41,
       "detail": ""
     },
     {
       "name": "cset",
       "domain": "policy",
       "tier": "free",
-      "status": "blocked",
-      "latency_ms": 466,
-      "detail": "HTTP 403: <!DOCTYPE HTML>\n      <html>\n        <head>\n          <title>403 - Forbidden</title>\n        </head>\n        <body style=\"font-family:Arial, Helvetica, sans-serif; text-align: center\">\n     "
+      "status": "up",
+      "latency_ms": 388,
+      "detail": ""
     },
     {
       "name": "csrankings",
       "domain": "general",
       "tier": "free",
       "status": "up",
-      "latency_ms": 744,
+      "latency_ms": 490,
       "detail": ""
     },
     {
@@ -441,7 +441,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 591,
+      "latency_ms": 332,
       "detail": ""
     },
     {
@@ -465,7 +465,7 @@
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 30,
+      "latency_ms": 0,
       "detail": ""
     },
     {
@@ -473,7 +473,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 4316,
+      "latency_ms": 1226,
       "detail": ""
     },
     {
@@ -495,7 +495,7 @@
     {
       "name": "discord_communities",
       "domain": "community",
-      "tier": "walled",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
       "detail": "requires operator credentials"
@@ -505,16 +505,16 @@
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 8549,
+      "latency_ms": 698,
       "detail": ""
     },
     {
       "name": "distill_pub",
       "domain": "papers",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 578,
+      "detail": ""
     },
     {
       "name": "douban_groups",
@@ -525,20 +525,12 @@
       "detail": "explicit-only"
     },
     {
-      "name": "douyin",
-      "domain": "social",
-      "tier": "walled",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "requires operator credentials"
-    },
-    {
       "name": "eastmoney",
       "domain": "finance",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 4302,
+      "detail": ""
     },
     {
       "name": "eleutherai",
@@ -553,7 +545,7 @@
       "domain": "models",
       "tier": "free",
       "status": "up",
-      "latency_ms": 251,
+      "latency_ms": 193,
       "detail": ""
     },
     {
@@ -568,9 +560,9 @@
       "name": "eurostat_stats",
       "domain": "data",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 662,
+      "detail": ""
     },
     {
       "name": "exa",
@@ -584,48 +576,48 @@
       "name": "federal_register",
       "domain": "policy",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 388,
+      "detail": ""
     },
     {
       "name": "feishu_jobs",
       "domain": "jobs",
-      "tier": "walled",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "tier": "free",
+      "status": "up",
+      "latency_ms": 1488,
+      "detail": ""
     },
     {
       "name": "fellowships",
       "domain": "funding",
       "tier": "free",
       "status": "up",
-      "latency_ms": 23996,
+      "latency_ms": 2154,
       "detail": ""
     },
     {
       "name": "frontier_labs",
       "domain": "news",
       "tier": "free",
-      "status": "degraded",
-      "latency_ms": 11732,
-      "detail": "16/17 feeds OK (degraded; dead: pytorch.org: HTTP 403)"
+      "status": "up",
+      "latency_ms": 2478,
+      "detail": ""
     },
     {
       "name": "github",
       "domain": "code",
       "tier": "keyed",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "requires operator credentials"
+      "status": "up",
+      "latency_ms": 314,
+      "detail": ""
     },
     {
       "name": "github_awesome_phd",
       "domain": "methodology",
       "tier": "free",
       "status": "up",
-      "latency_ms": 395,
+      "latency_ms": 337,
       "detail": ""
     },
     {
@@ -633,7 +625,7 @@
       "domain": "code",
       "tier": "free",
       "status": "up",
-      "latency_ms": 23855,
+      "latency_ms": 4651,
       "detail": ""
     },
     {
@@ -649,16 +641,16 @@
       "domain": "code",
       "tier": "free",
       "status": "up",
-      "latency_ms": 331,
+      "latency_ms": 78,
       "detail": ""
     },
     {
       "name": "glassdoor",
       "domain": "insider",
-      "tier": "free",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
-      "detail": "explicit-only"
+      "detail": "requires operator credentials"
     },
     {
       "name": "google_deepmind",
@@ -681,16 +673,16 @@
       "domain": "data",
       "tier": "free",
       "status": "up",
-      "latency_ms": 13543,
+      "latency_ms": 11069,
       "detail": ""
     },
     {
       "name": "gov_policy",
       "domain": "news",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 2170,
+      "detail": ""
     },
     {
       "name": "gpu_pricing",
@@ -704,17 +696,17 @@
       "name": "grants_gov",
       "domain": "funding",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 429,
+      "detail": ""
     },
     {
       "name": "gter",
       "domain": "community",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 1557,
+      "detail": ""
     },
     {
       "name": "gutenberg",
@@ -729,48 +721,48 @@
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 532,
+      "latency_ms": 2828,
       "detail": ""
     },
     {
       "name": "hardwarezone",
       "domain": "community",
-      "tier": "free",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
-      "detail": "explicit-only"
+      "detail": "requires operator credentials"
     },
     {
       "name": "hf_daily_papers",
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 898,
+      "latency_ms": 146,
       "detail": ""
     },
     {
       "name": "higheredjobs_cs",
       "domain": "jobs",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 454,
+      "detail": ""
     },
     {
       "name": "hk_career_research",
       "domain": "news",
       "tier": "free",
-      "status": "degraded",
-      "latency_ms": 9997,
-      "detail": "4/5 feeds OK (degraded; dead: www.astri.org: HTTP 200)"
+      "status": "up",
+      "latency_ms": 1983,
+      "detail": ""
     },
     {
       "name": "hk_universities",
       "domain": "news",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "timeout (>25s): health_check did not return"
+      "status": "up",
+      "latency_ms": 6340,
+      "detail": ""
     },
     {
       "name": "huawei_noah",
@@ -793,7 +785,15 @@
       "domain": "models",
       "tier": "free",
       "status": "up",
-      "latency_ms": 341,
+      "latency_ms": 93,
+      "detail": ""
+    },
+    {
+      "name": "iacr_eprint",
+      "domain": "papers",
+      "tier": "free",
+      "status": "up",
+      "latency_ms": 299,
       "detail": ""
     },
     {
@@ -817,64 +817,80 @@
       "domain": "jobs",
       "tier": "free",
       "status": "up",
-      "latency_ms": 10742,
+      "latency_ms": 411,
       "detail": ""
     },
     {
       "name": "juejin",
       "domain": "community",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 2515,
+      "detail": ""
     },
     {
       "name": "kaggle",
       "domain": "datasets",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 244,
+      "detail": ""
     },
     {
       "name": "kexue_fm",
       "domain": "media",
       "tier": "free",
       "status": "up",
-      "latency_ms": 9830,
+      "latency_ms": 1596,
       "detail": ""
     },
     {
       "name": "layoffs_tracker",
       "domain": "jobs",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 451,
+      "detail": ""
+    },
+    {
+      "name": "lemire_blog",
+      "domain": "methodology",
+      "tier": "free",
+      "status": "up",
+      "latency_ms": 430,
+      "detail": ""
     },
     {
       "name": "lesswrong",
       "domain": "methodology",
       "tier": "free",
       "status": "up",
-      "latency_ms": 9711,
+      "latency_ms": 1364,
       "detail": ""
     },
     {
       "name": "levels_fyi",
       "domain": "compensation",
       "tier": "free",
-      "status": "down",
-      "latency_ms": 1809,
-      "detail": "role_ok=False comp_ok=False (page structure changed?)"
+      "status": "up",
+      "latency_ms": 13910,
+      "detail": ""
+    },
+    {
+      "name": "levels_fyi_jobs",
+      "domain": "jobs",
+      "tier": "free",
+      "status": "up",
+      "latency_ms": 804,
+      "detail": ""
     },
     {
       "name": "linkedin_posts",
       "domain": "career",
-      "tier": "free",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
-      "detail": "explicit-only"
+      "detail": "requires operator credentials"
     },
     {
       "name": "liquid_ai",
@@ -897,7 +913,7 @@
       "domain": "eval",
       "tier": "free",
       "status": "up",
-      "latency_ms": 4559,
+      "latency_ms": 565,
       "detail": ""
     },
     {
@@ -905,16 +921,16 @@
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 7015,
+      "latency_ms": 2460,
       "detail": ""
     },
     {
       "name": "maimai",
       "domain": "insider",
-      "tier": "free",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
-      "detail": "explicit-only"
+      "detail": "requires operator credentials"
     },
     {
       "name": "market_crypto",
@@ -937,7 +953,7 @@
       "domain": "social",
       "tier": "free",
       "status": "up",
-      "latency_ms": 7593,
+      "latency_ms": 1034,
       "detail": ""
     },
     {
@@ -969,7 +985,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 6704,
+      "latency_ms": 1939,
       "detail": ""
     },
     {
@@ -977,23 +993,23 @@
       "domain": "methodology",
       "tier": "free",
       "status": "up",
-      "latency_ms": 10478,
+      "latency_ms": 432,
       "detail": ""
     },
     {
       "name": "ml_conferences",
       "domain": "deadlines",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 683,
+      "detail": ""
     },
     {
       "name": "ml_eval_safety",
       "domain": "eval",
       "tier": "free",
       "status": "blocked",
-      "latency_ms": 2334,
+      "latency_ms": 104,
       "detail": "all 2 feeds failed (epochai.substack.com: HTTP 403, metr.substack.com: HTTP 403)"
     },
     {
@@ -1001,16 +1017,16 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 881,
+      "latency_ms": 220,
       "detail": ""
     },
     {
       "name": "modelscope",
       "domain": "models",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 3981,
+      "detail": ""
     },
     {
       "name": "moonshot",
@@ -1024,16 +1040,16 @@
       "name": "mpnp_draws",
       "domain": "immigration",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 819,
+      "detail": ""
     },
     {
       "name": "mycareersfuture",
       "domain": "jobs",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1888,
+      "latency_ms": 1204,
       "detail": ""
     },
     {
@@ -1041,16 +1057,24 @@
       "domain": "career",
       "tier": "free",
       "status": "up",
-      "latency_ms": 3641,
+      "latency_ms": 156,
+      "detail": ""
+    },
+    {
+      "name": "neurips_blog",
+      "domain": "deadlines",
+      "tier": "free",
+      "status": "up",
+      "latency_ms": 648,
       "detail": ""
     },
     {
       "name": "nih_reporter",
       "domain": "funding",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 503,
+      "detail": ""
     },
     {
       "name": "nous",
@@ -1069,28 +1093,20 @@
       "detail": "explicit-only"
     },
     {
-      "name": "nserc_awards",
-      "domain": "funding",
-      "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
-    },
-    {
       "name": "nsf_awards",
       "domain": "funding",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 330,
+      "detail": ""
     },
     {
       "name": "nsfc_awards",
       "domain": "funding",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 3848,
+      "detail": ""
     },
     {
       "name": "nvidia_research",
@@ -1104,17 +1120,17 @@
       "name": "oecd_ai_policy",
       "domain": "policy",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 1654,
+      "detail": ""
     },
     {
       "name": "oinp_invitations",
       "domain": "immigration",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 795,
+      "detail": ""
     },
     {
       "name": "ontario_sunshine",
@@ -1137,7 +1153,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1826,
+      "latency_ms": 338,
       "detail": ""
     },
     {
@@ -1152,32 +1168,32 @@
       "name": "openreview",
       "domain": "papers",
       "tier": "keyed",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "requires operator credentials"
+      "status": "up",
+      "latency_ms": 1304,
+      "detail": ""
     },
     {
       "name": "openrouter_rankings",
       "domain": "models",
       "tier": "free",
       "status": "up",
-      "latency_ms": 4473,
+      "latency_ms": 85,
       "detail": ""
     },
     {
       "name": "orcid",
       "domain": "people",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 844,
+      "detail": ""
     },
     {
       "name": "overseas_ai_jobs",
       "domain": "jobs",
       "tier": "free",
       "status": "up",
-      "latency_ms": 18215,
+      "latency_ms": 661,
       "detail": ""
     },
     {
@@ -1192,16 +1208,16 @@
       "name": "pdf",
       "domain": "papers",
       "tier": "free",
-      "status": "down",
-      "latency_ms": 1279,
-      "detail": "PyMuPDF missing: No module named 'fitz'"
+      "status": "skipped",
+      "latency_ms": null,
+      "detail": "explicit-only"
     },
     {
       "name": "pmlr",
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 3158,
+      "latency_ms": 180,
       "detail": ""
     },
     {
@@ -1217,16 +1233,16 @@
       "domain": "code",
       "tier": "free",
       "status": "up",
-      "latency_ms": 3515,
+      "latency_ms": 41,
       "detail": ""
     },
     {
       "name": "quora",
       "domain": "community",
-      "tier": "free",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
-      "detail": "explicit-only"
+      "detail": "requires operator credentials"
     },
     {
       "name": "qwen",
@@ -1248,9 +1264,9 @@
       "name": "reddit",
       "domain": "community",
       "tier": "free",
-      "status": "up",
-      "latency_ms": 7085,
-      "detail": ""
+      "status": "down",
+      "latency_ms": 3057,
+      "detail": "Arctic Shift request failed (TooManyRedirects: Exceeded maximum allowed redirects.)"
     },
     {
       "name": "reka",
@@ -1272,16 +1288,16 @@
       "name": "researcher_watch",
       "domain": "papers",
       "tier": "free",
-      "status": "up",
-      "latency_ms": 130,
-      "detail": ""
+      "status": "skipped",
+      "latency_ms": null,
+      "detail": "explicit-only"
     },
     {
       "name": "rl_llm_frameworks",
       "domain": "code",
       "tier": "free",
       "status": "up",
-      "latency_ms": 15914,
+      "latency_ms": 3602,
       "detail": ""
     },
     {
@@ -1328,32 +1344,24 @@
       "name": "scrape_canada",
       "domain": "news",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 596,
+      "detail": ""
     },
     {
       "name": "scrape_hongkong",
       "domain": "news",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
-    },
-    {
-      "name": "scrape_js_sites",
-      "domain": "news",
-      "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 2669,
+      "detail": ""
     },
     {
       "name": "scrape_ml_orgs",
       "domain": "eval",
       "tier": "free",
       "status": "up",
-      "latency_ms": 15650,
+      "latency_ms": 493,
       "detail": ""
     },
     {
@@ -1361,7 +1369,7 @@
       "domain": "news",
       "tier": "free",
       "status": "up",
-      "latency_ms": 17001,
+      "latency_ms": 1840,
       "detail": ""
     },
     {
@@ -1377,7 +1385,7 @@
       "domain": "filings",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1088,
+      "latency_ms": 1053,
       "detail": ""
     },
     {
@@ -1392,21 +1400,13 @@
       "name": "semantic_scholar",
       "domain": "papers",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
+      "status": "rate_limited",
+      "latency_ms": 4919,
       "detail": "not verified: rate-limited (HTTP 429 from api.semanticscholar.org): RetryError"
     },
     {
       "name": "servicenow_research",
       "domain": "papers",
-      "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
-    },
-    {
-      "name": "sg_immigration",
-      "domain": "immigration",
       "tier": "free",
       "status": "skipped",
       "latency_ms": null,
@@ -1425,7 +1425,7 @@
       "domain": "news",
       "tier": "free",
       "status": "degraded",
-      "latency_ms": 6415,
+      "latency_ms": 2557,
       "detail": "4/5 feeds OK (degraded; dead: www.techinasia.com: HTTP 403)"
     },
     {
@@ -1433,7 +1433,15 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 16007,
+      "latency_ms": 2250,
+      "detail": ""
+    },
+    {
+      "name": "smzdm",
+      "domain": "shopping",
+      "tier": "free",
+      "status": "up",
+      "latency_ms": 1366,
       "detail": ""
     },
     {
@@ -1448,9 +1456,9 @@
       "name": "sshrc_awards",
       "domain": "funding",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 808,
+      "detail": ""
     },
     {
       "name": "stability",
@@ -1465,16 +1473,16 @@
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 127,
+      "latency_ms": 0,
       "detail": ""
     },
     {
       "name": "statcan_wds",
       "domain": "data",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 843,
+      "detail": ""
     },
     {
       "name": "stepfun",
@@ -1489,8 +1497,8 @@
       "domain": "media",
       "tier": "free",
       "status": "degraded",
-      "latency_ms": 12890,
-      "detail": "15/21 feeds OK (degraded; dead: benjamintodd.substack.com: HTTP 403, calnewport.com: HTTP 403, chinai.substack.com: HTTP 403, importai.substack.com: HTTP 403, thealgorithmicbridge.substack.com: HTTP 4"
+      "latency_ms": 2415,
+      "detail": "15/20 feeds OK (degraded; dead: benjamintodd.substack.com: HTTP 403, chinai.substack.com: HTTP 403, importai.substack.com: HTTP 403, thealgorithmicbridge.substack.com: HTTP 403, www.aisnakeoil.com: HT"
     },
     {
       "name": "tencent_hunyuan",
@@ -1501,11 +1509,19 @@
       "detail": "explicit-only"
     },
     {
+      "name": "terminal_bench",
+      "domain": "eval",
+      "tier": "free",
+      "status": "skipped",
+      "latency_ms": null,
+      "detail": "explicit-only"
+    },
+    {
       "name": "thesis_whisperer",
       "domain": "methodology",
       "tier": "free",
       "status": "up",
-      "latency_ms": 8529,
+      "latency_ms": 264,
       "detail": ""
     },
     {
@@ -1513,7 +1529,7 @@
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 8120,
+      "latency_ms": 3513,
       "detail": ""
     },
     {
@@ -1529,7 +1545,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 11825,
+      "latency_ms": 352,
       "detail": ""
     },
     {
@@ -1541,19 +1557,27 @@
       "detail": "requires operator credentials"
     },
     {
+      "name": "uk_hansard",
+      "domain": "policy",
+      "tier": "free",
+      "status": "up",
+      "latency_ms": 624,
+      "detail": ""
+    },
+    {
       "name": "ukri_gtr",
       "domain": "funding",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 1017,
+      "detail": ""
     },
     {
       "name": "underline_talks",
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1324,
+      "latency_ms": 527,
       "detail": ""
     },
     {
@@ -1561,7 +1585,7 @@
       "domain": "community",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1767,
+      "latency_ms": 229,
       "detail": ""
     },
     {
@@ -1585,7 +1609,7 @@
       "domain": "jobs",
       "tier": "free",
       "status": "up",
-      "latency_ms": 5250,
+      "latency_ms": 448,
       "detail": ""
     },
     {
@@ -1599,14 +1623,14 @@
     {
       "name": "wechat",
       "domain": "media",
-      "tier": "walled",
+      "tier": "free",
       "status": "skipped",
       "latency_ms": null,
       "detail": "explicit-only"
     },
     {
       "name": "wikicfp_nlp",
-      "domain": "general",
+      "domain": "deadlines",
       "tier": "free",
       "status": "skipped",
       "latency_ms": null,
@@ -1616,30 +1640,38 @@
       "name": "wikidata_identity",
       "domain": "people",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 265,
+      "detail": ""
     },
     {
       "name": "wikidata_wikipedia",
       "domain": "reference",
       "tier": "free",
       "status": "up",
-      "latency_ms": 1154,
+      "latency_ms": 244,
       "detail": ""
     },
     {
       "name": "worldbank_stats",
       "domain": "data",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 139,
+      "detail": ""
     },
     {
       "name": "x_search",
       "domain": "social",
-      "tier": "free",
+      "tier": "keyed",
+      "status": "skipped",
+      "latency_ms": null,
+      "detail": "requires operator credentials"
+    },
+    {
+      "name": "xianyu",
+      "domain": "shopping",
+      "tier": "walled",
       "status": "skipped",
       "latency_ms": null,
       "detail": "explicit-only"
@@ -1653,35 +1685,27 @@
       "detail": "explicit-only"
     },
     {
-      "name": "xiaohongshu_cn",
-      "domain": "general",
-      "tier": "walled",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
-    },
-    {
       "name": "xiaohongshu_search",
       "domain": "community",
-      "tier": "free",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
-      "detail": "explicit-only"
+      "detail": "requires operator credentials"
     },
     {
       "name": "xiaomuchong",
       "domain": "community",
       "tier": "free",
-      "status": "skipped",
-      "latency_ms": null,
-      "detail": "explicit-only"
+      "status": "up",
+      "latency_ms": 1552,
+      "detail": ""
     },
     {
       "name": "xiaoyuzhou",
       "domain": "podcast",
       "tier": "free",
       "status": "up",
-      "latency_ms": 3741,
+      "latency_ms": 568,
       "detail": ""
     },
     {
@@ -1695,10 +1719,10 @@
     {
       "name": "yipin_search",
       "domain": "community",
-      "tier": "free",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
-      "detail": "explicit-only"
+      "detail": "requires operator credentials"
     },
     {
       "name": "yipinsanfendi",
@@ -1711,9 +1735,9 @@
     {
       "name": "youtube",
       "domain": "video",
-      "tier": "walled",
+      "tier": "free",
       "status": "up",
-      "latency_ms": 11593,
+      "latency_ms": 878,
       "detail": ""
     },
     {
@@ -1721,7 +1745,7 @@
       "domain": "video",
       "tier": "free",
       "status": "up",
-      "latency_ms": 10658,
+      "latency_ms": 442,
       "detail": ""
     },
     {
@@ -1729,7 +1753,7 @@
       "domain": "papers",
       "tier": "free",
       "status": "up",
-      "latency_ms": 2166,
+      "latency_ms": 928,
       "detail": ""
     },
     {
@@ -1743,10 +1767,10 @@
     {
       "name": "zhihu_search",
       "domain": "community",
-      "tier": "free",
+      "tier": "keyed",
       "status": "skipped",
       "latency_ms": null,
-      "detail": "explicit-only"
+      "detail": "requires operator credentials"
     },
     {
       "name": "zhihu_users",
@@ -1766,15 +1790,15 @@
     }
   ],
   "summary": {
-    "up": 67,
-    "degraded": 8,
-    "rate_limited": 0,
-    "blocked": 2,
-    "down": 2,
-    "skipped": 141,
-    "skipped_policy": 136,
-    "skipped_capability": 5,
+    "up": 121,
+    "degraded": 3,
+    "rate_limited": 1,
+    "blocked": 1,
+    "down": 1,
+    "skipped": 96,
+    "skipped_policy": 96,
+    "skipped_capability": 0,
     "skipped_budget": 0,
-    "total": 220
+    "total": 223
   }
 }

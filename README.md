@@ -1,397 +1,414 @@
-# OmniSeek source health
+# Which sources answer today
 
-Up: 67 | Degraded: 8 | Rate limited: 0 | Blocked: 2 | Down: 2 | Skipped: 141 | Total: 220
-Blocked means the source answered but refused this vantage or credential; it is not counted as Down.
-Skipped breakdown: policy=136 | capability absent=5 | sweep budget=0
+Once a week a GitHub machine asks each of OmniSeek's sources one small question. This is what came back. One
+question a week is a sign of life, not a promise.
 
-Generated UTC: 2026-11-09T11:48:15Z
-Vantage: github-actions
-OmniSeek version: 0.2.1
-Sweep duration: 32.773 seconds
+Some sites refuse GitHub's machines and answer a home computer, so yours usually reaches more.
+`omniseek doctor --sources` asks the same questions from where you are.
 
-Checked from GitHub Actions runners; a residential or maintainer deployment typically reaches more. One probe per source per run; this is a health signal, not an availability guarantee.
+Checked 2026-12-25T03:30:54Z from github-actions, with OmniSeek 0.4.0, in 16 seconds.
+
+**124 of the 127 sources asked answered.**
+
+| Result | Sources |
+| --- | --- |
+| answers | 121 |
+| answers in part | 3 |
+| refuses this machine | 1 |
+| too many requests | 1 |
+| no answer | 1 |
+| not asked: read only when you name it | 76 |
+| not asked: needs a key, which the checking machine does not have | 20 |
 
 ## bookmarks
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| cubox | keyed | skipped | n/a | requires operator credentials |
-| github_starred | keyed | skipped | n/a | requires operator credentials |
+| cubox | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| github_starred | needs a key | not asked |  | needs a key, which the checking machine does not have |
 
 ## books
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| books_openlibrary_ia | free | up | 1291 ms |  |
-| gutenberg | free | skipped | n/a | explicit-only |
+| books_openlibrary_ia | free | answers | 0.6 s |  |
+| gutenberg | free | not asked |  | read only when you name it |
 
 ## career
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| linkedin_posts | free | skipped | n/a | explicit-only |
-| nature_careers | free | up | 3641 ms |  |
-| nowcoder | free | skipped | n/a | explicit-only |
+| linkedin_posts | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| nature_careers | free | answers | 0.2 s |  |
+| nowcoder | free | not asked |  | read only when you name it |
 
 ## clinical
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| clinicaltrials | free | skipped | n/a | explicit-only |
+| clinicaltrials | free | answers | 0.2 s |  |
 
 ## code
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| context7 | free | skipped | n/a | explicit-only |
-| github | keyed | skipped | n/a | requires operator credentials |
-| github_releases | free | up | 23855 ms |  |
-| github_trending | free | up | 331 ms |  |
-| pypi | free | up | 3515 ms |  |
-| rl_llm_frameworks | free | up | 15914 ms |  |
+| context7 | free | not asked |  | read only when you name it |
+| github | needs a key | answers | 0.3 s |  |
+| github_releases | free | answers | 4.7 s |  |
+| github_trending | free | answers | 0.1 s |  |
+| pypi | free | answers | 0.0 s |  |
+| rl_llm_frameworks | free | answers | 3.6 s |  |
 
 ## community
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| academia_se | free | up | 901 ms |  |
-| ai_se | free | up | 895 ms |  |
-| crossvalidated | free | up | 933 ms |  |
-| cs_se | free | up | 632 ms |  |
-| datascience_se | free | up | 30 ms |  |
-| discord_communities | walled | skipped | n/a | requires operator credentials |
-| discourse_forums | free | up | 8549 ms |  |
-| douban_groups | walled | skipped | n/a | explicit-only |
-| gter | free | skipped | n/a | explicit-only |
-| hackernews | free | up | 532 ms |  |
-| hardwarezone | free | skipped | n/a | explicit-only |
-| juejin | free | skipped | n/a | explicit-only |
-| lobsters | free | up | 7015 ms |  |
-| quora | free | skipped | n/a | explicit-only |
-| reddit | free | up | 7085 ms |  |
-| sogou_weixin | free | skipped | n/a | explicit-only |
-| stackoverflow | free | up | 127 ms |  |
-| tieba | free | up | 8120 ms |  |
-| v2ex | free | up | 1767 ms |  |
-| xiaohongshu | walled | skipped | n/a | explicit-only |
-| xiaohongshu_search | free | skipped | n/a | explicit-only |
-| xiaomuchong | free | skipped | n/a | explicit-only |
-| yipin_search | free | skipped | n/a | explicit-only |
-| yipinsanfendi | walled | skipped | n/a | explicit-only |
-| zhihu | walled | skipped | n/a | explicit-only |
-| zhihu_search | free | skipped | n/a | explicit-only |
-| zhihu_users | walled | skipped | n/a | explicit-only |
+| academia_se | free | answers | 0.3 s |  |
+| ai_se | free | answers | 0.3 s |  |
+| crossvalidated | free | answers | 0.0 s |  |
+| cs_se | free | answers | 0.0 s |  |
+| datascience_se | free | answers | 0.0 s |  |
+| discord_communities | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| discourse_forums | free | answers | 0.7 s |  |
+| douban_groups | needs your login | not asked |  | read only when you name it |
+| gter | free | answers | 1.6 s |  |
+| hackernews | free | answers | 2.8 s |  |
+| hardwarezone | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| juejin | free | answers | 2.5 s |  |
+| lobsters | free | answers | 2.5 s |  |
+| quora | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| reddit | free | no answer | 3.1 s | Arctic Shift request failed (TooManyRedirects: Exceeded maximum allowed redirects.) |
+| sogou_weixin | free | not asked |  | read only when you name it |
+| stackoverflow | free | answers | 0.0 s |  |
+| tieba | free | answers | 3.5 s |  |
+| v2ex | free | answers | 0.2 s |  |
+| xiaohongshu | needs your login | not asked |  | read only when you name it |
+| xiaohongshu_search | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| xiaomuchong | free | answers | 1.6 s |  |
+| yipin_search | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| yipinsanfendi | needs your login | not asked |  | read only when you name it |
+| zhihu | needs your login | not asked |  | read only when you name it |
+| zhihu_search | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| zhihu_users | needs your login | not asked |  | read only when you name it |
 
 ## compensation
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| canada_jobbank_wages | free | skipped | n/a | explicit-only |
-| levels_fyi | free | down | 1809 ms | role_ok=False comp_ok=False (page structure changed?) |
-| ontario_sunshine | free | skipped | n/a | explicit-only |
+| canada_jobbank_wages | free | not asked |  | read only when you name it |
+| levels_fyi | free | answers | 13.9 s |  |
+| ontario_sunshine | free | not asked |  | read only when you name it |
 
 ## compute
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| gpu_pricing | free | skipped | n/a | explicit-only |
-| vast_ai | free | skipped | n/a | explicit-only |
+| gpu_pricing | free | not asked |  | read only when you name it |
+| vast_ai | free | not asked |  | read only when you name it |
 
 ## data
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| eurostat_stats | free | skipped | n/a | explicit-only |
-| gov_open_data | free | up | 13543 ms |  |
-| statcan_wds | free | skipped | n/a | explicit-only |
-| worldbank_stats | free | skipped | n/a | explicit-only |
+| eurostat_stats | free | answers | 0.7 s |  |
+| gov_open_data | free | answers | 11.1 s |  |
+| statcan_wds | free | answers | 0.8 s |  |
+| worldbank_stats | free | answers | 0.1 s |  |
 
 ## datasets
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| kaggle | free | skipped | n/a | explicit-only |
+| kaggle | free | answers | 0.2 s |  |
 
 ## deadlines
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| conference_deadlines | free | up | 20222 ms |  |
-| ml_conferences | free | skipped | n/a | explicit-only |
+| conference_deadlines | free | answers | 2.3 s |  |
+| ml_conferences | free | answers | 0.7 s |  |
+| neurips_blog | free | answers | 0.6 s |  |
+| wikicfp_nlp | free | not asked |  | read only when you name it |
 
 ## eval
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| llm_leaderboard | keyed | skipped | n/a | requires operator credentials |
-| lmsys_arena | free | up | 4559 ms |  |
-| ml_eval_safety | free | blocked | 2334 ms | all 2 feeds failed (epochai.substack.com: HTTP 403, metr.substack.com: HTTP 403) |
-| scrape_ml_orgs | free | up | 15650 ms |  |
+| llm_leaderboard | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| lmsys_arena | free | answers | 0.6 s |  |
+| ml_eval_safety | free | refuses this machine | 0.1 s | all 2 feeds failed (epochai.substack.com: HTTP 403, metr.substack.com: HTTP 403) |
+| scrape_ml_orgs | free | answers | 0.5 s |  |
+| terminal_bench | free | not asked |  | read only when you name it |
 
 ## filings
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| sec_edgar | free | up | 1088 ms |  |
-| uk_companies_house | keyed | skipped | n/a | requires operator credentials |
+| sec_edgar | free | answers | 1.1 s |  |
+| uk_companies_house | needs a key | not asked |  | needs a key, which the checking machine does not have |
 
 ## finance
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| cninfo | free | skipped | n/a | explicit-only |
-| eastmoney | free | skipped | n/a | explicit-only |
-| market_crypto | free | skipped | n/a | explicit-only |
-| market_quote | free | skipped | n/a | explicit-only |
-| sec_financials | free | skipped | n/a | explicit-only |
+| cninfo | free | answers | 2.6 s |  |
+| eastmoney | free | answers | 4.3 s |  |
+| market_crypto | free | not asked |  | read only when you name it |
+| market_quote | free | not asked |  | read only when you name it |
+| sec_financials | free | not asked |  | read only when you name it |
 
 ## funding
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| ai_residencies | free | skipped | n/a | timeout (>25s): health_check did not return |
-| cihr_grants | free | skipped | n/a | explicit-only |
-| cordis_eu | free | skipped | n/a | explicit-only |
-| fellowships | free | up | 23996 ms |  |
-| grants_gov | free | skipped | n/a | explicit-only |
-| nih_reporter | free | skipped | n/a | explicit-only |
-| nserc_awards | free | skipped | n/a | explicit-only |
-| nsf_awards | free | skipped | n/a | explicit-only |
-| nsfc_awards | free | skipped | n/a | explicit-only |
-| sshrc_awards | free | skipped | n/a | explicit-only |
-| ukri_gtr | free | skipped | n/a | explicit-only |
+| ai_residencies | free | answers | 0.6 s |  |
+| cihr_grants | free | answers | 0.6 s |  |
+| cordis_eu | free | answers | 0.8 s |  |
+| fellowships | free | answers | 2.2 s |  |
+| grants_gov | free | answers | 0.4 s |  |
+| nih_reporter | free | answers | 0.5 s |  |
+| nsf_awards | free | answers | 0.3 s |  |
+| nsfc_awards | free | answers | 3.8 s |  |
+| sshrc_awards | free | answers | 0.8 s |  |
+| ukri_gtr | free | answers | 1.0 s |  |
 
 ## general
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| cdp_fulltext | walled | skipped | n/a | explicit-only |
-| csrankings | free | up | 744 ms |  |
-| exa | keyed | skipped | n/a | requires operator credentials |
-| wikicfp_nlp | free | skipped | n/a | explicit-only |
-| xiaohongshu_cn | walled | skipped | n/a | explicit-only |
+| cdp_fulltext | needs your login | not asked |  | read only when you name it |
+| csrankings | free | answers | 0.5 s |  |
+| exa | needs a key | not asked |  | needs a key, which the checking machine does not have |
 
 ## immigration
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| aaip_draws | free | skipped | n/a | explicit-only |
-| bcpnp_invitations | free | skipped | n/a | explicit-only |
-| canada_immigration | free | degraded | 17492 ms | 3/4 feeds OK (degraded; dead: www.immigration.ca: HTTP 403) |
-| datagovsg_nonresident_pass_types | free | skipped | n/a | explicit-only |
-| ircc_ee_rounds | free | skipped | n/a | explicit-only |
-| ircc_processing_times | free | skipped | n/a | explicit-only |
-| mpnp_draws | free | skipped | n/a | explicit-only |
-| oinp_invitations | free | skipped | n/a | explicit-only |
-| page_watch | free | skipped | n/a | explicit-only |
-| sg_immigration | free | skipped | n/a | explicit-only |
+| aaip_draws | free | answers | 0.3 s |  |
+| bcpnp_invitations | free | answers | 0.5 s |  |
+| canada_immigration | free | answers | 4.0 s |  |
+| datagovsg_nonresident_pass_types | free | not asked |  | read only when you name it |
+| ircc_ee_rounds | free | not asked |  | read only when you name it |
+| ircc_processing_times | free | not asked |  | read only when you name it |
+| mpnp_draws | free | answers | 0.8 s |  |
+| oinp_invitations | free | answers | 0.8 s |  |
+| page_watch | free | not asked |  | read only when you name it |
 
 ## insider
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| blind | free | skipped | n/a | explicit-only |
-| glassdoor | free | skipped | n/a | explicit-only |
-| maimai | free | skipped | n/a | explicit-only |
+| blind | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| glassdoor | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| maimai | needs a key | not asked |  | needs a key, which the checking machine does not have |
 
 ## jobs
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| academic_job_boards | free | skipped | n/a | timeout (>25s): health_check did not return |
-| academic_jobs | free | up | 1276 ms |  |
-| adzuna | keyed | skipped | n/a | requires operator credentials |
-| ajo | free | up | 16401 ms |  |
-| bytedance_seed | walled | skipped | n/a | explicit-only |
-| feishu_jobs | walled | skipped | n/a | explicit-only |
-| higheredjobs_cs | free | skipped | n/a | explicit-only |
-| jobrxiv_canada | free | up | 10742 ms |  |
-| layoffs_tracker | free | skipped | n/a | explicit-only |
-| mycareersfuture | free | up | 1888 ms |  |
-| overseas_ai_jobs | free | up | 18215 ms |  |
-| remotive | free | skipped | n/a | explicit-only |
-| vector_talent_hub | free | up | 5250 ms |  |
+| academic_job_boards | free | answers | 1.9 s |  |
+| academic_jobs | free | answers | 0.9 s |  |
+| adzuna | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| ajo | free | answers | 0.7 s |  |
+| bytedance_seed | free | answers | 1.4 s |  |
+| feishu_jobs | free | answers | 1.5 s |  |
+| higheredjobs_cs | free | answers | 0.5 s |  |
+| jobrxiv_canada | free | answers | 0.4 s |  |
+| layoffs_tracker | free | answers | 0.5 s |  |
+| levels_fyi_jobs | free | answers | 0.8 s |  |
+| mycareersfuture | free | answers | 1.2 s |  |
+| overseas_ai_jobs | free | answers | 0.7 s |  |
+| remotive | free | not asked |  | read only when you name it |
+| vector_talent_hub | free | answers | 0.4 s |  |
 
 ## media
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| chinese_ai_media | free | up | 6663 ms |  |
-| kexue_fm | free | up | 9830 ms |  |
-| substack_matrix | free | degraded | 12890 ms | 15/21 feeds OK (degraded; dead: benjamintodd.substack.com: HTTP 403, calnewport.com: HTTP 403, chinai.substack.com: HTTP 403, importai.substack.com: HTTP 403, thealgorithmicbridge.substack.com: HTTP 4 |
-| wechat | walled | skipped | n/a | explicit-only |
+| chinese_ai_media | free | answers | 1.9 s |  |
+| kexue_fm | free | answers | 1.6 s |  |
+| substack_matrix | free | answers in part | 2.4 s | 15/20 feeds OK (degraded; dead: benjamintodd.substack.com: HTTP 403, chinai.substack.com: HTTP 403, importai.substack.com: HTTP 403, thealgorithmicbridge.substack.com: HTTP 403, www.aisnakeoil.com: HT |
+| wechat | free | not asked |  | read only when you name it |
 
 ## methodology
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| a_happy_phd | free | up | 1200 ms |  |
-| github_awesome_phd | free | up | 395 ms |  |
-| lesswrong | free | up | 9711 ms |  |
-| ml_collective | free | up | 10478 ms |  |
-| thesis_whisperer | free | up | 8529 ms |  |
+| a_happy_phd | free | answers | 0.3 s |  |
+| github_awesome_phd | free | answers | 0.3 s |  |
+| lemire_blog | free | answers | 0.4 s |  |
+| lesswrong | free | answers | 1.4 s |  |
+| ml_collective | free | answers | 0.4 s |  |
+| thesis_whisperer | free | answers | 0.3 s |  |
 
 ## models
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| epoch_ai_models | free | up | 251 ms |  |
-| huggingface_hub | free | up | 341 ms |  |
-| modelscope | free | skipped | n/a | explicit-only |
-| openrouter_rankings | free | up | 4473 ms |  |
+| epoch_ai_models | free | answers | 0.2 s |  |
+| huggingface_hub | free | answers | 0.1 s |  |
+| modelscope | free | answers | 4.0 s |  |
+| openrouter_rankings | free | answers | 0.1 s |  |
 
 ## news
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| academic_ai_labs | free | degraded | 1178 ms | 2/3 feeds OK (degraded; dead: news.mit.edu: HTTP 403) |
-| ai_newsletters | free | degraded | 3219 ms | 4/5 feeds OK (degraded; dead: thesequence.substack.com: HTTP 403) |
-| canada_ai_research | free | skipped | n/a | timeout (>25s): health_check did not return |
-| frontier_labs | free | degraded | 11732 ms | 16/17 feeds OK (degraded; dead: pytorch.org: HTTP 403) |
-| gov_policy | free | skipped | n/a | explicit-only |
-| hk_career_research | free | degraded | 9997 ms | 4/5 feeds OK (degraded; dead: www.astri.org: HTTP 200) |
-| hk_universities | free | skipped | n/a | timeout (>25s): health_check did not return |
-| scrape_canada | free | skipped | n/a | explicit-only |
-| scrape_hongkong | free | skipped | n/a | explicit-only |
-| scrape_js_sites | free | skipped | n/a | explicit-only |
-| scrape_singapore | free | up | 17001 ms |  |
-| singapore_ai_research | free | degraded | 6415 ms | 4/5 feeds OK (degraded; dead: www.techinasia.com: HTTP 403) |
-| wayback | free | skipped | n/a | explicit-only |
+| academic_ai_labs | free | answers | 1.2 s |  |
+| ai_newsletters | free | answers in part | 1.2 s | 4/5 feeds OK (degraded; dead: thesequence.substack.com: HTTP 403) |
+| canada_ai_research | free | answers | 1.8 s |  |
+| frontier_labs | free | answers | 2.5 s |  |
+| gov_policy | free | answers | 2.2 s |  |
+| hk_career_research | free | answers | 2.0 s |  |
+| hk_universities | free | answers | 6.3 s |  |
+| scrape_canada | free | answers | 0.6 s |  |
+| scrape_hongkong | free | answers | 2.7 s |  |
+| scrape_singapore | free | answers | 1.8 s |  |
+| singapore_ai_research | free | answers in part | 2.6 s | 4/5 feeds OK (degraded; dead: www.techinasia.com: HTTP 403) |
+| wayback | free | not asked |  | read only when you name it |
 
 ## papers
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| acl_anthology | free | up | 1262 ms |  |
-| ai2 | free | skipped | n/a | explicit-only |
-| alphaxiv | free | up | 953 ms |  |
-| amii | free | skipped | n/a | explicit-only |
-| ant_ling | free | skipped | n/a | explicit-only |
-| arxiv | free | up | 1254 ms |  |
-| astar_cfar | free | skipped | n/a | explicit-only |
-| baai | free | skipped | n/a | explicit-only |
-| baichuan | free | skipped | n/a | explicit-only |
-| biorxiv | free | degraded | 17592 ms | 1/2 feeds OK (degraded; dead: connect.biorxiv.org) |
-| bytedance_research | free | skipped | n/a | explicit-only |
-| cohere | free | skipped | n/a | explicit-only |
-| contextual | free | skipped | n/a | explicit-only |
-| core | keyed | skipped | n/a | requires operator credentials |
-| crossref | free | up | 1882 ms |  |
-| crossref_retractions | free | skipped | n/a | explicit-only |
-| cvf_openaccess | free | up | 591 ms |  |
-| databricks_mosaic | free | skipped | n/a | explicit-only |
-| dblp | free | up | 4316 ms |  |
-| deepseek | free | skipped | n/a | explicit-only |
-| distill_pub | free | skipped | n/a | explicit-only |
-| eleutherai | free | skipped | n/a | explicit-only |
-| europepmc | free | skipped | n/a | explicit-only |
-| google_deepmind | free | skipped | n/a | explicit-only |
-| hf_daily_papers | free | up | 898 ms |  |
-| huawei_noah | free | skipped | n/a | explicit-only |
-| huggingface | free | skipped | n/a | explicit-only |
-| liquid_ai | free | skipped | n/a | explicit-only |
-| meta_fair | free | skipped | n/a | explicit-only |
-| microsoft_research | free | skipped | n/a | explicit-only |
-| mila | free | skipped | n/a | explicit-only |
-| ml_cmu_blog | free | up | 6704 ms |  |
-| mlrc | free | up | 881 ms |  |
-| moonshot | free | skipped | n/a | explicit-only |
-| nous | free | skipped | n/a | explicit-only |
-| nvidia_research | free | skipped | n/a | explicit-only |
-| openai | free | skipped | n/a | explicit-only |
-| openalex | free | up | 1826 ms |  |
-| openalex_cn | free | skipped | n/a | explicit-only |
-| openreview | keyed | skipped | n/a | requires operator credentials |
-| pdf | free | down | 1279 ms | PyMuPDF missing: No module named 'fitz' |
-| pmlr | free | up | 3158 ms |  |
-| qwen | free | skipped | n/a | explicit-only |
-| rbc_borealis | free | skipped | n/a | explicit-only |
-| reka | free | skipped | n/a | explicit-only |
-| researcher_watch | free | up | 130 ms |  |
-| s2_snippet | free | skipped | n/a | explicit-only |
-| sakana | free | skipped | n/a | explicit-only |
-| salesforce_research | free | skipped | n/a | explicit-only |
-| scale_ai | free | skipped | n/a | explicit-only |
-| sea_ai_lab | free | skipped | n/a | explicit-only |
-| semantic_scholar | free | skipped | n/a | not verified: rate-limited (HTTP 429 from api.semanticscholar.org): RetryError |
-| servicenow_research | free | skipped | n/a | explicit-only |
-| shanghai_ai_lab | free | skipped | n/a | explicit-only |
-| slideslive_talks | free | up | 16007 ms |  |
-| stability | free | skipped | n/a | explicit-only |
-| stepfun | free | skipped | n/a | explicit-only |
-| tencent_hunyuan | free | skipped | n/a | explicit-only |
-| together_ai | free | skipped | n/a | explicit-only |
-| transformer_circuits | free | up | 11825 ms |  |
-| underline_talks | free | up | 1324 ms |  |
-| vector_institute | free | skipped | n/a | explicit-only |
-| yi_01ai | free | skipped | n/a | explicit-only |
-| zenodo | free | up | 2166 ms |  |
-| zhipu | free | skipped | n/a | explicit-only |
+| acl_anthology | free | answers | 0.8 s |  |
+| ai2 | free | not asked |  | read only when you name it |
+| alphaxiv | free | answers | 0.3 s |  |
+| amii | free | not asked |  | read only when you name it |
+| ant_ling | free | not asked |  | read only when you name it |
+| arxiv | free | answers | 0.2 s |  |
+| astar_cfar | free | not asked |  | read only when you name it |
+| baai | free | not asked |  | read only when you name it |
+| baichuan | free | not asked |  | read only when you name it |
+| biorxiv | free | answers | 10.6 s |  |
+| bytedance_research | free | not asked |  | read only when you name it |
+| cohere | free | not asked |  | read only when you name it |
+| contextual | free | not asked |  | read only when you name it |
+| core | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| crossref | free | answers | 4.7 s |  |
+| crossref_retractions | free | not asked |  | read only when you name it |
+| cvf_openaccess | free | answers | 0.3 s |  |
+| databricks_mosaic | free | not asked |  | read only when you name it |
+| dblp | free | answers | 1.2 s |  |
+| deepseek | free | not asked |  | read only when you name it |
+| distill_pub | free | answers | 0.6 s |  |
+| eleutherai | free | not asked |  | read only when you name it |
+| europepmc | free | not asked |  | read only when you name it |
+| google_deepmind | free | not asked |  | read only when you name it |
+| hf_daily_papers | free | answers | 0.1 s |  |
+| huawei_noah | free | not asked |  | read only when you name it |
+| huggingface | free | not asked |  | read only when you name it |
+| iacr_eprint | free | answers | 0.3 s |  |
+| liquid_ai | free | not asked |  | read only when you name it |
+| meta_fair | free | not asked |  | read only when you name it |
+| microsoft_research | free | not asked |  | read only when you name it |
+| mila | free | not asked |  | read only when you name it |
+| ml_cmu_blog | free | answers | 1.9 s |  |
+| mlrc | free | answers | 0.2 s |  |
+| moonshot | free | not asked |  | read only when you name it |
+| nous | free | not asked |  | read only when you name it |
+| nvidia_research | free | not asked |  | read only when you name it |
+| openai | free | not asked |  | read only when you name it |
+| openalex | free | answers | 0.3 s |  |
+| openalex_cn | free | not asked |  | read only when you name it |
+| openreview | needs a key | answers | 1.3 s |  |
+| pdf | free | not asked |  | read only when you name it |
+| pmlr | free | answers | 0.2 s |  |
+| qwen | free | not asked |  | read only when you name it |
+| rbc_borealis | free | not asked |  | read only when you name it |
+| reka | free | not asked |  | read only when you name it |
+| researcher_watch | free | not asked |  | read only when you name it |
+| s2_snippet | free | not asked |  | read only when you name it |
+| sakana | free | not asked |  | read only when you name it |
+| salesforce_research | free | not asked |  | read only when you name it |
+| scale_ai | free | not asked |  | read only when you name it |
+| sea_ai_lab | free | not asked |  | read only when you name it |
+| semantic_scholar | free | too many requests | 4.9 s | not verified: rate-limited (HTTP 429 from api.semanticscholar.org): RetryError |
+| servicenow_research | free | not asked |  | read only when you name it |
+| shanghai_ai_lab | free | not asked |  | read only when you name it |
+| slideslive_talks | free | answers | 2.2 s |  |
+| stability | free | not asked |  | read only when you name it |
+| stepfun | free | not asked |  | read only when you name it |
+| tencent_hunyuan | free | not asked |  | read only when you name it |
+| together_ai | free | not asked |  | read only when you name it |
+| transformer_circuits | free | answers | 0.4 s |  |
+| underline_talks | free | answers | 0.5 s |  |
+| vector_institute | free | not asked |  | read only when you name it |
+| yi_01ai | free | not asked |  | read only when you name it |
+| zenodo | free | answers | 0.9 s |  |
+| zhipu | free | not asked |  | read only when you name it |
 
 ## patents
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| google_patents | free | skipped | n/a | explicit-only |
+| google_patents | free | not asked |  | read only when you name it |
 
 ## people
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| dblp_author | free | skipped | n/a | explicit-only |
-| orcid | free | skipped | n/a | explicit-only |
-| s2_authors | free | skipped | n/a | explicit-only |
-| wikidata_identity | free | skipped | n/a | explicit-only |
+| dblp_author | free | not asked |  | read only when you name it |
+| orcid | free | answers | 0.8 s |  |
+| s2_authors | free | not asked |  | read only when you name it |
+| wikidata_identity | free | answers | 0.3 s |  |
 
 ## podcast
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| apple_podcasts | free | up | 308 ms |  |
-| chinese_podcasts | free | up | 19298 ms |  |
-| podcast_index | keyed | skipped | n/a | requires operator credentials |
-| xiaoyuzhou | free | up | 3741 ms |  |
+| apple_podcasts | free | answers | 0.1 s |  |
+| chinese_podcasts | free | answers | 3.3 s |  |
+| podcast_index | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| xiaoyuzhou | free | answers | 0.6 s |  |
 
 ## policy
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| cset | free | blocked | 466 ms | HTTP 403: <!DOCTYPE HTML>       <html>         <head>           <title>403 - Forbidden</title>         </head>         <body style="font-family:Arial, Helvetica, sans-serif; text-align: center">       |
-| federal_register | free | skipped | n/a | explicit-only |
-| oecd_ai_policy | free | skipped | n/a | explicit-only |
+| cset | free | answers | 0.4 s |  |
+| federal_register | free | answers | 0.4 s |  |
+| oecd_ai_policy | free | answers | 1.7 s |  |
+| uk_hansard | free | answers | 0.6 s |  |
 
 ## reference
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| wikidata_wikipedia | free | up | 1154 ms |  |
+| wikidata_wikipedia | free | answers | 0.2 s |  |
 
 ## safety
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| ai_incidents | free | skipped | n/a | explicit-only |
-| alignment_forum | free | up | 1144 ms |  |
+| ai_incidents | free | not asked |  | read only when you name it |
+| alignment_forum | free | answers | 0.8 s |  |
+
+## shopping
+
+| Source | Access | Result | Took | Why |
+| --- | --- | --- | --- | --- |
+| smzdm | free | answers | 1.4 s |  |
+| xianyu | needs your login | not asked |  | read only when you name it |
 
 ## social
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| bluesky | keyed | skipped | n/a | requires operator credentials |
-| douyin | walled | skipped | n/a | requires operator credentials |
-| mastodon | free | up | 7593 ms |  |
-| x_search | free | skipped | n/a | explicit-only |
+| bluesky | needs a key | not asked |  | needs a key, which the checking machine does not have |
+| mastodon | free | answers | 1.0 s |  |
+| x_search | needs a key | not asked |  | needs a key, which the checking machine does not have |
 
 ## tooling
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| agent_tooling_radar | free | skipped | n/a | explicit-only |
+| agent_tooling_radar | free | answers | 2.4 s |  |
 
 ## video
 
-| Source | Tier | Status | Latency | Detail |
+| Source | Access | Result | Took | Why |
 | --- | --- | --- | --- | --- |
-| bilibili | free | up | 2690 ms |  |
-| youtube | walled | up | 11593 ms |  |
-| youtube_channels | free | up | 10658 ms |  |
+| bilibili | free | answers | 2.6 s |  |
+| youtube | free | answers | 0.9 s |  |
+| youtube_channels | free | answers | 0.4 s |  |
