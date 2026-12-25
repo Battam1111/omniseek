@@ -245,8 +245,9 @@ def _device() -> str:
 
 def _for_a_processor(m):
     """The model on a computer without a GPU. In float32: it is stored in bfloat16, which most processors
-    have no instructions for. On a quarter of the threads and behind everything else that runs: what one
-    search brings in keeps it busy for minutes, and somebody is working at that computer."""
+    have no instructions for. On a quarter of the threads and behind everything else that runs: somebody is
+    working at that computer, and what one search brings in, about 540 texts of up to 2000 characters, takes
+    25 minutes on four threads and 50 on two (3.3 s and 6.4 s a full text on an i7-14700K, 2026-12-25)."""
     import torch
     torch.set_num_threads(max(1, (os.cpu_count() or 4) // 4))
     try:

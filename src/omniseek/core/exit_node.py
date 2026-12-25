@@ -41,9 +41,9 @@ or by hand (``python -m omniseek.core.exit_node <source> ...`` from the release 
      every node to pick the fastest kept OmniSeek on the refused node for ten minutes, while the first
      node in own_egress's order passed). "Answers" is 200, 401 (a keyed API refetched without its key,
      ``_ok``), a rate limit (429; 403 with x-ratelimit-remaining 0, which is how GitHub's unauthenticated API answers on an address whose
-     hourly allowance own_egress's own health checks spend), or, for a refetch with a method other than GET
-     (sent without the body its source sent, which is never recorded), 400, 411, 415 or 422: the server
-     read the request and turned down its content. Each means the node reaches the site. A node is started
+     hourly allowance own_egress's own health checks spend), or 400, 411, 415 or 422: the server read the
+     request and turned down its content (``_BODY_REFUSED``: a refetch goes without the body and the key its
+     source sent, which are never recorded). Each means the node reaches the site. A node is started
      only while its worst case and what must follow still fit before the deadline (see ``sweep``).
      A host that failed on every node read, the one in use included (``_down_everywhere``: the site
      turns everybody away, as export.arxiv.org's API did from 2026-12-02), cannot be fixed by a switch:
@@ -295,9 +295,12 @@ class _Mihomo:
 
 
 # What a server that was reached answers a request whose content it turns down: a malformed or empty body
-# (400), no Content-Length (411), no or another Content-Type (415), a body it cannot process (422). A
-# refetch with a method other than GET carries no body (diag never records one), so on a node that
-# reaches the site these are its answer (11-19: statcan_wds's POST-only call, sent bodiless, answered 415).
+# (400), no Content-Length (411), no or another Content-Type (415), a body or a field it cannot process
+# (422). A refetch carries neither the body nor the key its source sent (diag never records them), so on a
+# node that reaches the site these are its answer: 11-19 statcan_wds's POST-only call, sent bodiless,
+# answered 415; 12-25 Brave's search API answered a GET without its key 422 (the key is a required field
+# there), and until then only other methods were read this way, so a used-up monthly credit had all 18
+# nodes tested for nothing.
 # No wall in OmniSeek's records answers one of them: walls answer 202, 403 or 405 (SiteGround, Cloudflare,
 # AWS WAF in front of levels.fyi). 405 is not here: a refetch with the source's own method gets 405 only
 # from such a wall.
@@ -307,7 +310,7 @@ _BODY_REFUSED = frozenset({400, 411, 415, 422})
 def _fetch_one(client: httpx.Client, url: str, req: Optional[dict] = None) -> tuple[Optional[int], float, str]:
     """One refetch of ``url`` with the method and headers ``req`` names (GET and OmniSeek's own User-Agent
     when it names none). The third part marks an answer ``_ok`` takes although its status is not 200 or
-    401: ``限流`` (a rate limit), ``不认请求`` (a bodiless non-GET refetch turned down, ``_BODY_REFUSED``)."""
+    401: ``限流`` (a rate limit), ``不认请求`` (turned down for its content, ``_BODY_REFUSED``)."""
     req = req or {}
     method = req.get("method") or "GET"
     t0 = time.monotonic()
@@ -315,7 +318,7 @@ def _fetch_one(client: httpx.Client, url: str, req: Optional[dict] = None) -> tu
         with client.stream(method, url, headers=req.get("headers") or {"User-Agent": _user_agent(url)}) as r:
             limited = r.status_code == 429 or (r.status_code == 403
                                                and r.headers.get("x-ratelimit-remaining") == "0")
-            refused = method != "GET" and r.status_code in _BODY_REFUSED
+            refused = r.status_code in _BODY_REFUSED
             return r.status_code, time.monotonic() - t0, "限流" if limited else ("不认请求" if refused else "")
     except Exception as exc:  # noqa: BLE001 -- any failure is a reading, never a crash of the sweep
         return None, time.monotonic() - t0, type(exc).__name__
@@ -343,10 +346,10 @@ def _fetch_round(urls: list[str], proxy: Optional[str], limit_s: float, reqs: Op
 
 
 def _ok(v) -> bool:
-    """One fetch answered: 200, 401, or what ``_fetch_one`` marks (a rate limit; a bodiless non-GET
-    refetch turned down for its content): the node reaches the site. A failure record never carries the
-    key its source sent (diag.note drops credential headers), so a keyed API answers every refetch 401
-    on a node that reaches it (llm_leaderboard, 11-10); a wall answers 202, 403 or 405, never 401."""
+    """One fetch answered: 200, 401, or what ``_fetch_one`` marks (a rate limit; a refetch turned down for
+    its content): the node reaches the site. A failure record never carries the key its source sent
+    (diag.note drops credential headers), so a keyed API answers every refetch 401 (llm_leaderboard, 11-10)
+    or 422 (Brave, 12-25) on a node that reaches it; a wall answers 202, 403 or 405, never one of these."""
     return v[0] in (200, 401) or v[2] in ("限流", "不认请求")
 
 

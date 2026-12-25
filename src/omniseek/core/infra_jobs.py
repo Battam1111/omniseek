@@ -246,7 +246,7 @@ def _probe_tapped(name: str, adapter, noted: dict) -> tuple[Optional[bool], str,
 # fixes it, and reading it as a defect sends the reader hunting through our own adapter. The public
 # health page counts `blocked` apart from `down`. Measured 2026-09-09: zenodo "restricted due to unusual traffic from your network", cifar.ca
 # behind Sucuri, dblp behind an Anubis proof-of-work wall, all reported exactly like a real outage.
-_REFUSED_MARKERS = ("403", "401", "forbidden", "unusual traffic", "bot wall", "not a bot",
+_REFUSED_MARKERS = ("403", "401", "forbidden", "unusual traffic", "bot wall", "bot check", "not a bot",
                     "captcha", "access denied", "rate limit", "too many requests")
 
 
