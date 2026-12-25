@@ -161,8 +161,8 @@ into `~/.omniseek/models/qwen3-embedding-0.6b`. It is the same model on ModelSco
 reach. Without the extra or the model, search by words goes on as before.
 
 The extra is meant for a computer with an Apple chip or an Nvidia GPU. Without one the processor does the work,
-in the background, behind everything else you run, with about 3 GB of memory: the newest finds come first, and
-a search that brings in hundreds keeps it busy for hours.
+in the background, behind everything else you run, with about 3 GB of memory. What one search brings in takes it
+half an hour to an hour, so the newest finds come first.
 
 </details>
 
