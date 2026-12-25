@@ -6,7 +6,7 @@ All notable changes to OmniSeek are documented here. The format follows
 Entries below the rename note predate it and use the project's former name, penumbra; they are
 history and are kept as written.
 
-## [0.4.0] - unreleased
+## [0.4.0] - 2026-12-25
 
 One command connects your AI app, and one says what is wrong. This release was tried from nothing on
 Windows, macOS and Linux, and what went wrong there is what changed here.
