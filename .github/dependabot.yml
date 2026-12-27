@@ -16,3 +16,7 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # deploy/requirements.lock is resolved for the image's Python; a new minor version moves together with the lock
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
