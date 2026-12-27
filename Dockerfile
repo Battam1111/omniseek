@@ -3,7 +3,7 @@
 # Python 3.12, the version deploy/requirements.lock is compiled for. Pinned by digest, which wins over
 # the tag: it is what the tag python:3.12.16-slim-bookworm pointed to on 2026-11-11 (Docker Hub's tag
 # API). An unpinned slim tag once moved under the build (2026-11-11: the new base lacked a system library).
-FROM python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+FROM python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
